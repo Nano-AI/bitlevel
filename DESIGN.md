@@ -24,6 +24,13 @@ Adjectives: **tactile, calm, legible, alive, earned.** Essence: *"a workbench th
 5. **Hardware looks like hardware.** Switches are toggle switches, outputs are lamps/LEDs, gates are ANSI
    gate shapes, chips are DIP packages. No generic labeled rectangles.
 6. **Don't punish before the player acted.** Untested outputs show neutral "–", not red `Z`.
+7. **The goal lives on the board.** The mission's machine (hatch, rocket, display…) is a device placed
+   ON the board. Its terminals are the mission outputs; you wire your circuit straight into it and it reacts
+   live. No separate machine panel/tab. (Contract: `board_device.rs`.)
+8. **Flat and minimal.** No depth: no drop shadows, inset shadows, bevels, gradients, specular rims or glow
+   on any UI chrome (buttons, panels, cards, tabs). No outlines as decoration: separate surfaces by fill
+   tone and spacing, not borders. A 1 px line is allowed only where it carries meaning (a divider between
+   two working areas, a focus ring). Signal state on the board may use color, but no bloom/glow halos.
 
 ## Visual system
 
@@ -35,9 +42,11 @@ single amber accent). Strip noise:
   ALL CAPS only for ≤ 2-word 11 px legends, and sparingly. No text < 11 px.
 - **Color.** Amber = the one primary action + current focus. Green (`SIG_ONE`) = logic 1 / pass.
   Copper = logic 0. Red = real error only. Never color as the only signal (pair with shape/text).
-- **Surfaces.** Flat steel panels, 1 px borders, radius ≤ 6 px. One elevation style for floating
-  things (cards, popovers). No hazard stripes, title blocks, rulers or decorative chrome unless they
-  carry information the player needs.
+- **Surfaces.** Flat fills only, radius ≤ 6 px, no borders/shadows/gradients (rule 8). Floating things
+  (cards, popovers) are a slightly lighter flat fill than what's under them. No hazard stripes, title
+  blocks, rulers or decorative chrome.
+- **Buttons.** Primary = flat amber fill, dark text. Secondary = flat steel fill one step lighter than
+  its surface. Ghost = text/icon only, fill appears on hover. Pressed = one step darker. Focus = 2 px amber ring.
 - **Icons.** One stroke style (1.5 px, rounded caps), drawn with GPUI paths or the gpui-kit icon set.
   Every icon-only button has a tooltip with its shortcut.
 - **Motion.** 120–220 ms ease-out for UI; signal "pulse" along wires when values change; a satisfying
@@ -47,13 +56,16 @@ single amber accent). Strip noise:
 
 ```
 ┌ top bar (≈52px): ‹ 1.02 › Cargo hatch │ goal sentence │ ●●○ checks │ [Build|Verilog|Firmware]* │ map │ [Test ⌘⏎] ┐
-├ parts tray ─┬──────────── board (canvas) ─────────────┬─ machine (≈300px) ┤
-│ only parts  │ ┌ step card (guided step, top-left) ┐   │ the contraption, big │
-│ unlocked    │ └──────────────────────────────────┘   │ + one line: what     │
-│ so far      │                 zoom/fit (bottom-left) │ success looks like   │
-├─────────────┴─────────────────────────────────────────┴────────────────────┤
-│ truth table strip (compact, collapsible)                                    │
-└─────────────────────────────────────────────────────────────────────────────┘
+├ parts tray ─┬──────────────────────── board (canvas, full width) ─────────────────────────┤
+│ only parts  │ ┌ step card ┐                                                               │
+│ unlocked    │ └───────────┘   [switch] KEY 1 ─┐                    ┌──────────────┐        │
+│ so far      │                                 ├── your gates ──────●▸ MACHINE    │        │
+│             │                 [switch] KEY 2 ─┘                    │ (rocket/hatch │        │
+│             │                                                      │  drawn live)  │        │
+│             │  zoom/fit (bottom-left)                              └──────────────┘        │
+├─────────────┴────────────────────────────────────────────────────────────────────────────┤
+│ truth table strip (compact, collapsible)                                                  │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
 * mode switch only appears when the mission allows more than one mode.
 ```
 
