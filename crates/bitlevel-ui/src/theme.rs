@@ -284,8 +284,10 @@ pub fn card() -> Div {
     materials::panel(Elevation::Raised).v_flex().gap_2().p_3()
 }
 
-/// Restrained status badge for short states, counts, or classifications.
+/// Flat status badge: tinted fill + accent text, no outline.
 pub fn badge(label: impl Into<SharedString>, accent: Rgba) -> Div {
+    let mut tint = accent;
+    tint.a = 0.16;
     div()
         .h_flex()
         .items_center()
@@ -293,18 +295,15 @@ pub fn badge(label: impl Into<SharedString>, accent: Rgba) -> Div {
         .whitespace_nowrap()
         .px_2()
         .py_0p5()
-        .rounded(px(2.0))
-        .bg(rgb(STEEL_900))
-        .border_1()
-        .border_color(accent)
-        .font_family(FONT_MONO)
+        .rounded(px(3.0))
+        .bg(tint)
         .text_size(px(T11))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(accent)
         .child(label.into())
 }
 
-/// Compact telemetry pill with explicit background & foreground hex colors.
+/// Flat pill with explicit background & foreground hex colors.
 pub fn icon_pill(label: impl Into<SharedString>, bg_hex: u32, fg_hex: u32) -> Div {
     div()
         .h_flex()
@@ -314,185 +313,34 @@ pub fn icon_pill(label: impl Into<SharedString>, bg_hex: u32, fg_hex: u32) -> Di
         .whitespace_nowrap()
         .px_2()
         .py_0p5()
-        .rounded(px(2.0))
+        .rounded(px(3.0))
         .bg(rgb(bg_hex))
-        .border_1()
-        .border_color(rgb(STEEL_500))
-        .font_family(FONT_MONO)
         .text_size(px(T11))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(fg_hex))
         .child(label.into())
 }
 
-/// Subtle monospace keyboard shortcut cap (e.g., `⌘⏎`, `Space`).
+/// Quiet monospace keyboard shortcut cap (e.g., `⌘⏎`).
 pub fn kbd_cap(shortcut: impl Into<SharedString>, on_accent: bool) -> Div {
-    let (bg_col, border_col, fg_col) = if on_accent {
-        (rgba_hex(STEEL_950, 0.24), rgba_hex(STEEL_950, 0.38), rgb(STEEL_950))
+    let (bg_col, fg_col) = if on_accent {
+        (rgba_hex(STEEL_950, 0.18), rgb(STEEL_950))
     } else {
-        (rgb(STEEL_900), rgb(STEEL_500), rgb(INK_3))
+        (rgb(STEEL_900), rgb(INK_3))
     };
-
     div()
         .px_1()
         .py(px(1.0))
-        .rounded(px(2.0))
+        .rounded(px(3.0))
         .bg(bg_col)
-        .border_1()
-        .border_color(border_col)
         .font_family(FONT_MONO)
         .text_size(px(T11))
         .text_color(fg_col)
         .child(shortcut.into())
 }
 
-/// Tactile gunmetal 28px top-bar / workbench plate button.
-pub fn top_bar_btn(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-) -> Stateful<Div> {
-    let (bg_col, border_col, text_col, weight) = if active {
-        (
-            rgb(STEEL_900).into(),
-            rgb(AMBER),
-            rgb(INK),
-            FontWeight::SEMIBOLD,
-        )
-    } else {
-        (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(STEEL_700), 0.0),
-                linear_color_stop(rgb(STEEL_800), 1.0),
-            ),
-            rgb(STEEL_500),
-            rgb(INK_2),
-            FontWeight::MEDIUM,
-        )
-    };
-
-    div()
-        .id(id)
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .gap_1()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .h(px(28.0))
-        .px_2()
-        .rounded(px(3.0))
-        .cursor(CursorStyle::Arrow)
-        .bg(bg_col)
-        .border_1()
-        .border_color(border_col)
-        .font_family(FONT_MONO)
-        .text_size(px(T11))
-        .font_weight(weight)
-        .text_color(text_col)
-        .shadow(if active {
-            materials::elevation_shadows(Elevation::Recessed)
-        } else {
-            materials::elevation_shadows(Elevation::Flush)
-        })
-        .hover(move |s| {
-            if active {
-                s.bg(rgb(STEEL_900))
-            } else {
-                s.bg(rgb(STEEL_600))
-                    .border_color(rgb(STEEL_RIM_HI))
-                    .text_color(rgb(INK))
-            }
-        })
-        .active(|s| s.bg(rgb(STEEL_900)).border_color(rgb(STEEL_500)))
-        .child(label.into())
-}
-
-/// Compact square/plate icon toggle button (`28px` height) for pop-out triggers and transport icons.
-pub fn icon_toggle_btn(
-    id: impl Into<ElementId>,
-    glyph: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    let (bg_col, border_col, text_col) = if selected {
-        (rgb(STEEL_900).into(), rgb(AMBER), rgb(AMBER))
-    } else {
-        (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(STEEL_700), 0.0),
-                linear_color_stop(rgb(STEEL_800), 1.0),
-            ),
-            rgb(STEEL_500),
-            rgb(INK_2),
-        )
-    };
-
-    div()
-        .id(id)
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .min_w(px(28.0))
-        .h(px(28.0))
-        .px_1p5()
-        .rounded(px(3.0))
-        .cursor(CursorStyle::Arrow)
-        .bg(bg_col)
-        .border_1()
-        .border_color(border_col)
-        .font_family(FONT_MONO)
-        .text_size(px(T11))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(text_col)
-        .shadow(if selected {
-            materials::elevation_shadows(Elevation::Recessed)
-        } else {
-            materials::elevation_shadows(Elevation::Flush)
-        })
-        .hover(move |s| {
-            if selected {
-                s.bg(rgb(STEEL_900))
-            } else {
-                s.bg(rgb(STEEL_600))
-                    .border_color(rgb(STEEL_RIM_HI))
-                    .text_color(rgb(INK))
-            }
-        })
-        .active(|s| s.bg(rgb(STEEL_900)).border_color(rgb(STEEL_500)))
-        .child(glyph.into())
-}
-
-/// Interactive native-desktop action button (primary accent gradient or beveled gunmetal steel).
-pub fn action_btn(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    accent: Option<u32>,
-) -> Stateful<Div> {
-    let (bg_col, border_col, text_col) = match accent {
-        Some(col) => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(col), 0.0),
-                linear_color_stop(rgba_hex(col, 0.84), 1.0),
-            ),
-            rgb(col),
-            rgb(STEEL_950),
-        ),
-        None => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(STEEL_700), 0.0),
-                linear_color_stop(rgb(STEEL_800), 1.0),
-            ),
-            rgb(STEEL_500),
-            rgb(INK),
-        ),
-    };
-
+/// Shared flat button body (DESIGN.md: flat fills, no borders/shadows/gradients).
+fn flat_btn(id: impl Into<ElementId>, bg: Rgba, hover: Rgba, pressed: Rgba, fg: Rgba) -> Stateful<Div> {
     div()
         .id(id)
         .h_flex()
@@ -502,35 +350,54 @@ pub fn action_btn(
         .flex_shrink_0()
         .whitespace_nowrap()
         .h(px(28.0))
-        .px_2p5()
-        .rounded(px(3.0))
+        .px_2()
+        .rounded(px(4.0))
         .cursor(CursorStyle::Arrow)
-        .bg(bg_col)
-        .border_1()
-        .border_color(border_col)
-        .font_family(FONT_MONO)
-        .text_size(px(T11))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(text_col)
-        .shadow(materials::elevation_shadows(Elevation::Flush))
-        .hover(move |s| {
-            if accent.is_some() {
-                s.opacity(0.92)
-            } else {
-                s.bg(rgb(STEEL_600)).border_color(rgb(STEEL_RIM_HI))
-            }
-        })
-        .active(move |s| {
-            if accent.is_some() {
-                s.opacity(0.80)
-            } else {
-                s.bg(rgb(STEEL_900)).border_color(rgb(STEEL_500))
-            }
-        })
-        .child(label.into())
+        .bg(bg)
+        .text_size(px(T13))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
 }
 
-/// Quiet ghost-style toolbar button for secondary commands and dock toggles.
+/// Secondary toolbar button; `active` = toggled on (amber-tinted fill).
+pub fn top_bar_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    let (bg, hover, fg) = if active {
+        (rgba_hex(AMBER, 0.16), rgba_hex(AMBER, 0.22), rgb(AMBER))
+    } else {
+        (rgba_hex(STEEL_700, 0.0), rgb(STEEL_700), rgb(INK_2))
+    };
+    flat_btn(id, bg, hover, rgb(STEEL_900), fg).child(label.into())
+}
+
+/// Square icon toggle (28px); `selected` = amber-tinted fill.
+pub fn icon_toggle_btn(
+    id: impl Into<ElementId>,
+    glyph: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    top_bar_btn(id, glyph, selected).min_w(px(28.0)).px_1p5()
+}
+
+/// Action button: `Some(color)` = flat filled primary with dark text, `None` = flat secondary.
+pub fn action_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    accent: Option<u32>,
+) -> Stateful<Div> {
+    let btn = match accent {
+        Some(col) => flat_btn(id, rgb(col), rgba_hex(col, 0.9), rgba_hex(col, 0.8), rgb(STEEL_950)),
+        None => flat_btn(id, rgb(STEEL_700), rgb(STEEL_600), rgb(STEEL_900), rgb(INK)),
+    };
+    btn.px_2p5().child(label.into())
+}
+
+/// Ghost button: text only, fill on hover.
 pub fn ghost_btn(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -539,7 +406,7 @@ pub fn ghost_btn(
     top_bar_btn(id, label, selected)
 }
 
-/// Consistent engraved steel section header bar for drawers and pop-out sheets.
+/// Flat section header for drawers and pop-out sheets.
 pub fn section_header(title: impl Into<SharedString>) -> Div {
     div()
         .h_flex()
@@ -547,16 +414,8 @@ pub fn section_header(title: impl Into<SharedString>) -> Div {
         .justify_between()
         .h(px(34.0))
         .px_3()
-        .bg(linear_gradient(
-            180.0,
-            linear_color_stop(rgb(STEEL_700), 0.0),
-            linear_color_stop(rgb(STEEL_800), 1.0),
-        ))
-        .border_b_1()
-        .border_color(rgb(STEEL_500))
-        .font_family(FONT_DISPLAY)
-        .text_size(px(T15))
-        .font_weight(FontWeight::BOLD)
+        .text_size(px(T13))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(INK_2))
         .child(title.into())
 }
