@@ -679,6 +679,68 @@ fn signal_state_label(val: Option<&LogicVec>, width: usize) -> &'static str {
 /// Paint one line of default UI-sans text. `align` places `anchor_x` at the left edge (0.0), the
 /// center (0.5) or the right edge (1.0) of the text; `center_y` is the vertical center.
 #[allow(clippy::too_many_arguments)]
+/// Human name for a pin: mission ports use their machine label ("HATCH SHUT"), gate pins read
+/// "NAND input a" / "NAND output" instead of raw `NAND.a` / `Y.in`.
+fn pin_display_name(
+    ctrl: &crate::controller::GameController,
+    node: &bitlevel_core::SchematicNode,
+    pin_name: &str,
+    dir: PortDir,
+) -> String {
+    match &node.kind {
+        SchematicNodeKind::InputPort { name, .. }
+        | SchematicNodeKind::OutputPort { name, .. }
+        | SchematicNodeKind::InOutPort { name, .. } => ctrl.port_display_label(name),
+        _ if dir == PortDir::Output => format!("{} output", node.label),
+        _ => format!("{} input {}", node.label, pin_name),
+    }
+}
+
+/// What a 1 means on a mission port, in plain words (shown under the port name on the board).
+fn port_caption(ctrl: &crate::controller::GameController, port: &str) -> Option<&'static str> {
+    use bitlevel_curriculum::PortRole::*;
+    Some(match ctrl.active_mission.as_ref()?.label_for(port)?.role {
+        Key => "turned = 1",
+        Switch => "on = 1",
+        Button => "pressed = 1",
+        Clock => "clock",
+        Lamp => "lit = 1",
+        Actuator => "runs at 1",
+        DipBank | Display | Meter => return None,
+    })
+}
+
+/// Port name beside a switch/lamp, with its caption underneath when it has one.
+#[allow(clippy::too_many_arguments)]
+fn paint_port_name(
+    window: &mut Window,
+    cx: &mut App,
+    node: &NodePaintItem,
+    x: f32,
+    mid_y: f32,
+    label_px: f32,
+    label_col: Rgba,
+    z: f32,
+    align: f32,
+) {
+    let has_caption = node.caption.is_some() && z >= 0.7;
+    let name_y = if has_caption { mid_y - 7.0 * z } else { mid_y };
+    paint_ui_text(window, cx, node.label.clone(), x, name_y, label_px, FontWeight::MEDIUM, label_col, align);
+    if let Some(cap) = node.caption.filter(|_| has_caption) {
+        paint_ui_text(
+            window,
+            cx,
+            cap,
+            x,
+            mid_y + 9.0 * z,
+            (label_px * 0.8).max(theme::T11),
+            FontWeight::NORMAL,
+            theme::rgba_hex(theme::INK_3, node.alpha),
+            align,
+        );
+    }
+}
+
 fn paint_ui_text(
     window: &mut Window,
     cx: &mut App,
@@ -932,6 +994,8 @@ struct NodePaintItem {
     y_settle_px: f32,
     /// World x of the machine device's left edge when this output port is one of its terminals.
     terminal_edge: Option<f32>,
+    /// Plain meaning of a 1 on this port ("turned = 1"), from the mission's port role.
+    caption: Option<&'static str>,
 }
 
 struct DockGhostSnapshot {
@@ -958,7 +1022,8 @@ struct CanvasPaintSnapshot {
     selection_box: Option<(Vec2, Vec2)>,
     dock_ghost: Option<DockGhostSnapshot>,
     device: Option<DeviceItem>,
-    empty_hint: bool,
+    /// Gap between the inputs and the outputs/machine, in world units: (left x, right x, centre y).
+    empty_hint: Option<(f32, f32, f32)>,
 }
 
 fn is_port_kind(kind: &SchematicNodeKind) -> bool {
@@ -1102,6 +1167,12 @@ fn build_paint_snapshot(
                 | SchematicNodeKind::InOutPort { name, .. } => ctrl.port_display_label(name),
                 _ => node.label.clone(),
             };
+            let caption = match &node.kind {
+                SchematicNodeKind::InputPort { name, .. }
+                | SchematicNodeKind::OutputPort { name, .. }
+                | SchematicNodeKind::InOutPort { name, .. } => port_caption(ctrl, name),
+                _ => None,
+            };
 
             let verilog_highlighted = active_verilog_line
                 .zip(node_lines.and_then(|m| m.get(&node.id)))
@@ -1119,6 +1190,7 @@ fn build_paint_snapshot(
 
             NodePaintItem {
                 label,
+                caption,
                 kind: node.kind.clone(),
                 position: node.position,
                 size: node.size,
@@ -1167,10 +1239,25 @@ fn build_paint_snapshot(
         })
     });
 
-    let empty_hint = ctrl.bench_mode == BenchMode::Build
+    let empty_hint = (ctrl.bench_mode == BenchMode::Build
         && ctrl.board_is_editable()
         && dock_ghost.is_none()
-        && graph.nodes.iter().all(|n| is_port_kind(&n.kind));
+        && graph.nodes.iter().all(|n| is_port_kind(&n.kind)))
+    .then(|| {
+        let ins = graph.nodes.iter().filter(|n| matches!(n.kind, SchematicNodeKind::InputPort { .. } | SchematicNodeKind::InOutPort { .. }));
+        let left = ins.clone().map(|n| n.position.x + n.size.x).fold(f32::MIN, f32::max);
+        let outs_left = graph
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.kind, SchematicNodeKind::OutputPort { .. }))
+            .map(|n| n.position.x)
+            .chain(device.as_ref().map(|d| d.pos.x))
+            .fold(f32::MAX, f32::min);
+        let ys: Vec<f32> = graph.nodes.iter().map(|n| n.position.y + n.size.y * 0.5).collect();
+        let cy = if ys.is_empty() { 0.0 } else { ys.iter().sum::<f32>() / ys.len() as f32 };
+        (left, outs_left, cy)
+    })
+    .filter(|(l, r, _)| l.is_finite() && r.is_finite() && r > l);
 
     CanvasPaintSnapshot {
         viewport: ctrl.viewport,
@@ -1257,10 +1344,15 @@ fn paint_schematic_canvas(
         paint_board_grid(bounds, vp, window);
 
         // 2. Empty-board affordance
-        if snap.empty_hint {
-            let (hw, hh) = (300.0, 72.0);
-            let cxp = origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
-            let cyp = origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
+        if let Some((gl, gr, gy)) = snap.empty_hint {
+            // Sit in the gap between inputs and outputs, never across a terminal lead.
+            let left = world_to_screen(Vec2::new(gl, gy), vp, origin);
+            let right = world_to_screen(Vec2::new(gr, gy), vp, origin).x.as_f32();
+            let gap = right - left.x.as_f32();
+            let (hw, hh) = ((gap - 48.0).min(300.0), 72.0);
+            let cxp = left.x.as_f32() + gap * 0.5;
+            let cyp = left.y.as_f32();
+            if hw >= 140.0 {
             let mut pb = PathBuilder::stroke(px(1.5)).dash_array(&[px(6.0), px(5.0)]);
             let (x0, y0, x1, y1) = (cxp - hw * 0.5, cyp - hh * 0.5, cxp + hw * 0.5, cyp + hh * 0.5);
             pb.add_polygon(
@@ -1286,6 +1378,7 @@ fn paint_schematic_canvas(
                 rgb(theme::INK_3),
                 0.5,
             );
+            }
         }
 
         // 3. Machine device (under wires so terminal leads read on top)
@@ -1512,30 +1605,12 @@ fn paint_node(
             let mid_y = tl.y.as_f32() + h * 0.5;
             match node.kind {
                 SchematicNodeKind::InputPort { .. } | SchematicNodeKind::InOutPort { .. } => {
-                    paint_ui_text(
-                        window,
-                        cx,
-                        node.label.clone(),
-                        tl.x.as_f32() - PORT_LABEL_GAP * z,
-                        mid_y,
-                        label_px,
-                        FontWeight::MEDIUM,
-                        label_col,
-                        1.0,
-                    );
+                    let x = tl.x.as_f32() - PORT_LABEL_GAP * z;
+                    paint_port_name(window, cx, node, x, mid_y, label_px, label_col, z, 1.0);
                 }
                 SchematicNodeKind::OutputPort { .. } | SchematicNodeKind::Probe { .. } => {
-                    paint_ui_text(
-                        window,
-                        cx,
-                        node.label.clone(),
-                        tl.x.as_f32() + w + PORT_LABEL_GAP * z,
-                        mid_y,
-                        label_px,
-                        FontWeight::MEDIUM,
-                        label_col,
-                        0.0,
-                    );
+                    let x = tl.x.as_f32() + w + PORT_LABEL_GAP * z;
+                    paint_port_name(window, cx, node, x, mid_y, label_px, label_col, z, 0.0);
                 }
                 _ => {}
             }
@@ -1683,7 +1758,7 @@ pub(crate) fn describe_hover_target(
         };
         return Some(HoverReadout {
             kind_tag,
-            title: format!("{}.{}", node.label, pin.name),
+            title: pin_display_name(ctrl, node, &pin.name, pin.dir),
             width_bits: pin.width,
             value_text: format_compact_val(val.as_ref(), pin.width),
             state_label: signal_state_label(val.as_ref(), pin.width),
@@ -1708,7 +1783,7 @@ pub(crate) fn describe_hover_target(
             .and_then(|n| {
                 n.pins
                     .get(wire.from.index as usize)
-                    .map(|p| format!("{}.{}", n.label, p.name))
+                    .map(|p| format!("From {}", pin_display_name(ctrl, n, &p.name, p.dir)))
             })
             .unwrap_or_else(|| "trace".into());
         return Some(HoverReadout {
@@ -2171,7 +2246,11 @@ fn render_wiring_chip(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Optio
         SchematicNodeKind::InputPort { name, .. }
         | SchematicNodeKind::OutputPort { name, .. }
         | SchematicNodeKind::InOutPort { name, .. } => app.controller.port_display_label(name),
-        _ => format!("{}.{}", node.label, pin_name),
+        _ => node
+            .pins
+            .get(src_pin.index as usize)
+            .map(|p| pin_display_name(&app.controller, node, pin_name, p.dir))
+            .unwrap_or_else(|| node.label.clone()),
     };
 
     Some(

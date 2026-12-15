@@ -563,6 +563,35 @@ pub fn render_concept(
             .child(lesson_panel::render_markdown(&spec.lesson_markdown))
     });
 
+    // The mission's story explains what the board's switches and lamps are (e.g. who holds KEY 1).
+    let situation = app
+        .controller
+        .active_mission
+        .as_ref()
+        .map(|m| m.situation.clone())
+        .filter(|s| !s.trim().is_empty());
+    let story = situation.map(|text| {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pb_3()
+            .border_b_1()
+            .border_color(rgb(theme::STEEL_600))
+            .child(
+                div()
+                    .text_size(px(theme::T13))
+                    .text_color(rgb(theme::INK_3))
+                    .child(format!("Mission {} · the situation", spec.id.0)),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::T15))
+                    .line_height(px(22.0))
+                    .text_color(rgb(theme::INK_2))
+                    .child(text),
+            )
+    });
     let card = div()
         .id("guide-concept-card")
         .track_focus(&focus)
@@ -586,6 +615,7 @@ pub fn render_concept(
                 }
             }
         }))
+        .children(story)
         .child(
             div()
                 .flex()
@@ -595,7 +625,7 @@ pub fn render_concept(
                     div()
                         .text_size(px(theme::T13))
                         .text_color(rgb(theme::INK_3))
-                        .child(format!("Mission {} · the idea", spec.id.0)),
+                        .child("The idea"),
                 )
                 .child(
                     div()
