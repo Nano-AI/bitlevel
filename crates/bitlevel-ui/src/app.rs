@@ -1,15 +1,12 @@
-//! Root GPUI application view (`BitLevelApp`) implementing BitLevel's Solder-Mask Flight Bench:
-//! 72px avionics Mission Bar, 56px+240px KSP-style Parts Bay (responsive flyout < 1180px),
-//! 40px Bench-Mode Selector (`BUILD` / `VERILOG -> HARDWARE` / `FIRMWARE`), live PCB Canvas +
-//! resizable Code Editor, 300px Machine Bay (248px < 1320px), docked 120px Test Panel, and
-//! floating overlays (`Payoff`, `Brief`, `Map`, `Waveform`, `AsicDie`, `Inspector`, status toast).
+//! Root GPUI application view (`BitLevelApp`): 52px top bar, 200px parts tray, the board (full
+//! width; the mission's machine lives on it), optional code editor, the compact truth-table strip,
+//! and floating overlays (`Payoff`, `Brief`, `Map`, `Waveform`, `AsicDie`, `Inspector`, toast).
 
 use crate::asic_floorplan;
 use crate::campaign_map;
 use crate::coachmarks;
 use crate::guide_steps;
 use crate::code_editor;
-use crate::contraptions;
 use crate::controller::{AppScreen, BenchMode, EditorTab, GameController};
 use crate::external_editor::ExternalEditorBridge;
 use crate::inspector_panel;
@@ -44,6 +41,7 @@ gpui_kit::actions!(
         ToggleCodeSplit,
         ToggleWaveform,
         ToggleGuide,
+        ToggleInspector,
         OpenExternalEditor,
         QuitApp,
     ]
@@ -62,6 +60,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-k", ToggleCodeSplit, Some("BitLevelApp")),
         KeyBinding::new("cmd-w", ToggleWaveform, Some("BitLevelApp")),
         KeyBinding::new("cmd-/", ToggleGuide, Some("BitLevelApp")),
+        KeyBinding::new("cmd-d", ViewAsicDie, Some("BitLevelApp")),
+        KeyBinding::new("cmd-i", ToggleInspector, Some("BitLevelApp")),
         KeyBinding::new("cmd-e", OpenExternalEditor, Some("BitLevelApp")),
         KeyBinding::new("cmd-q", QuitApp, Some("BitLevelApp")),
     ]);
@@ -212,7 +212,7 @@ pub struct BitLevelApp {
     // Phase 6 Flight Bench shell state
     pub parts_bay_open: bool,
     pub parts_category: PartCategory,
-    pub machine_bay_open: bool,
+    pub truth_table_collapsed: bool,
     pub brief_open: bool,
     pub payoff: Option<payoff::PayoffRun>,
     /// Mission-bar checks cache: `(netlist hash, input generation, passing, total)`.
@@ -321,7 +321,7 @@ impl BitLevelApp {
             show_victory_stamp: false,
             parts_bay_open: true,
             parts_category: PartCategory::default(),
-            machine_bay_open: true,
+            truth_table_collapsed: false,
             brief_open: false,
             payoff: None,
             checks_cache: None,
@@ -734,6 +734,34 @@ impl BitLevelApp {
         cx.notify();
     }
 
+    /// Escape closes the topmost overlay (payoff, brief, pop-out, floating code) before anything
+    /// underneath sees the key, then hands keyboard focus back to the board.
+    fn capture_escape(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key != "escape" || self.is_code_editor_focused(window, cx) {
+            return;
+        }
+        let closed = if payoff::handle_escape(self, cx) {
+            true
+        } else if self.brief_open {
+            self.brief_open = false;
+            true
+        } else if self.active_popout.is_some() {
+            self.active_popout = None;
+            true
+        } else if self.code_layout == CodeSplitMode::Float {
+            self.code_layout = CodeSplitMode::Hidden;
+            true
+        } else {
+            false
+        };
+        if closed {
+            let board = schematic_canvas::ui_state(window, cx).read(cx).canvas_focus.clone();
+            window.focus(&board, cx);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Never intercept typing while an embedded code editor holds focus.
         if self.is_code_editor_focused(window, cx) {
@@ -744,14 +772,6 @@ impl BitLevelApp {
         let mods = &ev.keystroke.modifiers;
 
         if key == "escape" {
-            if payoff::handle_escape(self, cx) {
-                return;
-            }
-            if self.brief_open {
-                self.brief_open = false;
-                cx.notify();
-                return;
-            }
             if self.dock_drag.is_some() {
                 self.dock_drag = None;
                 cx.notify();
@@ -759,16 +779,6 @@ impl BitLevelApp {
             }
             if self.controller.wiring_from_pin.is_some() {
                 self.controller.wiring_from_pin = None;
-                cx.notify();
-                return;
-            }
-            if self.active_popout.is_some() {
-                self.active_popout = None;
-                cx.notify();
-                return;
-            }
-            if self.code_layout == CodeSplitMode::Float {
-                self.code_layout = CodeSplitMode::Hidden;
                 cx.notify();
                 return;
             }
@@ -789,21 +799,6 @@ impl BitLevelApp {
             self.parts_bay_open = !self.parts_bay_open;
             cx.notify();
             return;
-        }
-
-        // Keys `1`..`6` select the corresponding parts bay category
-        if !mods.platform && !mods.control && !mods.alt && !mods.shift && key.len() == 1 {
-            let b = key.as_bytes()[0];
-            if (b'1'..=b'6').contains(&b) {
-                let slot = b - b'0';
-                let verilog_mode = self.controller.bench_mode == BenchMode::VerilogHw;
-                if let Some(cat) = PartCategory::from_shortcut_slot(slot, verilog_mode) {
-                    self.parts_category = cat;
-                    self.parts_bay_open = true;
-                    cx.notify();
-                    return;
-                }
-            }
         }
 
         // `?` (Shift+/ or literal `?`) toggles the mission brief sheet
@@ -848,13 +843,6 @@ impl BitLevelApp {
     }
 
     fn render_workbench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let win_w = window.viewport_size().width.as_f32();
-        let machine_w = if win_w < 1320.0 {
-            248.0
-        } else {
-            contraptions::BAY_W
-        };
-
         let is_verilog_hw = self.controller.bench_mode == BenchMode::VerilogHw;
 
         let main_stage: AnyElement = if is_verilog_hw && self.code_layout != CodeSplitMode::Full {
@@ -939,14 +927,7 @@ impl BitLevelApp {
         };
 
         let mission_bar = mission_bar::render(self, window, cx);
-        let mode_selector = mission_bar::render_mode_selector(self, window, cx);
         let parts_bay = parts_bay::render(self, window, cx);
-        let parts_flyout = parts_bay::render_flyout(self, window, cx);
-        let machine_bay = if self.machine_bay_open {
-            contraptions::render_bay(self, window, cx)
-        } else {
-            None
-        };
         let test_panel = if self.code_layout != CodeSplitMode::Full {
             truth_table_strip::render(self, window, cx)
         } else {
@@ -965,9 +946,6 @@ impl BitLevelApp {
                     .bottom_0()
                     .h(px(214.0))
                     .rounded(px(0.0))
-                    .border_0()
-                    .border_t_1()
-                    .border_color(rgb(theme::STEEL_RIM_HI))
                     .child(waveform_view::render(self, window, cx))
                     .into_any_element(),
             ),
@@ -997,7 +975,6 @@ impl BitLevelApp {
                             .h_full()
                             .max_h(px(680.0))
                             .overflow_hidden()
-                            .border_color(rgb(theme::STEEL_RIM_HI))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -1013,7 +990,6 @@ impl BitLevelApp {
                     .bottom(px(12.0))
                     .w(px(320.0))
                     .overflow_hidden()
-                    .border_color(rgb(theme::STEEL_RIM_HI))
                     .child(inspector_panel::render(self, window, cx))
                     .into_any_element(),
             ),
@@ -1040,35 +1016,15 @@ impl BitLevelApp {
             .children(guide_steps::render(self, window, cx))
             .children(status_toast);
 
-        let board_column = div()
-            .v_flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .child(mode_selector)
-            .child(board_area);
-
         let middle_row = div()
             .relative()
             .h_flex()
-            .items_stretch() // h_flex defaults to items_center, which collapses the board column
+            .items_stretch() // h_flex defaults to items_center, which collapses the board
             .flex_1()
             .min_w_0()
             .min_h_0()
             .child(parts_bay)
-            .child(board_column)
-            .when_some(machine_bay, |row, bay| {
-                row.child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(machine_w))
-                        .h_full()
-                        .border_l_1()
-                        .border_color(rgb(theme::STEEL_500))
-                        .child(bay),
-                )
-            })
-            .children(parts_flyout);
+            .child(board_area);
 
         let body = div()
             .relative()
@@ -1103,7 +1059,7 @@ impl BitLevelApp {
             .into_any_element()
     }
 
-    /// Render the bottom-left floating toast (3px left accent bar + path-drawn check or cross).
+    /// Render the bottom-left floating toast (flat, path-drawn check or cross).
     fn render_status_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let banner = self.status_banner.as_ref()?;
         let is_err = banner.is_error;
@@ -1148,13 +1104,11 @@ impl BitLevelApp {
                 .h_flex()
                 .items_center()
                 .gap_2p5()
-                .pr_2()
-                .pl_0()
+                .pr_1()
+                .pl_3()
                 .py_1p5()
                 .overflow_hidden()
-                .border_color(rgb(theme::STEEL_RIM_HI))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().w(px(3.0)).h(px(24.0)).bg(rgb(accent_hex)))
                 .child(glyph)
                 .child(
                     div()
@@ -1236,11 +1190,17 @@ impl Render for BitLevelApp {
             .on_action(cx.listener(|app, _: &ToggleGuide, _, cx| {
                 app.toggle_popout(PopoutPanel::Guide, cx);
             }))
+            .on_action(cx.listener(|app, _: &ToggleInspector, _, cx| {
+                app.toggle_popout(PopoutPanel::Inspector, cx);
+            }))
             .on_action(cx.listener(|app, _: &OpenExternalEditor, _, cx| {
                 app.open_active_in_external_editor(cx);
             }))
             .on_action(cx.listener(|_app, _: &QuitApp, _, cx| {
                 cx.quit();
+            }))
+            .capture_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
+                app.capture_escape(ev, window, cx);
             }))
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 app.handle_key_down(ev, window, cx);

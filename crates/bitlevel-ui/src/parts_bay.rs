@@ -220,66 +220,75 @@ fn pin_summary(pins: &[VectorPinStub]) -> String {
 /// Tooltip text and optional mini truth table for a part.
 fn spec_for_kind(kind: &SchematicNodeKind) -> PartSpec {
     let title = part_name(kind);
-    let (usage, truth_headers, truth_rows): (&'static str, &'static [&'static str], &'static [&'static [u8]]) =
-        match kind {
-            SchematicNodeKind::Primitive(CellKind::Nand) => (
-                "Outputs 0 only when both inputs are 1.",
-                &["A", "B", "Y"],
-                &[&[0, 0, 1], &[0, 1, 1], &[1, 0, 1], &[1, 1, 0]],
-            ),
-            SchematicNodeKind::Primitive(CellKind::Not) => {
-                ("Flips its input: 0 becomes 1, 1 becomes 0.", &["A", "Y"], &[&[0, 1], &[1, 0]])
+    let (usage, truth_headers, truth_rows): (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static [u8]],
+    ) = match kind {
+        SchematicNodeKind::Primitive(CellKind::Nand) => (
+            "Outputs 0 only when both inputs are 1.",
+            &["A", "B", "Y"],
+            &[&[0, 0, 1], &[0, 1, 1], &[1, 0, 1], &[1, 1, 0]],
+        ),
+        SchematicNodeKind::Primitive(CellKind::Not) => (
+            "Flips its input: 0 becomes 1, 1 becomes 0.",
+            &["A", "Y"],
+            &[&[0, 1], &[1, 0]],
+        ),
+        SchematicNodeKind::Primitive(CellKind::And) => (
+            "Outputs 1 only when both inputs are 1.",
+            &["A", "B", "Y"],
+            &[&[0, 0, 0], &[0, 1, 0], &[1, 0, 0], &[1, 1, 1]],
+        ),
+        SchematicNodeKind::Primitive(CellKind::Or) => (
+            "Outputs 1 when either input is 1.",
+            &["A", "B", "Y"],
+            &[&[0, 0, 0], &[0, 1, 1], &[1, 0, 1], &[1, 1, 1]],
+        ),
+        SchematicNodeKind::Primitive(CellKind::Nor) => (
+            "Outputs 1 only when both inputs are 0.",
+            &["A", "B", "Y"],
+            &[&[0, 0, 1], &[0, 1, 0], &[1, 0, 0], &[1, 1, 0]],
+        ),
+        SchematicNodeKind::Primitive(CellKind::Xor) => (
+            "Outputs 1 when the inputs differ.",
+            &["A", "B", "Y"],
+            &[&[0, 0, 0], &[0, 1, 1], &[1, 0, 1], &[1, 1, 0]],
+        ),
+        SchematicNodeKind::Primitive(CellKind::Xnor) => (
+            "Outputs 1 when the inputs match.",
+            &["A", "B", "Y"],
+            &[&[0, 0, 1], &[0, 1, 0], &[1, 0, 0], &[1, 1, 1]],
+        ),
+        SchematicNodeKind::Primitive(CellKind::Mux { .. }) => {
+            ("Passes a through when sel is 0, b when sel is 1.", &[], &[])
+        }
+        SchematicNodeKind::Primitive(CellKind::Dff { .. }) => {
+            ("Copies D to Q on every rising clock edge.", &[], &[])
+        }
+        SchematicNodeKind::Primitive(CellKind::Sram { .. }) => (
+            "A small bank of memory you read and write by address.",
+            &[],
+            &[],
+        ),
+        SchematicNodeKind::Primitive(CellKind::Const(v)) => {
+            if v.to_u128() != Some(0) {
+                ("A wire that is always 1.", &[], &[])
+            } else {
+                ("A wire that is always 0.", &[], &[])
             }
-            SchematicNodeKind::Primitive(CellKind::And) => (
-                "Outputs 1 only when both inputs are 1.",
-                &["A", "B", "Y"],
-                &[&[0, 0, 0], &[0, 1, 0], &[1, 0, 0], &[1, 1, 1]],
-            ),
-            SchematicNodeKind::Primitive(CellKind::Or) => (
-                "Outputs 1 when either input is 1.",
-                &["A", "B", "Y"],
-                &[&[0, 0, 0], &[0, 1, 1], &[1, 0, 1], &[1, 1, 1]],
-            ),
-            SchematicNodeKind::Primitive(CellKind::Nor) => (
-                "Outputs 1 only when both inputs are 0.",
-                &["A", "B", "Y"],
-                &[&[0, 0, 1], &[0, 1, 0], &[1, 0, 0], &[1, 1, 0]],
-            ),
-            SchematicNodeKind::Primitive(CellKind::Xor) => (
-                "Outputs 1 when the inputs differ.",
-                &["A", "B", "Y"],
-                &[&[0, 0, 0], &[0, 1, 1], &[1, 0, 1], &[1, 1, 0]],
-            ),
-            SchematicNodeKind::Primitive(CellKind::Xnor) => (
-                "Outputs 1 when the inputs match.",
-                &["A", "B", "Y"],
-                &[&[0, 0, 1], &[0, 1, 0], &[1, 0, 0], &[1, 1, 1]],
-            ),
-            SchematicNodeKind::Primitive(CellKind::Mux { .. }) => {
-                ("Passes a through when sel is 0, b when sel is 1.", &[], &[])
-            }
-            SchematicNodeKind::Primitive(CellKind::Dff { .. }) => {
-                ("Copies D to Q on every rising clock edge.", &[], &[])
-            }
-            SchematicNodeKind::Primitive(CellKind::Sram { .. }) => {
-                ("A small bank of memory you read and write by address.", &[], &[])
-            }
-            SchematicNodeKind::Primitive(CellKind::Const(v)) => {
-                if v.to_u128() != Some(0) {
-                    ("A wire that is always 1.", &[], &[])
-                } else {
-                    ("A wire that is always 0.", &[], &[])
-                }
-            }
-            SchematicNodeKind::ClockSource { .. } => {
-                ("Ticks between 0 and 1 to step memory parts.", &[], &[])
-            }
-            SchematicNodeKind::Probe { .. } => ("Shows the value on any wire.", &[], &[]),
-            SchematicNodeKind::InputPort { .. } => ("A switch you flip by hand.", &[], &[]),
-            SchematicNodeKind::OutputPort { .. } => ("A lamp your circuit lights.", &[], &[]),
-            SchematicNodeKind::CustomComponent(_) => ("A packaged chip with a tested circuit inside.", &[], &[]),
-            _ => ("Ready to wire on the board.", &[], &[]),
-        };
+        }
+        SchematicNodeKind::ClockSource { .. } => {
+            ("Ticks between 0 and 1 to step memory parts.", &[], &[])
+        }
+        SchematicNodeKind::Probe { .. } => ("Shows the value on any wire.", &[], &[]),
+        SchematicNodeKind::InputPort { .. } => ("A switch you flip by hand.", &[], &[]),
+        SchematicNodeKind::OutputPort { .. } => ("A lamp your circuit lights.", &[], &[]),
+        SchematicNodeKind::CustomComponent(_) => {
+            ("A packaged chip with a tested circuit inside.", &[], &[])
+        }
+        _ => ("Ready to wire on the board.", &[], &[]),
+    };
     PartSpec {
         title,
         usage,
@@ -293,11 +302,31 @@ fn locked_previews(unlocked: &[SchematicNodeKind]) -> Vec<LockedPreview> {
     let prim = SchematicNodeKind::Primitive;
     let ic = |id: &str| SchematicNodeKind::CustomComponent(ComponentRef::new(id, 1));
     let all = vec![
-        LockedPreview { kind: prim(CellKind::Not), title: "NOT", opens_in: "1.03" },
-        LockedPreview { kind: prim(CellKind::And), title: "AND", opens_in: "1.04" },
-        LockedPreview { kind: prim(CellKind::Or), title: "OR", opens_in: "1.04" },
-        LockedPreview { kind: prim(CellKind::Nor), title: "NOR", opens_in: "1.05" },
-        LockedPreview { kind: prim(CellKind::Xor), title: "XOR", opens_in: "1.05" },
+        LockedPreview {
+            kind: prim(CellKind::Not),
+            title: "NOT",
+            opens_in: "1.03",
+        },
+        LockedPreview {
+            kind: prim(CellKind::And),
+            title: "AND",
+            opens_in: "1.04",
+        },
+        LockedPreview {
+            kind: prim(CellKind::Or),
+            title: "OR",
+            opens_in: "1.04",
+        },
+        LockedPreview {
+            kind: prim(CellKind::Nor),
+            title: "NOR",
+            opens_in: "1.05",
+        },
+        LockedPreview {
+            kind: prim(CellKind::Xor),
+            title: "XOR",
+            opens_in: "1.05",
+        },
         LockedPreview {
             kind: SchematicNodeKind::Probe { label: "P".into() },
             title: "Probe",
@@ -308,7 +337,11 @@ fn locked_previews(unlocked: &[SchematicNodeKind]) -> Vec<LockedPreview> {
             title: "Mux",
             opens_in: "1.07",
         },
-        LockedPreview { kind: ic("ADD8"), title: "8-bit adder", opens_in: "1.10" },
+        LockedPreview {
+            kind: ic("ADD8"),
+            title: "8-bit adder",
+            opens_in: "1.10",
+        },
         LockedPreview {
             kind: prim(CellKind::Dff {
                 async_reset: true,
@@ -317,9 +350,16 @@ fn locked_previews(unlocked: &[SchematicNodeKind]) -> Vec<LockedPreview> {
             title: "Flip-flop",
             opens_in: "2.01",
         },
-        LockedPreview { kind: ic("REG8"), title: "8-bit register", opens_in: "2.05" },
         LockedPreview {
-            kind: prim(CellKind::Sram { depth: 16, width: 8 }),
+            kind: ic("REG8"),
+            title: "8-bit register",
+            opens_in: "2.05",
+        },
+        LockedPreview {
+            kind: prim(CellKind::Sram {
+                depth: 16,
+                width: 8,
+            }),
             title: "Memory",
             opens_in: "2.07",
         },
@@ -392,9 +432,7 @@ fn build_part_spec_tooltip(spec: PartSpec, _window: &mut Window, cx: &mut App) -
                 .p_3()
                 .gap_2()
                 .rounded(px(5.0))
-                .bg(rgb(theme::STEEL_700))
-                .border_1()
-                .border_color(rgb(theme::STEEL_RIM_HI))
+                .bg(rgb(theme::STEEL_600))
                 .child(
                     div()
                         .text_size(px(14.0))
@@ -517,8 +555,11 @@ fn tray_contents(app: &BitLevelApp) -> Vec<(PartCategory, Vec<SchematicNodeKind>
             out.push((cat, kinds));
         }
     }
+    // Skip reference chips that duplicate a part already in the tray (e.g. a packaged NOT).
+    let shown: BTreeSet<String> = unlocked.iter().map(gate_shapes::dock_tile_label).collect();
     let custom: Vec<_> = collect_custom_ics(app, free_mode)
         .into_iter()
+        .filter(|c| !shown.contains(&c.id.0))
         .map(SchematicNodeKind::CustomComponent)
         .collect();
     if !custom.is_empty() {
@@ -528,18 +569,8 @@ fn tray_contents(app: &BitLevelApp) -> Vec<(PartCategory, Vec<SchematicNodeKind>
 }
 
 /// Tabs (only when 2+ categories have parts).
-fn render_tabs(
-    cats: &[PartCategory],
-    active: PartCategory,
-    cx: &mut Context<BitLevelApp>,
-) -> Div {
-    let mut row = div()
-        .h_flex()
-        .flex_wrap()
-        .gap_1()
-        .px_2()
-        .pt_2()
-        .pb_1();
+fn render_tabs(cats: &[PartCategory], active: PartCategory, cx: &mut Context<BitLevelApp>) -> Div {
+    let mut row = div().h_flex().flex_wrap().gap_1().px_2().pt_2().pb_1();
     for &cat in cats {
         let selected = cat == active;
         let id: SharedString = format!("parts-tab-{}", cat.label()).into();
@@ -582,12 +613,10 @@ fn card_shell(id: SharedString, dimmed: bool) -> Stateful<Div> {
         .gap(px(6.0))
         .rounded(px(5.0))
         .bg(rgb(theme::STEEL_700))
-        .border_1()
-        .border_color(rgb(theme::STEEL_500))
         .cursor(CursorStyle::OpenHand)
         .opacity(if dimmed { 0.45 } else { 1.0 })
-        .hover(|s| s.bg(rgb(theme::STEEL_600)).border_color(rgb(theme::STEEL_RIM_HI)))
-        .active(|s| s.bg(rgb(theme::STEEL_800)))
+        .hover(|s| s.bg(rgb(theme::STEEL_600)))
+        .active(|s| s.bg(rgb(theme::STEEL_900)))
         .tooltip_show_delay(Duration::from_millis(500))
 }
 
@@ -677,8 +706,6 @@ pub fn render(
             .w(px(LATCH_W))
             .h_full()
             .bg(rgb(theme::STEEL_800))
-            .border_r_1()
-            .border_color(rgb(theme::STEEL_500))
             .cursor(CursorStyle::PointingHand)
             .hover(|s| s.bg(rgb(theme::STEEL_700)))
             .tooltip(|w, cx| mission_bar::tooltip("Show parts", Some("Tab"), w, cx))
@@ -749,14 +776,17 @@ pub fn render(
                 let tip = spec.clone();
 
                 card_shell(format!("part-card-{tag}").into(), dragging || !editable)
-                    .when(dragging, |el| el.border_color(rgb(theme::AMBER)))
                     .tooltip(move |w, cx| build_part_spec_tooltip(tip.clone(), w, cx))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             if !app.controller.board_is_editable() {
-                                app.set_status("In Verilog mode the board follows your code.", true, cx);
+                                app.set_status(
+                                    "In Verilog mode the board follows your code.",
+                                    true,
+                                    cx,
+                                );
                                 return;
                             }
                             window.focus(&focus, cx);
@@ -818,15 +848,17 @@ pub fn render(
 
     // One quiet line about the next unlock (campaign only).
     let next_line = (category != PartCategory::Snippets && app.controller.active_level().is_some())
-        .then(|| locked_previews(&app.controller.unlocked_dock_kinds()).into_iter().next())
+        .then(|| {
+            locked_previews(&app.controller.unlocked_dock_kinds())
+                .into_iter()
+                .next()
+        })
         .flatten()
         .map(|p| {
             div()
                 .flex_shrink_0()
                 .px_3()
                 .py_2p5()
-                .border_t_1()
-                .border_color(rgb(theme::STEEL_500))
                 .text_size(px(theme::T13))
                 .text_color(rgb(theme::INK_3))
                 .child(format!("Next: {} unlocks in {}", p.title, p.opens_in))
@@ -858,11 +890,11 @@ pub fn render(
         .w(px(TRAY_W))
         .h_full()
         .bg(rgb(theme::STEEL_800))
-        .border_r_1()
-        .border_color(rgb(theme::STEEL_500))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(bounds_tracker)
-        .when(cats.len() > 1, |el| el.child(render_tabs(&cats, category, cx)))
+        .when(cats.len() > 1, |el| {
+            el.child(render_tabs(&cats, category, cx))
+        })
         .children(budget_line)
         .child(list)
         .children(next_line)

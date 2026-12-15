@@ -129,9 +129,7 @@ pub(crate) fn tooltip(
                 .px_2()
                 .py_1()
                 .rounded(px(4.0))
-                .bg(rgb(theme::STEEL_700))
-                .border_1()
-                .border_color(rgb(theme::STEEL_RIM_HI))
+                .bg(rgb(theme::STEEL_600))
                 .text_size(px(theme::T13))
                 .text_color(rgb(theme::INK))
                 .child(self.0)
@@ -266,12 +264,6 @@ fn icon_button(id: &'static str, active: bool, enabled: bool) -> Stateful<Div> {
         .justify_center()
         .flex_shrink_0()
         .rounded(px(4.0))
-        .border_1()
-        .border_color(if active {
-            rgb(theme::AMBER)
-        } else {
-            rgba(0x0000_0000)
-        })
         .bg(if active {
             rgb(theme::STEEL_950)
         } else {
@@ -291,29 +283,19 @@ fn icon_ink(active: bool) -> u32 {
 }
 
 /// Check pips (8px squares) plus a short `n/m` count.
-fn render_checks(passed: usize, total: usize, last_failed: bool) -> Div {
+fn render_checks(passed: usize, total: usize, last_failed: bool, max_pips: usize) -> Div {
     let all_pass = total > 0 && passed == total;
     let mut row = div().h_flex().items_center().gap(px(3.0));
-    if total <= MAX_PIPS {
+    if total <= max_pips {
         for i in 0..total {
             let lit = i < passed;
-            row = row.child(
-                div()
-                    .size(px(8.0))
-                    .rounded(px(2.0))
-                    .border_1()
-                    .when(lit, |el| {
-                        el.bg(rgb(theme::SIG_ONE))
-                            .border_color(rgb(theme::LAMP_GREEN_BOT))
-                    })
-                    .when(!lit, |el| {
-                        el.bg(rgb(theme::STEEL_900)).border_color(if last_failed {
-                            rgb(theme::SIG_X)
-                        } else {
-                            rgb(theme::STEEL_RIM_HI)
-                        })
-                    }),
-            );
+            row = row.child(div().size(px(8.0)).rounded(px(2.0)).bg(if lit {
+                rgb(theme::SIG_ONE)
+            } else if last_failed {
+                theme::rgba_hex(theme::SIG_X, 0.55)
+            } else {
+                rgb(theme::STEEL_600)
+            }));
         }
     }
     row.child(
@@ -344,9 +326,7 @@ fn render_mode_switch(
         .p(px(2.0))
         .gap(px(2.0))
         .rounded(px(5.0))
-        .bg(rgb(theme::STEEL_900))
-        .border_1()
-        .border_color(rgb(theme::STEEL_500));
+        .bg(rgb(theme::STEEL_900));
     for &mode in modes {
         let (id, label, key) = bench_mode_meta(mode);
         let selected = mode == active;
@@ -383,9 +363,15 @@ fn render_mode_switch(
 /// Render the 52px top bar.
 pub fn render(
     app: &mut BitLevelApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
+    // Narrow windows keep the goal readable by dropping long pip rows (the count stays).
+    let max_pips = if window.viewport_size().width.as_f32() < 1280.0 {
+        4
+    } else {
+        MAX_PIPS
+    };
     let map_open = app.active_popout == Some(PopoutPanel::Map);
     let has_prev = app.prev_level_id().is_some();
     let has_next = app.next_level_id().is_some();
@@ -393,7 +379,6 @@ pub fn render(
     let payoff_caption = payoff::caption(app);
 
     let (passed, total) = cached_truth_checks(app);
-    let all_pass = total > 0 && passed == total;
     let last_failed = app
         .controller
         .last_verification
@@ -475,9 +460,7 @@ pub fn render(
     let goal_el = div()
         .flex_1()
         .min_w_0()
-        .pl_3()
-        .border_l_1()
-        .border_color(rgb(theme::STEEL_500))
+        .pl_2()
         .text_size(px(14.0))
         .line_height(px(18.0))
         .line_clamp(2)
@@ -489,15 +472,12 @@ pub fn render(
         .child(payoff_caption.unwrap_or_else(|| goal.into()));
 
     // Tools: only what this mission has unlocked.
-    let tool = |id: &'static str,
-                g: Glyph,
-                open: bool,
-                label: &'static str,
-                key: Option<&'static str>| {
-        icon_button(id, open, true)
-            .tooltip(move |w, cx| tooltip(label, key, w, cx))
-            .child(glyph(g, icon_ink(open)))
-    };
+    let tool =
+        |id: &'static str, g: Glyph, open: bool, label: &'static str, key: Option<&'static str>| {
+            icon_button(id, open, true)
+                .tooltip(move |w, cx| tooltip(label, key, w, cx))
+                .child(glyph(g, icon_ink(open)))
+        };
     let tools = div()
         .h_flex()
         .items_center()
@@ -505,8 +485,14 @@ pub fn render(
         .flex_shrink_0()
         .when(show_code, |row| {
             row.child(
-                tool("hud-code", Glyph::Code, code_open, "Code editor", Some("⌘B"))
-                    .on_click(cx.listener(|app, _, _, cx| app.toggle_code_split(cx))),
+                tool(
+                    "hud-code",
+                    Glyph::Code,
+                    code_open,
+                    "Code editor",
+                    Some("⌘B"),
+                )
+                .on_click(cx.listener(|app, _, _, cx| app.toggle_code_split(cx))),
             )
         })
         .when(show_wave, |row| {
@@ -525,15 +511,21 @@ pub fn render(
         })
         .when(show_insp, |row| {
             row.child(
-                tool("hud-insp", Glyph::Inspect, insp_open, "Inspector", Some("⌘I")).on_click(
+                tool(
+                    "hud-insp",
+                    Glyph::Inspect,
+                    insp_open,
+                    "Inspector",
+                    Some("⌘I"),
+                )
+                .on_click(
                     cx.listener(|app, _, _, cx| app.toggle_popout(PopoutPanel::Inspector, cx)),
                 ),
             )
         })
         .child(
-            tool("hud-map", Glyph::Map, map_open, "Mission map", Some("⌘M")).on_click(
-                cx.listener(|app, _, _, cx| app.toggle_popout(PopoutPanel::Map, cx)),
-            ),
+            tool("hud-map", Glyph::Map, map_open, "Mission map", Some("⌘M"))
+                .on_click(cx.listener(|app, _, _, cx| app.toggle_popout(PopoutPanel::Map, cx))),
         )
         .child(
             icon_button("hud-brief-btn", brief_open, true)
@@ -556,12 +548,6 @@ pub fn render(
         .rounded(px(5.0))
         .cursor(CursorStyle::PointingHand)
         .bg(rgb(theme::AMBER))
-        .border_1()
-        .border_color(if all_pass {
-            rgb(theme::LAMP_AMBER_TOP)
-        } else {
-            rgb(theme::LAMP_AMBER_BOT)
-        })
         .text_color(rgb(theme::STEEL_950))
         .hover(|s| s.bg(rgb(theme::LAMP_AMBER_TOP)))
         .active(|s| s.bg(rgb(theme::LAMP_AMBER_BOT)))
@@ -590,11 +576,11 @@ pub fn render(
         .px_2()
         .gap_3()
         .bg(rgb(theme::STEEL_800))
-        .border_b_1()
-        .border_color(rgb(theme::STEEL_500))
         .child(nav)
         .child(goal_el)
-        .when(total > 0, |row| row.child(render_checks(passed, total, last_failed)))
+        .when(total > 0, |row| {
+            row.child(render_checks(passed, total, last_failed, max_pips))
+        })
         .when(modes.len() > 1, |row| {
             row.child(render_mode_switch(&modes, active_mode, cx))
         })

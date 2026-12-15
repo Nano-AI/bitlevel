@@ -1,15 +1,14 @@
-//! Solder-Mask Flight Bench material primitives.
+//! Flat material primitives for the bench chrome (DESIGN.md rule 8).
 //!
-//! Lighting model: single directional overhead light from top-left at 60° elevation.
-//! Four physical elevation recipes (`Recessed`, `Flush`, `Raised`, `Floating`) built on real
-//! GPUI `BoxShadow`, `paint_drop_shadows`, `paint_inset_shadows`, `linear_gradient`, and
-//! `pattern_slash` primitives — plus the signature rectangular backlit engraved annunciator lamp.
+//! No depth anywhere: no drop or inset shadows, gradients, rims, bloom or decorative borders.
+//! Surfaces differ only by flat fill tone. The `Elevation` names survive so callers keep
+//! compiling; they now pick a fill step instead of a shadow recipe.
 
 use crate::theme;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::*;
 
-/// Surface height above the bench; selects the shadow and rim recipe.
+/// Fill step of a surface (darker = further back). No shadows are attached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Elevation {
     Recessed,
@@ -18,7 +17,7 @@ pub enum Elevation {
     Floating,
 }
 
-/// Backlit lamp state for annunciators and bar graphs.
+/// Lamp state for annunciators and bar graphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LampState {
     Off,
@@ -28,7 +27,7 @@ pub enum LampState {
     Ice,
 }
 
-/// Plate button flavor.
+/// Button flavor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlateKind {
     Primary,
@@ -37,269 +36,91 @@ pub enum PlateKind {
     Ghost,
 }
 
-/// Top/bottom gradient pair and bloom accent color for each [`LampState`].
+/// Flat lamp fill. Returns `(fill, fill, accent)`; the first two are equal (no gradient).
 pub fn lamp_palette(state: LampState) -> (u32, u32, u32) {
-    match state {
-        LampState::Off => (theme::LAMP_OFF, 0x13100E, theme::STEEL_500),
-        LampState::Amber => (theme::LAMP_AMBER_TOP, theme::LAMP_AMBER_BOT, theme::AMBER),
-        LampState::Green => (theme::LAMP_GREEN_TOP, theme::LAMP_GREEN_BOT, theme::SIG_ONE),
-        LampState::Red => (theme::LAMP_RED_TOP, theme::LAMP_RED_BOT, theme::SIG_X),
-        LampState::Ice => (theme::LAMP_ICE_TOP, theme::LAMP_ICE_BOT, theme::SIG_Z),
-    }
-}
-
-/// Construct the GPUI [`BoxShadow`] stack for a given [`Elevation`] level.
-///
-/// Includes top-left 60° directional drop shadows and inset specular/recessed rims:
-/// - `Recessed`: deep top-edge inset shadow + faint bottom specular catchlight
-/// - `Flush`: grounded contact shadow + soft ambient silhouette + 1px top rim highlight
-/// - `Raised`: crisp contact shadow + elevated cast shadow + 1px top `STEEL_RIM_HI` specular rim
-/// - `Floating`: deep floating overlay drop shadow + top specular rim + bottom bevel shadow
-pub fn elevation_shadows(elev: Elevation) -> Vec<BoxShadow> {
-    let shadow_ink = |alpha: f32| -> Hsla { theme::rgba_hex(theme::SHADOW_INK, alpha).into() };
-    let rim_hi = |alpha: f32| -> Hsla { theme::rgba_hex(theme::STEEL_RIM_HI, alpha).into() };
-    let white = |alpha: f32| -> Hsla { theme::rgba_hex(0xFFFFFF, alpha).into() };
-
-    match elev {
-        Elevation::Recessed => vec![
-            BoxShadow::new(px(0.0), px(2.0), shadow_ink(0.70))
-                .blur_radius(px(5.0))
-                .inset(),
-            BoxShadow::new(px(0.0), px(-1.0), white(0.04))
-                .blur_radius(px(0.0))
-                .inset(),
-            BoxShadow::new(px(0.0), px(1.0), rim_hi(0.22)).blur_radius(px(0.0)),
-        ],
-        Elevation::Flush => vec![
-            BoxShadow::new(px(0.0), px(1.0), shadow_ink(0.90)).blur_radius(px(0.0)),
-            BoxShadow::new(px(1.5), px(3.0), shadow_ink(0.55)).blur_radius(px(6.0)),
-            BoxShadow::new(px(0.0), px(1.0), white(0.10))
-                .blur_radius(px(0.0))
-                .inset(),
-        ],
-        Elevation::Raised => vec![
-            BoxShadow::new(px(0.0), px(1.0), shadow_ink(0.95)).blur_radius(px(0.0)),
-            BoxShadow::new(px(0.0), px(6.0), shadow_ink(0.55)).blur_radius(px(16.0)),
-            BoxShadow::new(px(0.0), px(1.0), rim_hi(0.55))
-                .blur_radius(px(0.0))
-                .inset(),
-            BoxShadow::new(px(0.0), px(-1.0), shadow_ink(0.80))
-                .blur_radius(px(0.0))
-                .inset(),
-        ],
-        Elevation::Floating => vec![
-            BoxShadow::new(px(0.0), px(1.0), shadow_ink(0.95)).blur_radius(px(0.0)),
-            BoxShadow::new(px(0.0), px(14.0), shadow_ink(0.60)).blur_radius(px(36.0)),
-            BoxShadow::new(px(0.0), px(1.0), rim_hi(0.60))
-                .blur_radius(px(0.0))
-                .inset(),
-            BoxShadow::new(px(0.0), px(-1.0), shadow_ink(0.82))
-                .blur_radius(px(0.0))
-                .inset(),
-        ],
-    }
-}
-
-/// Directional gunmetal steel surface fill for a given [`Elevation`].
-fn elevation_background(elev: Elevation) -> Background {
-    match elev {
-        Elevation::Recessed => linear_gradient(
-            180.0,
-            linear_color_stop(rgb(theme::STEEL_950), 0.0),
-            linear_color_stop(rgb(theme::STEEL_900), 1.0),
-        ),
-        Elevation::Flush => linear_gradient(
-            180.0,
-            linear_color_stop(rgb(theme::STEEL_800), 0.0),
-            linear_color_stop(rgb(0x15181C), 1.0),
-        ),
-        Elevation::Raised => linear_gradient(
-            180.0,
-            linear_color_stop(rgb(theme::STEEL_700), 0.0),
-            linear_color_stop(rgb(theme::STEEL_800), 1.0),
-        ),
-        Elevation::Floating => linear_gradient(
-            180.0,
-            linear_color_stop(rgb(theme::STEEL_600), 0.0),
-            linear_color_stop(rgb(theme::STEEL_800), 1.0),
-        ),
-    }
-}
-
-/// Gunmetal steel panel at the given elevation with directional top-left lighting,
-/// top specular catchlight rim, and cast [`BoxShadow`].
-pub fn panel(elev: Elevation) -> Div {
-    let border_col = match elev {
-        Elevation::Recessed => theme::STEEL_500,
-        Elevation::Flush => theme::STEEL_500,
-        Elevation::Raised => theme::STEEL_500,
-        Elevation::Floating => theme::STEEL_RIM_HI,
+    let c = match state {
+        LampState::Off => theme::STEEL_900,
+        LampState::Amber => theme::AMBER,
+        LampState::Green => theme::SIG_ONE,
+        LampState::Red => theme::SIG_X,
+        LampState::Ice => theme::SIG_Z,
     };
+    (c, c, c)
+}
+
+/// Always empty: the bench is flat.
+pub fn elevation_shadows(_elev: Elevation) -> Vec<BoxShadow> {
+    Vec::new()
+}
+
+/// Flat fill for each surface step.
+fn elevation_fill(elev: Elevation) -> u32 {
+    match elev {
+        Elevation::Recessed => theme::STEEL_900,
+        Elevation::Flush => theme::STEEL_800,
+        Elevation::Raised => theme::STEEL_700,
+        Elevation::Floating => theme::STEEL_600,
+    }
+}
+
+/// Flat steel panel: one fill, small radius, no border, no shadow.
+pub fn panel(elev: Elevation) -> Div {
     div()
-        .bg(elevation_background(elev))
-        .border_1()
-        .border_color(rgb(border_col))
-        .rounded(px(3.0))
-        .shadow(elevation_shadows(elev))
+        .bg(rgb(elevation_fill(elev)))
+        .rounded(px(4.0))
         .text_color(rgb(theme::INK))
 }
 
-/// Recessed steel well (code editor, illustration bay, test-panel cells).
+/// Darker flat well (code editor, illustration areas).
 pub fn well() -> Div {
     panel(Elevation::Recessed)
 }
 
-/// Engraved uppercase display-face legend; text never renders under 11px.
+/// Small legend text; never under 11px.
 pub fn engraved(text: impl Into<SharedString>, px_size: f32) -> Div {
     div()
-        .font_family(theme::FONT_DISPLAY)
-        .font_weight(FontWeight::BOLD)
         .text_size(px(px_size.max(theme::T11)))
         .text_color(rgb(theme::INK_3))
         .whitespace_nowrap()
         .child(text.into())
 }
 
-/// Beveled steel plate button; `pressed` flips the lighting gradient, swaps drop shadow for
-/// the `Recessed` inset shadow pair, and shifts content 1px downward.
+/// Flat button. Primary = amber fill + dark text; Secondary = fill one step lighter than the
+/// steel surface; Ghost = text only with a hover fill; Danger = red fill. `pressed` (toggled on)
+/// sits one step darker.
 pub fn plate_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     kind: PlateKind,
     pressed: bool,
 ) -> Stateful<Div> {
-    let (bg_rest, bg_hover, border_col, text_col, font_fam) = match (kind, pressed) {
-        (PlateKind::Primary, false) => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::LAMP_AMBER_TOP), 0.0),
-                linear_color_stop(rgb(theme::LAMP_AMBER_BOT), 1.0),
-            ),
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(0xFFD588), 0.0),
-                linear_color_stop(rgb(theme::AMBER), 1.0),
-            ),
+    let (rest, hover, down, text): (Rgba, Rgba, Rgba, Rgba) = match kind {
+        PlateKind::Primary => (
             rgb(theme::AMBER),
+            rgb(theme::LAMP_AMBER_TOP),
+            rgb(theme::LAMP_AMBER_BOT),
             rgb(theme::STEEL_950),
-            theme::FONT_DISPLAY,
         ),
-        (PlateKind::Primary, true) => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::LAMP_AMBER_BOT), 0.0),
-                linear_color_stop(rgb(theme::LAMP_AMBER_TOP), 1.0),
-            ),
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::LAMP_AMBER_BOT), 0.0),
-                linear_color_stop(rgb(theme::LAMP_AMBER_TOP), 1.0),
-            ),
-            rgb(theme::AMBER),
-            rgb(theme::STEEL_950),
-            theme::FONT_DISPLAY,
-        ),
-        (PlateKind::Danger, false) => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::LAMP_RED_TOP), 0.0),
-                linear_color_stop(rgb(theme::LAMP_RED_BOT), 1.0),
-            ),
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(0xFFA89F), 0.0),
-                linear_color_stop(rgb(theme::SIG_X), 1.0),
-            ),
+        PlateKind::Danger => (
             rgb(theme::SIG_X),
+            rgb(theme::LAMP_RED_TOP),
+            rgb(theme::LAMP_RED_BOT),
             rgb(theme::STEEL_950),
-            theme::FONT_DISPLAY,
         ),
-        (PlateKind::Danger, true) => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::LAMP_RED_BOT), 0.0),
-                linear_color_stop(rgb(theme::LAMP_RED_TOP), 1.0),
-            ),
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::LAMP_RED_BOT), 0.0),
-                linear_color_stop(rgb(theme::LAMP_RED_TOP), 1.0),
-            ),
-            rgb(theme::SIG_X),
-            rgb(theme::STEEL_950),
-            theme::FONT_DISPLAY,
-        ),
-        (PlateKind::Secondary, false) => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_700), 0.0),
-                linear_color_stop(rgb(theme::STEEL_800), 1.0),
-            ),
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_600), 0.0),
-                linear_color_stop(rgb(theme::STEEL_700), 1.0),
-            ),
+        PlateKind::Secondary => (
+            rgb(theme::STEEL_600),
             rgb(theme::STEEL_500),
+            rgb(theme::STEEL_800),
             rgb(theme::INK),
-            theme::FONT_MONO,
         ),
-        (PlateKind::Secondary, true) => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_950), 0.0),
-                linear_color_stop(rgb(theme::STEEL_900), 1.0),
-            ),
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_950), 0.0),
-                linear_color_stop(rgb(theme::STEEL_900), 1.0),
-            ),
-            rgb(theme::AMBER),
-            rgb(theme::INK),
-            theme::FONT_MONO,
-        ),
-        (PlateKind::Ghost, false) => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_800), 0.0),
-                linear_color_stop(rgb(theme::STEEL_900), 1.0),
-            ),
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_700), 0.0),
-                linear_color_stop(rgb(theme::STEEL_800), 1.0),
-            ),
-            rgb(theme::STEEL_500),
+        PlateKind::Ghost => (
+            rgba(0x0000_0000),
+            rgb(theme::STEEL_600),
+            rgb(theme::STEEL_800),
             rgb(theme::INK_2),
-            theme::FONT_MONO,
-        ),
-        (PlateKind::Ghost, true) => (
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_950), 0.0),
-                linear_color_stop(rgb(theme::STEEL_900), 1.0),
-            ),
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_950), 0.0),
-                linear_color_stop(rgb(theme::STEEL_900), 1.0),
-            ),
-            rgb(theme::STEEL_RIM_HI),
-            rgb(theme::INK),
-            theme::FONT_MONO,
         ),
     };
-
-    let shadows = if pressed {
-        elevation_shadows(Elevation::Recessed)
-    } else if matches!(kind, PlateKind::Primary | PlateKind::Danger) {
-        elevation_shadows(Elevation::Raised)
-    } else {
-        elevation_shadows(Elevation::Flush)
-    };
-
-    let mut btn = div()
+    div()
         .id(id)
         .h_flex()
         .items_center()
@@ -309,78 +130,25 @@ pub fn plate_button(
         .whitespace_nowrap()
         .h(px(32.0))
         .px_3()
-        .rounded(px(3.0))
-        .cursor(CursorStyle::Arrow)
-        .bg(bg_rest)
-        .border_1()
-        .border_color(border_col)
-        .shadow(shadows)
-        .font_family(font_fam)
-        .font_weight(FontWeight::BOLD)
-        .text_size(px(if matches!(kind, PlateKind::Primary | PlateKind::Danger) {
-            theme::T15
+        .rounded(px(4.0))
+        .cursor(CursorStyle::PointingHand)
+        .bg(if pressed { down } else { rest })
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(theme::T13))
+        .text_color(if pressed && kind == PlateKind::Ghost {
+            rgb(theme::INK)
         } else {
-            theme::T13
-        }))
-        .text_color(text_col)
-        .hover(move |s| s.bg(bg_hover).border_color(rgb(theme::STEEL_RIM_HI)))
-        .active(|s| {
-            s.bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_950), 0.0),
-                linear_color_stop(rgb(theme::STEEL_900), 1.0),
-            ))
-            .shadow(elevation_shadows(Elevation::Recessed))
-            .pt(px(1.0))
-        });
-
-    if pressed {
-        btn = btn.pt(px(1.0));
-    }
-
-    btn.child(label.into())
+            text
+        })
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(down))
+        .child(label.into())
 }
 
-/// Rectangular backlit engraved annunciator lamp — signature Flight Bench element.
-///
-/// Off: smoked recessed glass lens (`LAMP_OFF`) with faintly etched silkscreen legend.
-/// Lit (`Amber` / `Green` / `Red` / `Ice`): backlit top-to-bottom lens gradient, crisp inner
-/// specular rim, subtle colored outer bloom `BoxShadow`, and dark engraved ink legend (`STEEL_950`).
-/// Zero circular geometry (`rounded(px(2.0))` strictly).
+/// Flat lamp cell: lit = solid signal color with dark legend; off = dark fill, dim legend.
 pub fn annunciator(legend: impl Into<SharedString>, state: LampState, w: f32, h: f32) -> Div {
     let lit = state != LampState::Off;
-    let (top_hex, bot_hex, glow_hex) = lamp_palette(state);
-
-    let bg = linear_gradient(
-        180.0,
-        linear_color_stop(rgb(top_hex), 0.0),
-        linear_color_stop(rgb(bot_hex), 1.0),
-    );
-
-    let shadows = if lit {
-        vec![
-            BoxShadow::new(px(0.0), px(0.0), theme::rgba_hex(glow_hex, 0.42).into())
-                .blur_radius(px(10.0)),
-            BoxShadow::new(px(0.0), px(1.0), theme::rgba_hex(0xFFFFFF, 0.45).into())
-                .blur_radius(px(0.0))
-                .inset(),
-            BoxShadow::new(px(0.0), px(-1.0), theme::rgba_hex(theme::SHADOW_INK, 0.35).into())
-                .blur_radius(px(0.0))
-                .inset(),
-        ]
-    } else {
-        vec![
-            BoxShadow::new(px(0.0), px(2.0), theme::rgba_hex(theme::SHADOW_INK, 0.78).into())
-                .blur_radius(px(4.0))
-                .inset(),
-            BoxShadow::new(px(0.0), px(-1.0), theme::rgba_hex(0xFFFFFF, 0.05).into())
-                .blur_radius(px(0.0))
-                .inset(),
-        ]
-    };
-
-    let font_px = if h >= 28.0 { theme::T13 } else { theme::T11 };
-
+    let (fill_hex, _, _) = lamp_palette(state);
     div()
         .h_flex()
         .items_center()
@@ -388,182 +156,66 @@ pub fn annunciator(legend: impl Into<SharedString>, state: LampState, w: f32, h:
         .flex_shrink_0()
         .w(px(w))
         .h(px(h))
-        .rounded(px(2.0))
-        .bg(bg)
-        .border_1()
-        .border_color(if lit {
-            rgb(top_hex)
-        } else {
-            rgb(theme::STEEL_500)
-        })
-        .shadow(shadows)
-        .font_family(if w >= 48.0 {
-            theme::FONT_DISPLAY
-        } else {
-            theme::FONT_MONO
-        })
-        .font_weight(FontWeight::BOLD)
-        .text_size(px(font_px))
+        .rounded(px(3.0))
+        .bg(rgb(fill_hex))
+        .font_family(theme::FONT_MONO)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(if h >= 28.0 { theme::T13 } else { theme::T11 }))
         .text_color(if lit {
             rgb(theme::STEEL_950)
         } else {
-            theme::rgba_hex(theme::SILK, 0.30)
+            rgb(theme::INK_3)
         })
         .child(legend.into())
 }
 
-/// Alias for [`annunciator`] matching the Flight Bench annunciator lamp naming.
+/// Alias for [`annunciator`].
 pub fn annunciator_lamp(legend: impl Into<SharedString>, state: LampState, w: f32, h: f32) -> Div {
     annunciator(legend, state, w, h)
 }
 
-/// Row of rectangular backlit segments (10×18, 3px gap); the first `lit` segments glow in `state`.
+/// Row of flat segments (8×14, 3px gap); the first `lit` segments fill with `state`'s color.
 pub fn bar_graph(segments: usize, lit: usize, state: LampState) -> Div {
-    let (top_hex, bot_hex, glow_hex) = lamp_palette(state);
+    let (on_hex, _, _) = lamp_palette(state);
     let mut row = div().h_flex().items_center().gap(px(3.0));
     for i in 0..segments {
         let on = i < lit && state != LampState::Off;
-        let seg = if on {
-            div()
-                .w(px(10.0))
-                .h(px(18.0))
-                .rounded(px(2.0))
-                .bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(rgb(top_hex), 0.0),
-                    linear_color_stop(rgb(bot_hex), 1.0),
-                ))
-                .border_1()
-                .border_color(rgb(top_hex))
-                .shadow(vec![
-                    BoxShadow::new(px(0.0), px(0.0), theme::rgba_hex(glow_hex, 0.45).into())
-                        .blur_radius(px(6.0)),
-                ])
+        row = row.child(div().w(px(8.0)).h(px(14.0)).rounded(px(2.0)).bg(if on {
+            rgb(on_hex)
         } else {
-            div()
-                .w(px(10.0))
-                .h(px(18.0))
-                .rounded(px(2.0))
-                .bg(rgb(theme::LAMP_OFF))
-                .border_1()
-                .border_color(rgb(theme::STEEL_500))
-                .shadow(vec![
-                    BoxShadow::new(px(0.0), px(1.5), theme::rgba_hex(theme::SHADOW_INK, 0.7).into())
-                        .blur_radius(px(3.0))
-                        .inset(),
-                ])
-        };
-        row = row.child(seg);
+            rgb(theme::STEEL_600)
+        }));
     }
     row
 }
 
-/// Amber diagonal hazard-striped banner (used for `SYNTH HALTED`, read-only structure notices).
+/// Flat notice strip (amber text on a dark fill) for halted synthesis or read-only notices.
 pub fn hazard_bar(text: impl Into<SharedString>) -> Div {
     div()
         .h_flex()
         .items_center()
         .px_2p5()
-        .h(px(30.0))
-        .rounded(px(2.0))
-        .bg(rgb(theme::STEEL_900))
-        .border_1()
-        .border_color(rgb(theme::AMBER))
-        .shadow(elevation_shadows(Elevation::Raised))
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .w_full()
-                .h(px(22.0))
-                .px_2()
-                .bg(pattern_slash(
-                    theme::rgba_hex(theme::AMBER, 0.24),
-                    4.0,
-                    12.0,
-                ))
-                .child(
-                    div()
-                        .px_2()
-                        .py(px(1.0))
-                        .rounded(px(2.0))
-                        .bg(rgb(theme::STEEL_900))
-                        .font_family(theme::FONT_MONO)
-                        .font_weight(FontWeight::BOLD)
-                        .text_size(px(theme::T11))
-                        .text_color(rgb(theme::AMBER))
-                        .child(text.into()),
-                ),
-        )
+        .min_h(px(28.0))
+        .rounded(px(4.0))
+        .bg(theme::rgba_hex(theme::AMBER, 0.14))
+        .text_size(px(theme::T13))
+        .text_color(rgb(theme::AMBER))
+        .child(text.into())
 }
 
 // ---------------------------------------------------------------------------
-// Canvas Material Painters (GPUI Window Direct Drawing)
+// Canvas painters (flat)
 // ---------------------------------------------------------------------------
 
-/// Paint a raised gunmetal steel plate with directional drop shadow, surface gradient,
-/// crisp perimeter stroke, and 1px top specular rim highlight.
+/// Paint a flat steel plate (no shadow, gradient or rim).
 pub fn paint_raised_rect(window: &mut Window, b: Bounds<Pixels>, radius: f32, zoom: f32) {
-    let z = zoom.clamp(0.5, 2.0);
-    let r = px((radius * z).max(1.5));
-    let shadows = [
-        BoxShadow::new(px(0.0), px(1.0 * z), theme::rgba_hex(theme::SHADOW_INK, 0.90).into())
-            .blur_radius(px(0.0)),
-        BoxShadow::new(px(1.5 * z), px(3.0 * z), theme::rgba_hex(theme::SHADOW_INK, 0.55).into())
-            .blur_radius(px(6.0 * z)),
-    ];
-    window.paint_drop_shadows(b, Corners::all(r), &shadows);
-
-    let bg = linear_gradient(
-        180.0,
-        linear_color_stop(rgb(theme::STEEL_700), 0.0),
-        linear_color_stop(rgb(theme::STEEL_800), 1.0),
-    );
-    window.paint_quad(quad(
-        b,
-        r,
-        bg,
-        px(1.0),
-        rgb(theme::STEEL_500),
-        BorderStyle::Solid,
-    ));
-
-    // Top specular rim catchlight inside the top edge
-    if b.size.width.as_f32() > 6.0 && b.size.height.as_f32() > 4.0 {
-        let rim = Bounds::new(
-            point(px(b.origin.x.as_f32() + 2.0), px(b.origin.y.as_f32() + 1.0)),
-            size(px((b.size.width.as_f32() - 4.0).max(1.0)), px(1.0)),
-        );
-        window.paint_quad(fill(rim, theme::rgba_hex(theme::STEEL_RIM_HI, 0.55)));
-    }
+    let r = px((radius * zoom.clamp(0.5, 2.0)).max(1.5));
+    window.paint_quad(fill(b, rgb(theme::STEEL_700)).corner_radii(r));
 }
 
-/// Paint a recessed steel well with inner shadow depth and subtle bottom specular rim.
+/// Paint a flat dark well.
 pub fn paint_recessed_rect(window: &mut Window, b: Bounds<Pixels>, radius: f32) {
-    let r = px(radius.max(1.0));
-    let bg = linear_gradient(
-        180.0,
-        linear_color_stop(rgb(theme::STEEL_950), 0.0),
-        linear_color_stop(rgb(theme::STEEL_900), 1.0),
-    );
-    window.paint_quad(quad(
-        b,
-        r,
-        bg,
-        px(1.0),
-        rgb(theme::STEEL_500),
-        BorderStyle::Solid,
-    ));
-
-    let inset_shadows = [
-        BoxShadow::new(px(0.0), px(2.0), theme::rgba_hex(theme::SHADOW_INK, 0.72).into())
-            .blur_radius(px(5.0))
-            .inset(),
-        BoxShadow::new(px(0.0), px(-1.0), theme::rgba_hex(0xFFFFFF, 0.05).into())
-            .blur_radius(px(0.0))
-            .inset(),
-    ];
-    window.paint_inset_shadows(b, Corners::all(r), &inset_shadows);
+    window.paint_quad(fill(b, rgb(theme::STEEL_900)).corner_radii(px(radius.max(1.0))));
 }
 
 /// Build the 8 vertices of a 45°-chamfered rectangle inside `b`.
@@ -612,10 +264,7 @@ pub fn paint_chamfer_rect(
     }
 }
 
-/// Paint a rectangular backlit engraved annunciator lamp directly onto a canvas.
-///
-/// Renders outer bloom shadow when lit, smoked recessed glass when off, vertical backlit gradient
-/// lens, top specular catchlight, and centered engraved `Barlow Condensed` legend (`>= 11px` floor).
+/// Paint a flat lamp onto a canvas: solid fill when lit, dark when off, no bloom or highlight.
 pub fn paint_lamp(
     window: &mut Window,
     cx: &mut App,
@@ -625,65 +274,16 @@ pub fn paint_lamp(
     zoom: f32,
 ) {
     let z = zoom.clamp(0.5, 2.0);
-    let r = px((2.0 * z).max(1.5));
     let lit = state != LampState::Off;
-    let (top_hex, bot_hex, glow_hex) = lamp_palette(state);
+    let (fill_hex, _, _) = lamp_palette(state);
+    window.paint_quad(fill(b, rgb(fill_hex)).corner_radii(px((2.0 * z).max(1.5))));
 
-    // Outer colored bloom on lit lamps
-    if lit {
-        let bloom = [BoxShadow::new(
-            px(0.0),
-            px(0.0),
-            theme::rgba_hex(glow_hex, 0.45).into(),
-        )
-        .blur_radius(px(14.0 * z))];
-        window.paint_drop_shadows(b, Corners::all(r), &bloom);
-    }
-
-    // Lens fill gradient
-    let bg = linear_gradient(
-        180.0,
-        linear_color_stop(rgb(top_hex), 0.0),
-        linear_color_stop(rgb(bot_hex), 1.0),
-    );
-    window.paint_quad(quad(
-        b,
-        r,
-        bg,
-        px(1.0),
-        if lit {
-            rgb(top_hex)
-        } else {
-            rgb(theme::STEEL_500)
-        },
-        BorderStyle::Solid,
-    ));
-
-    // Inset depth shadow (unlit) or subtle inner rim (lit)
-    if lit {
-        let top_highlight = Bounds::new(
-            point(px(b.origin.x.as_f32() + 2.0), px(b.origin.y.as_f32() + 1.5)),
-            size(px((b.size.width.as_f32() - 4.0).max(1.0)), px(1.0)),
-        );
-        window.paint_quad(fill(top_highlight, theme::rgba_hex(0xFFFFFF, 0.45)));
-    } else {
-        let inset = [BoxShadow::new(
-            px(0.0),
-            px(2.0 * z),
-            theme::rgba_hex(theme::SHADOW_INK, 0.75).into(),
-        )
-        .blur_radius(px(4.0 * z))
-        .inset()];
-        window.paint_inset_shadows(b, Corners::all(r), &inset);
-    }
-
-    // Engraved legend text (>= 11px floor; hidden if lens is tiny at extreme zoom-out)
     if !legend.is_empty() && b.size.height.as_f32() >= 12.0 && zoom >= 0.6 {
         let font_px = (12.0 * z).max(theme::T11);
         let text_col: Rgba = if lit {
             rgb(theme::STEEL_950)
         } else {
-            theme::rgba_hex(theme::SILK, 0.30)
+            rgb(theme::INK_3)
         };
         let label: SharedString = legend.to_string().into();
         let run = TextRun {
@@ -728,43 +328,12 @@ pub fn hex_vertices(center: Point<Pixels>, across: f32) -> [Point<Pixels>; 6] {
     pts
 }
 
-/// Paint a machined hex-socket mounting screw (6-sided hexagon — never a circle).
-pub fn paint_hex_screw(window: &mut Window, center: Point<Pixels>, across: f32) {
-    let outer = hex_vertices(center, across);
-    let mut head_pb = PathBuilder::fill();
-    head_pb.add_polygon(&outer, true);
-    if let Ok(path) = head_pb.build() {
-        window.paint_path(
-            path,
-            linear_gradient(
-                180.0,
-                linear_color_stop(rgb(theme::STEEL_500), 0.0),
-                linear_color_stop(rgb(theme::STEEL_700), 1.0),
-            ),
-        );
-    }
+/// Decorative screws are gone (rule 8); kept as a no-op so existing callers compile.
+pub fn paint_hex_screw(_window: &mut Window, _center: Point<Pixels>, _across: f32) {}
 
-    // 1px top specular bevel edge across the top flats
-    let mut top_rim = PathBuilder::stroke(px(1.0));
-    top_rim.move_to(outer[3]);
-    top_rim.line_to(outer[4]);
-    top_rim.line_to(outer[5]);
-    if let Ok(path) = top_rim.build() {
-        window.paint_path(path, theme::rgba_hex(theme::STEEL_RIM_HI, 0.70));
-    }
-
-    // Dark recessed inner hex socket
-    let inner = hex_vertices(center, across * 0.48);
-    let mut sock_pb = PathBuilder::fill();
-    sock_pb.add_polygon(&inner, true);
-    if let Ok(path) = sock_pb.build() {
-        window.paint_path(path, rgb(theme::STEEL_950));
-    }
-}
-
-/// Paint diagonal hazard stripes across `b` using GPUI's native `pattern_slash` fill.
+/// Hazard stripes are gone (rule 8): paints a flat translucent tint of `color` instead.
 pub fn paint_hazard_stripes(window: &mut Window, b: Bounds<Pixels>, color: Rgba) {
-    window.paint_quad(fill(b, pattern_slash(color, 2.5, 8.0)));
+    window.paint_quad(fill(b, color));
 }
 
 #[cfg(test)]
@@ -772,22 +341,18 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
-    fn elevation_recipes_produce_non_empty_box_shadows() {
+    fn surfaces_are_flat() {
         for elev in [
             Elevation::Recessed,
             Elevation::Flush,
             Elevation::Raised,
             Elevation::Floating,
         ] {
-            let shadows = elevation_shadows(elev);
-            assert!(!shadows.is_empty(), "expected BoxShadow stack for {elev:?}");
+            assert!(
+                elevation_shadows(elev).is_empty(),
+                "{elev:?} must cast no shadow"
+            );
         }
-        assert!(elevation_shadows(Elevation::Recessed)
-            .iter()
-            .any(|s| s.inset));
-        assert!(elevation_shadows(Elevation::Floating)
-            .iter()
-            .any(|s| !s.inset && s.blur_radius.as_f32() >= 30.0));
     }
 
     #[::core::prelude::v1::test]
