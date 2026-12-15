@@ -1,8 +1,13 @@
-//! True vector ANSI hardware gate silhouettes (`PathBuilder`), tactile I/O switches & 3-layer
-//! dome LEDs, crystal oscillators, voltage rail badges, Pin-1 notched DIP IC packages with gold
-//! gull-wing leads, miniature vector dock icons, animated signal flow pulses, and inline
-//! multi-bit bus value capsules.
+//! Physical Solder-Mask Flight Bench hardware silhouettes (`PathBuilder` + `BoxShadow` +
+//! `linear_gradient`), beveled rocker switches, DIP switch banks, rectangular backlit engraved
+//! annunciator lamps, chamfered crystal oscillators, rail flags, chamfered Pin-1 DIP IC packages
+//! with gold gull-wing leads, scalable KSP Parts Bay icons, edge-sweep prefix sampler, and
+//! rectangular bus readout plates.
+//!
+//! Geometry rule: the ONLY circular geometry in this module is the ANSI gate inversion bubble
+//! (`paint_inversion_bubble`) and the carved top half-moon notch on DIP IC packages.
 
+use crate::materials::{self, LampState};
 use crate::theme;
 use bitlevel_core::{CellKind, LogicBit, LogicVec, PortDir, SchematicNodeKind, Vec2};
 use gpui_kit::*;
@@ -27,7 +32,7 @@ impl Default for HardwareNodeStyle {
             zoom: 1.0,
             selected: false,
             hovered: false,
-            live_color_hex: theme::SIG_LOW,
+            live_color_hex: theme::SIG_ZERO,
             live_is_high: false,
             alpha: 1.0,
         }
@@ -137,72 +142,142 @@ fn scaled_rgba(hex: u32, alpha: f32) -> Rgba {
     theme::rgba_hex(hex, alpha.clamp(0.0, 1.0))
 }
 
-fn mono_font(weight: FontWeight) -> Font {
-    Font {
-        family: "Menlo".into(),
-        features: FontFeatures::default(),
-        fallbacks: None,
-        weight,
-        style: FontStyle::Normal,
+#[inline]
+fn offset_bounds(b: Bounds<Pixels>, dx: f32, dy: f32) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(b.origin.x.as_f32() + dx), px(b.origin.y.as_f32() + dy)),
+        b.size,
+    )
+}
+
+/// Map a live hardware signal color + active flag to its corresponding [`LampState`].
+pub fn lamp_state_for_style(style: HardwareNodeStyle) -> LampState {
+    let lit = style.live_is_high
+        || style.live_color_hex == theme::SIG_X
+        || style.live_color_hex == theme::SIG_Z
+        || style.live_color_hex == theme::AMBER
+        || style.live_color_hex == theme::ACCENT_AMBER;
+    if !lit {
+        return LampState::Off;
+    }
+    if style.live_color_hex == theme::SIG_X {
+        LampState::Red
+    } else if style.live_color_hex == theme::SIG_Z {
+        LampState::Ice
+    } else if style.live_color_hex == theme::AMBER || style.live_color_hex == theme::ACCENT_AMBER {
+        LampState::Amber
+    } else {
+        LampState::Green
     }
 }
 
-fn paint_silkscreen(
+/// Paint engraved silkscreen text (1px recessed shadow in `SHADOW_INK@0.80` beneath `color`).
+/// Enforces the `>= 11px` floor (`theme::T11`); hides text when `zoom < 0.6` instead of shrinking.
+#[allow(clippy::too_many_arguments)]
+fn paint_engraved_text(
     window: &mut Window,
     cx: &mut App,
     text: impl Into<SharedString>,
     center: Point<Pixels>,
-    font_size: f32,
-    weight: FontWeight,
+    base_px: f32,
+    zoom: f32,
+    font: Font,
     color: Rgba,
+    clip: Option<Bounds<Pixels>>,
 ) {
     let s: SharedString = text.into();
-    if s.is_empty() || font_size < 5.0 {
+    if s.is_empty() || zoom < 0.60 {
         return;
     }
-    let run = TextRun {
+    let font_size = (base_px * zoom).max(theme::T11);
+    let shadow_col = theme::rgba_hex(theme::SHADOW_INK, 0.80 * color.a);
+
+    let shadow_run = TextRun {
         len: s.len(),
-        font: mono_font(weight),
+        font: font.clone(),
+        color: shadow_col.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let main_run = TextRun {
+        len: s.len(),
+        font,
         color: color.into(),
         background_color: None,
         underline: None,
         strikethrough: None,
     };
-    let line = window
+
+    let shaped_shadow =
+        window
+            .text_system()
+            .shape_line(s.clone(), px(font_size), &[shadow_run], None);
+    let shaped_main = window
         .text_system()
-        .shape_line(s, px(font_size), &[run], None);
+        .shape_line(s, px(font_size), &[main_run], None);
+
     let origin = point(
-        px(center.x.as_f32() - line.width.as_f32() * 0.5),
-        px(center.y.as_f32() - font_size * 0.60),
+        px(center.x.as_f32() - shaped_main.width.as_f32() * 0.5),
+        px(center.y.as_f32() - font_size * 0.58),
     );
-    let _ = line.paint(origin, px(font_size * 1.25), TextAlign::Left, None, window, cx);
+    let shadow_origin = point(origin.x, px(origin.y.as_f32() + 1.0));
+    let line_h = px(font_size * 1.25);
+
+    let mask = clip.map(|bounds| ContentMask { bounds });
+    if mask.is_some() {
+        window.with_content_mask(mask, |window| {
+            let _ = shaped_shadow.paint(shadow_origin, line_h, TextAlign::Left, None, window, cx);
+            let _ = shaped_main.paint(origin, line_h, TextAlign::Left, None, window, cx);
+        });
+    } else {
+        let _ = shaped_shadow.paint(shadow_origin, line_h, TextAlign::Left, None, window, cx);
+        let _ = shaped_main.paint(origin, line_h, TextAlign::Left, None, window, cx);
+    }
 }
 
-fn paint_silkscreen_left(
+/// Paint grounded Flush drop shadows under a rectangular/chamfered part chassis.
+fn paint_flush_shadow(
     window: &mut Window,
-    cx: &mut App,
-    text: impl Into<SharedString>,
-    origin: Point<Pixels>,
-    font_size: f32,
-    weight: FontWeight,
-    color: Rgba,
+    body: Bounds<Pixels>,
+    radius: f32,
+    style: HardwareNodeStyle,
 ) {
-    let s: SharedString = text.into();
-    if s.is_empty() || font_size < 5.0 {
-        return;
+    let z = style.zoom.clamp(0.5, 2.0);
+    let mut shadows = vec![
+        BoxShadow::new(
+            px(0.0),
+            px(1.0 * z),
+            scaled_rgba(theme::SHADOW_INK, 0.90 * style.alpha).into(),
+        )
+        .blur_radius(px(0.0)),
+        BoxShadow::new(
+            px(1.5 * z),
+            px(3.0 * z),
+            scaled_rgba(theme::SHADOW_INK, 0.55 * style.alpha).into(),
+        )
+        .blur_radius(px(6.0 * z)),
+    ];
+    if style.selected {
+        shadows.push(
+            BoxShadow::new(
+                px(0.0),
+                px(0.0),
+                scaled_rgba(theme::AMBER, 0.40 * style.alpha).into(),
+            )
+            .blur_radius(px(8.0 * z)),
+        );
+    } else if style.live_is_high {
+        shadows.push(
+            BoxShadow::new(
+                px(0.0),
+                px(0.0),
+                scaled_rgba(style.live_color_hex, 0.32 * style.alpha).into(),
+            )
+            .blur_radius(px(6.0 * z)),
+        );
     }
-    let run = TextRun {
-        len: s.len(),
-        font: mono_font(weight),
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window
-        .text_system()
-        .shape_line(s, px(font_size), &[run], None);
-    let _ = line.paint(origin, px(font_size * 1.25), TextAlign::Left, None, window, cx);
+    window.paint_drop_shadows(body, Corners::all(px(radius)), &shadows);
 }
 
 // ---------------------------------------------------------------------------
@@ -275,72 +350,92 @@ fn trace_mux_contour(pb: &mut PathBuilder, bounds: Bounds<Pixels>) {
     pb.close();
 }
 
+/// Paint a curved ceramic ANSI gate body with grounded offset drop silhouette, vertical
+/// molded linear gradient, clipped top-45% specular catchlight rim, live/selection glow, and
+/// metallic perimeter stroke.
 fn paint_filled_and_stroked(
     bounds: Bounds<Pixels>,
     style: HardwareNodeStyle,
     trace: impl Fn(&mut PathBuilder, Bounds<Pixels>),
     window: &mut Window,
 ) {
-    let stroke_w = (1.5 * style.zoom.clamp(0.65, 1.5)).max(1.1);
-    let body_hex = if style.hovered {
-        theme::BG_HOVER
+    let z = style.zoom.clamp(0.55, 1.8);
+    let stroke_w = (1.5 * z).max(1.1);
+    let (top_hex, bot_hex) = if style.hovered {
+        (0x323842, 0x22262E)
     } else {
-        theme::BG_CERAMIC
+        (0x2A2F37, 0x1C2026)
     };
     let rim_hex = if style.selected {
-        theme::ACCENT_AMBER
+        theme::AMBER
     } else if style.live_is_high {
         style.live_color_hex
     } else if style.hovered {
-        theme::BORDER_STRONG
+        theme::STEEL_RIM_HI
     } else {
-        theme::BORDER_RIM
+        theme::STEEL_500
     };
 
-    // Selection or active-HIGH outer contour glow hugging the exact curved silhouette
+    // 1. Grounded drop silhouette offset by (1.5, 3.0) * zoom
+    let shadow_bounds = offset_bounds(bounds, 1.5 * z, 3.0 * z);
+    let mut shadow_pb = PathBuilder::fill();
+    trace(&mut shadow_pb, shadow_bounds);
+    if let Ok(path) = shadow_pb.build() {
+        window.paint_path(path, scaled_rgba(theme::SHADOW_INK, 0.48 * style.alpha));
+    }
+
+    // 2. Selection or live-HIGH soft contour aura (hugging the curved silhouette — no circles!)
     if style.selected {
         let mut halo = PathBuilder::stroke(px(stroke_w + 4.5));
         trace(&mut halo, bounds);
         if let Ok(path) = halo.build() {
-            window.paint_path(path, scaled_rgba(theme::ACCENT_AMBER, 0.22 * style.alpha));
+            window.paint_path(path, scaled_rgba(theme::AMBER, 0.28 * style.alpha));
         }
     } else if style.live_is_high {
-        let mut glow = PathBuilder::stroke(px(stroke_w + 3.0));
+        let mut glow = PathBuilder::stroke(px(stroke_w + 4.0));
         trace(&mut glow, bounds);
         if let Ok(path) = glow.build() {
-            window.paint_path(path, scaled_rgba(style.live_color_hex, 0.16 * style.alpha));
+            window.paint_path(path, scaled_rgba(style.live_color_hex, 0.30 * style.alpha));
         }
     }
 
-    // Matte ceramic body fill
+    // 3. Molded ceramic body with top-to-bottom linear gradient
     let mut fill_pb = PathBuilder::fill();
     trace(&mut fill_pb, bounds);
     if let Ok(path) = fill_pb.build() {
-        window.paint_path(path, scaled_rgba(body_hex, style.alpha));
+        window.paint_path(
+            path,
+            linear_gradient(
+                180.0,
+                linear_color_stop(scaled_rgba(top_hex, style.alpha), 0.0),
+                linear_color_stop(scaled_rgba(bot_hex, style.alpha), 1.0),
+            ),
+        );
     }
 
-    // Subtle upper metallic bevel sheen (inset 1px downward)
-    let inner_bevel = Bounds::new(
-        point(
-            px(bounds.origin.x.as_f32()),
-            px(bounds.origin.y.as_f32() + 1.0),
-        ),
-        bounds.size,
-    );
-    let mut bevel_pb = PathBuilder::stroke(px(0.9));
-    trace(&mut bevel_pb, inner_bevel);
-    if let Ok(path) = bevel_pb.build() {
-        window.paint_path(path, scaled_rgba(0xFFFFFF, 0.06 * style.alpha));
-    }
-
-    // Crisp metallic perimeter stroke
+    // 4. Perimeter metallic stroke
     let mut rim_pb = PathBuilder::stroke(px(stroke_w));
     trace(&mut rim_pb, bounds);
     if let Ok(path) = rim_pb.build() {
         window.paint_path(path, scaled_rgba(rim_hex, style.alpha));
     }
+
+    // 5. Clipped top-45% specular bevel catchlight along upper contour edge
+    let top_clip = Bounds::new(
+        bounds.origin,
+        size(bounds.size.width, px(bounds.size.height.as_f32() * 0.45)),
+    );
+    let inset_b = offset_bounds(bounds, 0.0, 1.0);
+    window.with_content_mask(Some(ContentMask { bounds: top_clip }), |window| {
+        let mut bevel_pb = PathBuilder::stroke(px(1.0));
+        trace(&mut bevel_pb, inset_b);
+        if let Ok(path) = bevel_pb.build() {
+            window.paint_path(path, scaled_rgba(0xFFFFFF, 0.12 * style.alpha));
+        }
+    });
 }
 
+/// ANSI gate inversion bubble — the sole circular notation permitted on the board.
 fn paint_inversion_bubble(
     center: Point<Pixels>,
     radius: f32,
@@ -349,19 +444,29 @@ fn paint_inversion_bubble(
 ) {
     let r = radius.clamp(2.2, 7.5);
     let rim_hex = if style.selected {
-        theme::ACCENT_AMBER
+        theme::AMBER
     } else if style.live_is_high {
         style.live_color_hex
     } else {
-        theme::BORDER_STRONG
+        theme::STEEL_RIM_HI
     };
+    let bubble_bounds = Bounds::new(
+        point(px(center.x.as_f32() - r), px(center.y.as_f32() - r)),
+        size(px(r * 2.0), px(r * 2.0)),
+    );
+    // Subtle drop shadow under inversion bubble
     window.paint_quad(quad(
-        Bounds::new(
-            point(px(center.x.as_f32() - r), px(center.y.as_f32() - r)),
-            size(px(r * 2.0), px(r * 2.0)),
-        ),
+        offset_bounds(bubble_bounds, 1.0, 2.0),
         px(r),
-        scaled_rgba(theme::BG_CANVAS, style.alpha),
+        scaled_rgba(theme::SHADOW_INK, 0.40 * style.alpha),
+        px(0.0),
+        transparent_black(),
+        BorderStyle::Solid,
+    ));
+    window.paint_quad(quad(
+        bubble_bounds,
+        px(r),
+        scaled_rgba(theme::MASK_DEEP, style.alpha),
         px((1.5 * style.zoom.clamp(0.7, 1.4)).max(1.1)),
         scaled_rgba(rim_hex, style.alpha),
         BorderStyle::Solid,
@@ -376,7 +481,7 @@ fn paint_lead_segment(
     alpha: f32,
     window: &mut Window,
 ) {
-    let mut pb = PathBuilder::stroke(px(width.max(1.1)));
+    let mut pb = PathBuilder::stroke(px(width.max(1.2)));
     pb.move_to(a);
     pb.line_to(b);
     if let Ok(path) = pb.build() {
@@ -394,13 +499,13 @@ fn paint_gate_leads(
     style: HardwareNodeStyle,
     window: &mut Window,
 ) {
-    let lead_w = (1.8 * style.zoom.clamp(0.65, 1.4)).max(1.2);
+    let lead_w = (2.0 * style.zoom.clamp(0.65, 1.4)).max(1.3);
     let w = node_size.x.max(1.0);
     let h = node_size.y.max(1.0);
     for pin in pins {
         let u = (pin.offset.x / w).clamp(0.0, 1.0);
         let v = (pin.offset.y / h).clamp(0.0, 1.0);
-        let lead_col = if pin.color_hex == theme::SIG_HIGH || pin.color_hex == theme::SIG_BUS {
+        let lead_col = if pin.color_hex == theme::SIG_ONE || pin.color_hex == theme::SIG_BUS {
             pin.color_hex
         } else {
             theme::PIN_GOLD
@@ -424,7 +529,6 @@ fn paint_gate_leads(
                 window,
             );
         } else if v >= 0.95 {
-            // Bottom select pin (e.g. MUX `sel`)
             paint_lead_segment(
                 uv(bounds, u, 0.85),
                 uv(bounds, u, 1.0),
@@ -437,12 +541,43 @@ fn paint_gate_leads(
     }
 }
 
+/// Parse a hex/binary live display value (`"1"`, `"0x5A"`) into a u64 bitmask for DIP/bar-graph bits.
+fn parse_live_bits(val: &str) -> u64 {
+    let trimmed = val.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).unwrap_or(0)
+    } else if trimmed == "1" {
+        1
+    } else {
+        trimmed.parse::<u64>().unwrap_or(0)
+    }
+}
+
+/// Build an 8-point polygon for a DIP IC with a 45° chamfer ONLY at the Pin-1 top-left corner.
+fn dip_pin1_chamfer_polygon(b: Bounds<Pixels>, chamfer: f32) -> [Point<Pixels>; 5] {
+    let x0 = b.origin.x.as_f32();
+    let y0 = b.origin.y.as_f32();
+    let x1 = x0 + b.size.width.as_f32();
+    let y1 = y0 + b.size.height.as_f32();
+    let c = chamfer.clamp(2.0, (b.size.width.as_f32() * 0.25).min(b.size.height.as_f32() * 0.25));
+    [
+        point(px(x0 + c), px(y0)),
+        point(px(x1), px(y0)),
+        point(px(x1), px(y1)),
+        point(px(x0), px(y1)),
+        point(px(x0), px(y0 + c)),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // Public Hardware Node Body Painters
 // ---------------------------------------------------------------------------
 
-/// Paint a scaled vector ANSI gate or hardware component silhouette inside `bounds` (body only,
-/// without text labels — ideal for mini dock icons and translucent drag ghosts).
+/// Paint a scaled physical vector ANSI gate or hardware component silhouette inside `bounds`
+/// (body only, without text labels — used for KSP Parts Bay cards and snapping drag ghosts).
 pub fn paint_hardware_node_body(
     kind: &SchematicNodeKind,
     bounds: Bounds<Pixels>,
@@ -451,7 +586,8 @@ pub fn paint_hardware_node_body(
 ) {
     let w = bounds.size.width.as_f32();
     let h = bounds.size.height.as_f32();
-    let stroke_w = (1.5 * style.zoom.clamp(0.65, 1.4)).max(1.1);
+    let z = style.zoom.clamp(0.55, 1.8);
+    let stroke_w = (1.5 * z).max(1.1);
 
     match classify_silhouette(kind) {
         HardwareSilhouetteKind::And { inverted } => {
@@ -485,15 +621,14 @@ pub fn paint_hardware_node_body(
                 |pb, b| trace_or_contour(pb, b, inverted, 0.08),
                 window,
             );
-            // Detached double-curved back arc
             let arc_col = if style.selected {
-                theme::ACCENT_AMBER
+                theme::AMBER
             } else if style.live_is_high {
                 style.live_color_hex
             } else {
-                theme::BORDER_STRONG
+                theme::STEEL_RIM_HI
             };
-            let mut arc = PathBuilder::stroke(px((1.7 * style.zoom.clamp(0.65, 1.4)).max(1.2)));
+            let mut arc = PathBuilder::stroke(px((1.7 * z).max(1.2)));
             arc.move_to(uv(bounds, 0.08, 0.10));
             arc.curve_to(uv(bounds, 0.08, 0.90), uv(bounds, 0.25, 0.50));
             if let Ok(path) = arc.build() {
@@ -519,8 +654,7 @@ pub fn paint_hardware_node_body(
                 paint_inversion_bubble(uv(bounds, 0.83, 0.50), br, style, window);
             }
             if tri_state {
-                // Enable control pin stub entering bottom slant of triangle
-                let lead_w = (1.6 * style.zoom.clamp(0.65, 1.4)).max(1.1);
+                let lead_w = (1.6 * z).max(1.1);
                 let mut en_pb = PathBuilder::stroke(px(lead_w));
                 en_pb.move_to(uv(bounds, 0.0, 0.75));
                 en_pb.line_to(uv(bounds, 0.44, 0.75));
@@ -534,308 +668,301 @@ pub fn paint_hardware_node_body(
             paint_filled_and_stroked(bounds, style, trace_mux_contour, window);
         }
         HardwareSilhouetteKind::InputSwitch => {
-            let body = Bounds::new(
-                uv(bounds, 0.02, 0.06),
-                size(px(w * 0.92), px(h * 0.88)),
-            );
-            let r = (5.5 * style.zoom.clamp(0.65, 1.4)).max(3.0);
-            if style.selected {
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(px(body.origin.x.as_f32() - 3.0), px(body.origin.y.as_f32() - 3.0)),
-                        size(
-                            px(body.size.width.as_f32() + 6.0),
-                            px(body.size.height.as_f32() + 6.0),
-                        ),
-                    ),
-                    px(r + 2.0),
-                    scaled_rgba(theme::ACCENT_AMBER, 0.16 * style.alpha),
-                    px(1.5),
-                    scaled_rgba(theme::ACCENT_AMBER, style.alpha),
-                    BorderStyle::Solid,
-                ));
-            }
-            let border_hex = if style.selected {
-                theme::ACCENT_AMBER
-            } else if style.live_is_high {
-                style.live_color_hex
-            } else if style.hovered {
-                theme::BORDER_STRONG
-            } else {
-                theme::BORDER_RIM
+            let width_bits = match kind {
+                SchematicNodeKind::InputPort { width, .. }
+                | SchematicNodeKind::InOutPort { width, .. } => *width,
+                _ => 1,
             };
+            let body = Bounds::new(uv(bounds, 0.02, 0.06), size(px(w * 0.92), px(h * 0.88)));
+            let r = (3.0 * z).max(2.0);
+            paint_flush_shadow(window, body, r, style);
+
+            let border_hex = if style.selected {
+                theme::AMBER
+            } else if style.live_is_high {
+                theme::SIG_ONE
+            } else if style.hovered {
+                theme::STEEL_RIM_HI
+            } else {
+                theme::STEEL_500
+            };
+
+            // Raised gunmetal switch housing
             window.paint_quad(quad(
                 body,
                 px(r),
-                scaled_rgba(
-                    if style.hovered {
-                        theme::BG_HOVER
-                    } else {
-                        theme::BG_CERAMIC
-                    },
-                    style.alpha,
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(
+                        scaled_rgba(if style.hovered { theme::STEEL_600 } else { theme::STEEL_700 }, style.alpha),
+                        0.0,
+                    ),
+                    linear_color_stop(scaled_rgba(theme::STEEL_800, style.alpha), 1.0),
                 ),
                 px(stroke_w),
                 scaled_rgba(border_hex, style.alpha),
                 BorderStyle::Solid,
             ));
 
-            // Recessed switch actuator well on left side
-            let well_w = (body.size.width.as_f32() * 0.40).max(10.0);
-            let pad = (3.0 * style.zoom.clamp(0.6, 1.3)).max(2.0);
-            let well = Bounds::new(
-                point(
-                    px(body.origin.x.as_f32() + pad),
-                    px(body.origin.y.as_f32() + pad),
-                ),
-                size(px(well_w), px((body.size.height.as_f32() - pad * 2.0).max(4.0))),
-            );
-            if style.live_is_high {
-                window.paint_quad(quad(
+            // 1px top specular catchlight on steel housing
+            if body.size.width.as_f32() > 8.0 {
+                window.paint_quad(fill(
                     Bounds::new(
-                        point(px(well.origin.x.as_f32() - 2.0), px(well.origin.y.as_f32() - 2.0)),
-                        size(
-                            px(well.size.width.as_f32() + 4.0),
-                            px(well.size.height.as_f32() + 4.0),
-                        ),
+                        point(px(body.origin.x.as_f32() + 2.0), px(body.origin.y.as_f32() + 1.0)),
+                        size(px(body.size.width.as_f32() - 4.0), px(1.0)),
                     ),
-                    px(4.5),
-                    scaled_rgba(style.live_color_hex, 0.24 * style.alpha),
+                    scaled_rgba(theme::STEEL_RIM_HI, 0.55 * style.alpha),
+                ));
+            }
+
+            let pad = (3.0 * z).max(2.0);
+            if width_bits <= 1 {
+                // 1-bit physical beveled rocker paddle occupying the left 46%
+                let paddle_w = (body.size.width.as_f32() * 0.44).max(12.0);
+                let well = Bounds::new(
+                    point(px(body.origin.x.as_f32() + pad), px(body.origin.y.as_f32() + pad)),
+                    size(px(paddle_w), px((body.size.height.as_f32() - pad * 2.0).max(6.0))),
+                );
+                // Recessed bezel well
+                window.paint_quad(quad(
+                    well,
+                    px(2.0),
+                    scaled_rgba(theme::STEEL_950, style.alpha),
+                    px(1.0),
+                    scaled_rgba(theme::STEEL_500, style.alpha),
+                    BorderStyle::Solid,
+                ));
+
+                // Sculpted two-tone rocker paddle (tilted gradient swaps on/off!)
+                let inner = Bounds::new(
+                    point(px(well.origin.x.as_f32() + 1.5), px(well.origin.y.as_f32() + 1.5)),
+                    size(
+                        px((well.size.width.as_f32() - 3.0).max(4.0)),
+                        px((well.size.height.as_f32() - 3.0).max(4.0)),
+                    ),
+                );
+                let (top_c, bot_c) = if style.live_is_high {
+                    (0x1C3A29, 0x264A36)
+                } else {
+                    (theme::STEEL_600, theme::STEEL_900)
+                };
+                window.paint_quad(quad(
+                    inner,
+                    px(1.5),
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(scaled_rgba(top_c, style.alpha), 0.0),
+                        linear_color_stop(scaled_rgba(bot_c, style.alpha), 1.0),
+                    ),
+                    px(1.0),
+                    scaled_rgba(
+                        if style.live_is_high {
+                            theme::SIG_ONE
+                        } else {
+                            theme::STEEL_500
+                        },
+                        style.alpha,
+                    ),
+                    BorderStyle::Solid,
+                ));
+
+                // Horizontal tactile fulcrum ridge across the center of the rocker
+                let mid_y = inner.origin.y.as_f32() + inner.size.height.as_f32() * 0.5;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(inner.origin.x.as_f32() + 2.0), px(mid_y)),
+                        size(px((inner.size.width.as_f32() - 4.0).max(2.0)), px(1.0)),
+                    ),
+                    scaled_rgba(theme::SHADOW_INK, 0.55 * style.alpha),
+                ));
+
+                // ON state: 3px luminous SIG_ONE bar along the paddle's inner right edge
+                let bar_w = (3.0 * z).clamp(2.0, 4.0);
+                let bar_bounds = Bounds::new(
+                    point(
+                        px(inner.origin.x.as_f32() + inner.size.width.as_f32() - bar_w - 1.0),
+                        px(inner.origin.y.as_f32() + 2.0),
+                    ),
+                    size(px(bar_w), px((inner.size.height.as_f32() - 4.0).max(2.0))),
+                );
+                window.paint_quad(quad(
+                    bar_bounds,
+                    px(1.0),
+                    scaled_rgba(
+                        if style.live_is_high {
+                            theme::SIG_ONE
+                        } else {
+                            theme::LAMP_OFF
+                        },
+                        style.alpha,
+                    ),
                     px(0.0),
                     transparent_black(),
                     BorderStyle::Solid,
                 ));
-            }
-            window.paint_quad(quad(
-                well,
-                px((3.5 * style.zoom.clamp(0.6, 1.3)).max(2.0)),
-                scaled_rgba(
-                    if style.live_is_high {
-                        style.live_color_hex
-                    } else {
-                        theme::BG_RECESSED
-                    },
-                    style.alpha,
-                ),
-                px(1.0),
-                scaled_rgba(
-                    if style.live_is_high {
-                        theme::SIG_HIGH_CORE
-                    } else {
-                        theme::BORDER_DEFAULT
-                    },
-                    style.alpha,
-                ),
-                BorderStyle::Solid,
-            ));
-            // Top specular highlight bar on raised active rocker
-            if style.live_is_high && well.size.height.as_f32() >= 8.0 {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(
-                            px(well.origin.x.as_f32() + 2.0),
-                            px(well.origin.y.as_f32() + 1.5),
-                        ),
-                        size(px((well.size.width.as_f32() - 4.0).max(2.0)), px(1.5)),
+            } else {
+                // Multi-bit DIP switch well / thumbwheel recessed plate
+                let well = Bounds::new(
+                    point(px(body.origin.x.as_f32() + pad), px(body.origin.y.as_f32() + pad)),
+                    size(
+                        px((body.size.width.as_f32() * 0.52).max(14.0)),
+                        px((body.size.height.as_f32() - pad * 2.0).max(6.0)),
                     ),
-                    scaled_rgba(theme::SIG_HIGH_CORE, 0.70 * style.alpha),
+                );
+                window.paint_quad(quad(
+                    well,
+                    px(2.0),
+                    scaled_rgba(theme::STEEL_950, style.alpha),
+                    px(1.0),
+                    scaled_rgba(theme::STEEL_500, style.alpha),
+                    BorderStyle::Solid,
                 ));
             }
         }
         HardwareSilhouetteKind::OutputLamp => {
-            let body = Bounds::new(
-                uv(bounds, 0.06, 0.06),
-                size(px(w * 0.92), px(h * 0.88)),
-            );
-            let r = (5.5 * style.zoom.clamp(0.65, 1.4)).max(3.0);
-            if style.selected {
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(px(body.origin.x.as_f32() - 3.0), px(body.origin.y.as_f32() - 3.0)),
-                        size(
-                            px(body.size.width.as_f32() + 6.0),
-                            px(body.size.height.as_f32() + 6.0),
-                        ),
-                    ),
-                    px(r + 2.0),
-                    scaled_rgba(theme::ACCENT_AMBER, 0.16 * style.alpha),
-                    px(1.5),
-                    scaled_rgba(theme::ACCENT_AMBER, style.alpha),
-                    BorderStyle::Solid,
-                ));
-            }
+            let body = Bounds::new(uv(bounds, 0.06, 0.06), size(px(w * 0.92), px(h * 0.88)));
+            let r = (3.0 * z).max(2.0);
+            paint_flush_shadow(window, body, r, style);
+
             let border_hex = if style.selected {
-                theme::ACCENT_AMBER
+                theme::AMBER
             } else if style.live_is_high {
                 style.live_color_hex
             } else if style.hovered {
-                theme::BORDER_STRONG
+                theme::STEEL_RIM_HI
             } else {
-                theme::BORDER_RIM
+                theme::STEEL_500
             };
+
+            // Beveled gunmetal annunciator housing
             window.paint_quad(quad(
                 body,
                 px(r),
-                scaled_rgba(
-                    if style.hovered {
-                        theme::BG_HOVER
-                    } else {
-                        theme::BG_CERAMIC
-                    },
-                    style.alpha,
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(
+                        scaled_rgba(if style.hovered { theme::STEEL_600 } else { theme::STEEL_700 }, style.alpha),
+                        0.0,
+                    ),
+                    linear_color_stop(scaled_rgba(theme::STEEL_800, style.alpha), 1.0),
                 ),
                 px(stroke_w),
                 scaled_rgba(border_hex, style.alpha),
                 BorderStyle::Solid,
             ));
 
-            // 3-layer physical Dome LED Lamp on the right
-            let dome_d = (body.size.height.as_f32() * 0.62).clamp(8.0, 22.0);
-            let dome_x = body.origin.x.as_f32() + body.size.width.as_f32() - dome_d - 4.5 * style.zoom.clamp(0.6, 1.3);
-            let dome_y = body.origin.y.as_f32() + (body.size.height.as_f32() - dome_d) * 0.5;
-            let lit = style.live_is_high
-                || style.live_color_hex == theme::SIG_X
-                || style.live_color_hex == theme::SIG_Z
-                || style.live_color_hex == theme::SIG_BUS;
-
-            // Layer 1: Outer atmospheric bloom + metallic bezel ring
-            if lit {
-                let bloom_pad = (dome_d * 0.30).max(2.5);
-                window.paint_quad(quad(
+            // 1px top specular catchlight
+            if body.size.width.as_f32() > 8.0 {
+                window.paint_quad(fill(
                     Bounds::new(
-                        point(px(dome_x - bloom_pad), px(dome_y - bloom_pad)),
-                        size(px(dome_d + bloom_pad * 2.0), px(dome_d + bloom_pad * 2.0)),
+                        point(px(body.origin.x.as_f32() + 2.0), px(body.origin.y.as_f32() + 1.0)),
+                        size(px(body.size.width.as_f32() - 4.0), px(1.0)),
                     ),
-                    px((dome_d + bloom_pad * 2.0) * 0.5),
-                    scaled_rgba(style.live_color_hex, 0.25 * style.alpha),
-                    px(0.0),
-                    transparent_black(),
-                    BorderStyle::Solid,
+                    scaled_rgba(theme::STEEL_RIM_HI, 0.55 * style.alpha),
                 ));
             }
-            let bezel_pad = 1.6;
-            window.paint_quad(quad(
-                Bounds::new(
-                    point(px(dome_x - bezel_pad), px(dome_y - bezel_pad)),
-                    size(px(dome_d + bezel_pad * 2.0), px(dome_d + bezel_pad * 2.0)),
-                ),
-                px((dome_d + bezel_pad * 2.0) * 0.5),
-                scaled_rgba(theme::BG_VOID, style.alpha),
-                px(1.2),
-                scaled_rgba(theme::BORDER_STRONG, style.alpha),
-                BorderStyle::Solid,
-            ));
 
-            // Layer 2: Translucent glass dome lens
-            let lens_hex = if lit {
-                style.live_color_hex
-            } else {
-                theme::LED_OFF_BG
-            };
-            let lens_rim = if lit {
-                theme::SIG_HIGH_CORE
-            } else {
-                theme::LED_OFF_RIM
-            };
+            // Rectangular backlit annunciator lens inside housing (NO circular dome LEDs!)
+            let pad = (3.5 * z).clamp(2.0, 5.0);
+            let lens = Bounds::new(
+                point(px(body.origin.x.as_f32() + pad), px(body.origin.y.as_f32() + pad)),
+                size(
+                    px((body.size.width.as_f32() - pad * 2.0).max(6.0)),
+                    px((body.size.height.as_f32() - pad * 2.0).max(6.0)),
+                ),
+            );
+            let lamp_state = lamp_state_for_style(style);
+            let (top_hex, bot_hex, glow_hex) = materials::lamp_palette(lamp_state);
+            let lit = lamp_state != LampState::Off;
+            if lit {
+                let bloom = [BoxShadow::new(
+                    px(0.0),
+                    px(0.0),
+                    scaled_rgba(glow_hex, 0.42 * style.alpha).into(),
+                )
+                .blur_radius(px(12.0 * z))];
+                window.paint_drop_shadows(lens, Corners::all(px(2.0)), &bloom);
+            }
             window.paint_quad(quad(
-                Bounds::new(point(px(dome_x), px(dome_y)), size(px(dome_d), px(dome_d))),
-                px(dome_d * 0.5),
-                scaled_rgba(lens_hex, style.alpha),
+                lens,
+                px(2.0),
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(scaled_rgba(top_hex, style.alpha), 0.0),
+                    linear_color_stop(scaled_rgba(bot_hex, style.alpha), 1.0),
+                ),
                 px(1.0),
-                scaled_rgba(lens_rim, 0.55 * style.alpha),
+                scaled_rgba(if lit { top_hex } else { theme::STEEL_500 }, style.alpha),
                 BorderStyle::Solid,
             ));
-
-            // Layer 3: Bright core + offset curved-glass specular highlight dot
-            if lit {
-                let core_d = dome_d * 0.44;
-                window.paint_quad(quad(
+            if lit && lens.size.width.as_f32() > 6.0 {
+                window.paint_quad(fill(
                     Bounds::new(
-                        point(
-                            px(dome_x + (dome_d - core_d) * 0.5),
-                            px(dome_y + (dome_d - core_d) * 0.5),
-                        ),
-                        size(px(core_d), px(core_d)),
+                        point(px(lens.origin.x.as_f32() + 2.0), px(lens.origin.y.as_f32() + 1.5)),
+                        size(px((lens.size.width.as_f32() - 4.0).max(2.0)), px(1.0)),
                     ),
-                    px(core_d * 0.5),
-                    scaled_rgba(theme::SIG_HIGH_CORE, 0.55 * style.alpha),
-                    px(0.0),
-                    transparent_black(),
-                    BorderStyle::Solid,
+                    scaled_rgba(0xFFFFFF, 0.45 * style.alpha),
                 ));
             }
-            let spec_d = (dome_d * 0.22).max(2.0);
-            window.paint_quad(quad(
-                Bounds::new(
-                    point(px(dome_x + dome_d * 0.22), px(dome_y + dome_d * 0.18)),
-                    size(px(spec_d), px(spec_d)),
-                ),
-                px(spec_d * 0.5),
-                scaled_rgba(0xFFFFFF, if lit { 0.72 } else { 0.28 } * style.alpha),
-                px(0.0),
-                transparent_black(),
-                BorderStyle::Solid,
-            ));
         }
         HardwareSilhouetteKind::ClockOscillator => {
-            let body = Bounds::new(
-                uv(bounds, 0.04, 0.06),
-                size(px(w * 0.88), px(h * 0.88)),
+            let body = Bounds::new(uv(bounds, 0.04, 0.06), size(px(w * 0.88), px(h * 0.88)));
+            let chamfer = (5.0 * z).clamp(2.5, 7.0);
+            paint_flush_shadow(window, body, 2.0, style);
+
+            let border_hex = if style.selected {
+                theme::AMBER
+            } else if style.live_is_high {
+                theme::SIG_ONE
+            } else {
+                theme::STEEL_RIM_HI
+            };
+
+            // Chamfered brushed-metal crystal oscillator can
+            materials::paint_chamfer_rect(
+                window,
+                body,
+                chamfer,
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(scaled_rgba(0x313740, style.alpha), 0.0),
+                    linear_color_stop(scaled_rgba(0x1E2228, style.alpha), 1.0),
+                ),
+                Some((stroke_w, scaled_rgba(border_hex, style.alpha))),
             );
-            let r = (5.0 * style.zoom.clamp(0.65, 1.4)).max(3.0);
-            if style.selected {
-                window.paint_quad(quad(
+
+            // Top brushed specular streak
+            if body.size.width.as_f32() > chamfer * 2.5 {
+                window.paint_quad(fill(
                     Bounds::new(
-                        point(px(body.origin.x.as_f32() - 3.0), px(body.origin.y.as_f32() - 3.0)),
-                        size(
-                            px(body.size.width.as_f32() + 6.0),
-                            px(body.size.height.as_f32() + 6.0),
-                        ),
+                        point(px(body.origin.x.as_f32() + chamfer), px(body.origin.y.as_f32() + 1.5)),
+                        size(px(body.size.width.as_f32() - chamfer * 2.0), px(1.0)),
                     ),
-                    px(r + 2.0),
-                    scaled_rgba(theme::ACCENT_AMBER, 0.18 * style.alpha),
-                    px(1.5),
-                    scaled_rgba(theme::ACCENT_AMBER, style.alpha),
-                    BorderStyle::Solid,
+                    scaled_rgba(0xFFFFFF, 0.22 * style.alpha),
                 ));
             }
-            // Brushed metal crystal oscillator package
-            window.paint_quad(quad(
-                body,
-                px(r),
-                scaled_rgba(theme::BG_CERAMIC, style.alpha),
-                px(stroke_w),
-                scaled_rgba(
-                    if style.selected {
-                        theme::ACCENT_AMBER
-                    } else if style.live_is_high {
-                        theme::SIG_HIGH
-                    } else {
-                        theme::BORDER_STRONG
-                    },
-                    style.alpha,
-                ),
-                BorderStyle::Solid,
-            ));
-            // Twin corner gold solder pads
-            let pad_s = (3.0 * style.zoom.clamp(0.6, 1.3)).max(2.0);
-            for (pu, pv) in [(0.11, 0.16), (0.11, 0.76)] {
+
+            // Twin rectangular gold solder anchor tabs
+            let tab_w = (4.0 * z).max(2.0);
+            let tab_h = (2.5 * z).max(1.5);
+            for (pu, pv) in [(0.11, 0.16), (0.11, 0.74)] {
                 window.paint_quad(quad(
-                    Bounds::new(uv(bounds, pu, pv), size(px(pad_s), px(pad_s))),
-                    px(1.0),
-                    scaled_rgba(theme::PIN_GOLD, 0.85 * style.alpha),
+                    Bounds::new(uv(bounds, pu, pv), size(px(tab_w), px(tab_h))),
+                    px(0.5),
+                    scaled_rgba(theme::PIN_GOLD, 0.90 * style.alpha),
                     px(0.0),
                     transparent_black(),
                     BorderStyle::Solid,
                 ));
             }
+
             // Crisp square-wave silkscreen glyph
             let wave_col = if style.live_is_high {
-                theme::SIG_HIGH
+                theme::SIG_ONE
             } else {
-                theme::ACCENT_AMBER
+                theme::AMBER
             };
-            let mut pb = PathBuilder::stroke(px((1.5 * style.zoom.clamp(0.65, 1.4)).max(1.1)));
+            let mut pb = PathBuilder::stroke(px((1.5 * z).max(1.1)));
             pb.move_to(uv(bounds, 0.20, 0.68));
             pb.line_to(uv(bounds, 0.30, 0.68));
             pb.line_to(uv(bounds, 0.30, 0.32));
@@ -845,21 +972,37 @@ pub fn paint_hardware_node_body(
             if let Ok(path) = pb.build() {
                 window.paint_path(path, scaled_rgba(wave_col, style.alpha));
             }
-            // Pulsing crystal LED dot top-right
-            let dot = (4.2 * style.zoom.clamp(0.65, 1.3)).max(2.5);
+
+            // Rectangular 6x3 SMD edge-indicator bar (NOT a circular dot!)
+            let bar_w = (6.0 * z).clamp(4.0, 9.0);
+            let bar_h = (3.0 * z).clamp(2.0, 4.5);
+            let led_bounds = Bounds::new(
+                point(
+                    px(body.origin.x.as_f32() + body.size.width.as_f32() - bar_w - 5.0 * z),
+                    px(body.origin.y.as_f32() + 4.0 * z),
+                ),
+                size(px(bar_w), px(bar_h)),
+            );
             window.paint_quad(quad(
-                Bounds::new(uv(bounds, 0.78, 0.20), size(px(dot), px(dot))),
-                px(dot * 0.5),
+                led_bounds,
+                px(1.0),
                 scaled_rgba(
                     if style.live_is_high {
-                        theme::SIG_HIGH
+                        theme::SIG_ONE
                     } else {
-                        theme::SIG_LOW
+                        theme::LAMP_OFF
                     },
                     style.alpha,
                 ),
-                px(0.0),
-                transparent_black(),
+                px(0.8),
+                scaled_rgba(
+                    if style.live_is_high {
+                        theme::SIG_ONE_CORE
+                    } else {
+                        theme::STEEL_500
+                    },
+                    style.alpha,
+                ),
                 BorderStyle::Solid,
             ));
         }
@@ -869,33 +1012,28 @@ pub fn paint_hardware_node_body(
                 SchematicNodeKind::Primitive(CellKind::PullUp) => true,
                 _ => false,
             };
-            let accent = if is_high {
-                theme::SIG_HIGH
-            } else {
-                theme::TEXT_MUTED
-            };
-            let body = Bounds::new(
-                uv(bounds, 0.06, 0.10),
-                size(px(w * 0.84), px(h * 0.80)),
-            );
-            let r = (4.0 * style.zoom.clamp(0.65, 1.4)).max(2.5);
-            window.paint_quad(quad(
+            let accent = if is_high { theme::SIG_ONE } else { theme::COPPER };
+            let body = Bounds::new(uv(bounds, 0.06, 0.10), size(px(w * 0.84), px(h * 0.80)));
+            let chamfer = (4.5 * z).clamp(2.0, 6.0);
+            paint_flush_shadow(window, body, 2.0, style);
+
+            materials::paint_chamfer_rect(
+                window,
                 body,
-                px(r),
-                scaled_rgba(theme::BG_RECESSED, style.alpha),
-                px(stroke_w),
-                scaled_rgba(
-                    if style.selected {
-                        theme::ACCENT_AMBER
-                    } else {
-                        accent
-                    },
-                    style.alpha,
+                chamfer,
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(scaled_rgba(theme::STEEL_700, style.alpha), 0.0),
+                    linear_color_stop(scaled_rgba(theme::STEEL_900, style.alpha), 1.0),
                 ),
-                BorderStyle::Solid,
-            ));
-            // Left power rail symbol (T-bar for +5V, stepped bars for GND)
-            let mut rail = PathBuilder::stroke(px((1.4 * style.zoom.clamp(0.65, 1.4)).max(1.1)));
+                Some((
+                    stroke_w,
+                    scaled_rgba(if style.selected { theme::AMBER } else { accent }, style.alpha),
+                )),
+            );
+
+            // Power rail symbol (T-bar for VCC, stepped bars for GND)
+            let mut rail = PathBuilder::stroke(px((1.4 * z).max(1.1)));
             if is_high {
                 rail.move_to(uv(bounds, 0.16, 0.34));
                 rail.line_to(uv(bounds, 0.32, 0.34));
@@ -925,49 +1063,63 @@ pub fn paint_hardware_node_body(
                 ),
                 size(px((w - inset_x * 2.0).max(8.0)), px((h - inset_y * 2.0).max(8.0))),
             );
-            let r = (3.5 * style.zoom.clamp(0.65, 1.4)).max(2.0);
-            if style.selected {
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(px(body.origin.x.as_f32() - 3.0), px(body.origin.y.as_f32() - 3.0)),
-                        size(
-                            px(body.size.width.as_f32() + 6.0),
-                            px(body.size.height.as_f32() + 6.0),
+            let chamfer = (6.0 * z).clamp(3.0, 9.0);
+            paint_flush_shadow(window, body, 2.0, style);
+
+            let border_hex = if style.selected {
+                theme::AMBER
+            } else if style.live_is_high {
+                theme::SIG_ONE
+            } else if style.hovered {
+                theme::STEEL_RIM_HI
+            } else {
+                theme::STEEL_500
+            };
+
+            // Matte ceramic DIP body with 45°-chamfered Pin-1 corner (replaces circular Pin-1 dot!)
+            let poly = dip_pin1_chamfer_polygon(body, chamfer);
+            let mut fill_pb = PathBuilder::fill();
+            fill_pb.add_polygon(&poly, true);
+            if let Ok(path) = fill_pb.build() {
+                window.paint_path(
+                    path,
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(
+                            scaled_rgba(if style.hovered { 0x2B303A } else { 0x232831 }, style.alpha),
+                            0.0,
                         ),
+                        linear_color_stop(scaled_rgba(0x16191F, style.alpha), 1.0),
                     ),
-                    px(r + 2.0),
-                    scaled_rgba(theme::ACCENT_AMBER, 0.16 * style.alpha),
-                    px(1.5),
-                    scaled_rgba(theme::ACCENT_AMBER, style.alpha),
-                    BorderStyle::Solid,
+                );
+            }
+            let mut rim_pb = PathBuilder::stroke(px(stroke_w));
+            rim_pb.add_polygon(&poly, true);
+            if let Ok(path) = rim_pb.build() {
+                window.paint_path(path, scaled_rgba(border_hex, style.alpha));
+            }
+
+            // Pin-1 amber chamfer edge highlight
+            let mut p1_edge = PathBuilder::stroke(px((1.8 * z).max(1.2)));
+            p1_edge.move_to(poly[4]);
+            p1_edge.line_to(poly[0]);
+            if let Ok(path) = p1_edge.build() {
+                window.paint_path(path, scaled_rgba(theme::AMBER, 0.90 * style.alpha));
+            }
+
+            // Top specular highlight inside ceramic edge
+            if body.size.width.as_f32() > chamfer + 8.0 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(body.origin.x.as_f32() + chamfer + 2.0), px(body.origin.y.as_f32() + 1.5)),
+                        size(px(body.size.width.as_f32() - chamfer - 4.0), px(1.0)),
+                    ),
+                    scaled_rgba(0xFFFFFF, 0.12 * style.alpha),
                 ));
             }
-            // Matte epoxy DIP ceramic body
-            let border_hex = if style.selected {
-                theme::ACCENT_AMBER
-            } else if style.hovered {
-                theme::BORDER_STRONG
-            } else {
-                theme::BORDER_RIM
-            };
-            window.paint_quad(quad(
-                body,
-                px(r),
-                scaled_rgba(
-                    if style.hovered {
-                        theme::BG_HOVER
-                    } else {
-                        0x1E222A
-                    },
-                    style.alpha,
-                ),
-                px(stroke_w),
-                scaled_rgba(border_hex, style.alpha),
-                BorderStyle::Solid,
-            ));
 
-            // Half-circle Pin-1 orientation notch carved into top-center edge
-            let notch_r = (body.size.width.as_f32() * 0.09).clamp(2.5, 6.5);
+            // Carved half-moon DIP orientation notch at top-center edge (physically accurate)
+            let notch_r = (body.size.width.as_f32() * 0.085).clamp(2.5, 6.0);
             let nx = body.origin.x.as_f32() + body.size.width.as_f32() * 0.5;
             let ny = body.origin.y.as_f32();
             let mut notch_fill = PathBuilder::fill();
@@ -984,7 +1136,7 @@ pub fn paint_hardware_node_body(
             );
             notch_fill.close();
             if let Ok(path) = notch_fill.build() {
-                window.paint_path(path, scaled_rgba(theme::BG_CANVAS, style.alpha));
+                window.paint_path(path, scaled_rgba(theme::MASK_DEEP, style.alpha));
             }
             let mut notch_rim = PathBuilder::stroke(px(1.1));
             notch_rim.move_to(point(px(nx - notch_r), px(ny)));
@@ -1002,45 +1154,37 @@ pub fn paint_hardware_node_body(
                 window.paint_path(path, scaled_rgba(border_hex, style.alpha));
             }
 
-            // Pin-1 amber orientation dot at top-left
-            let p1_d = (3.6 * style.zoom.clamp(0.6, 1.3)).max(2.0);
-            window.paint_quad(quad(
-                Bounds::new(
+            // Rectangular 6x3 SMD activity status slit at top-right (replaces circular activity dot!)
+            if body.size.width.as_f32() >= 26.0 {
+                let slit_w = (6.0 * z).clamp(4.0, 9.0);
+                let slit_h = (3.0 * z).clamp(2.0, 4.0);
+                let slit_b = Bounds::new(
                     point(
-                        px(body.origin.x.as_f32() + 4.5 * style.zoom.clamp(0.6, 1.3)),
-                        px(body.origin.y.as_f32() + 4.5 * style.zoom.clamp(0.6, 1.3)),
+                        px(body.origin.x.as_f32() + body.size.width.as_f32() - slit_w - 4.5 * z),
+                        px(body.origin.y.as_f32() + 4.5 * z),
                     ),
-                    size(px(p1_d), px(p1_d)),
-                ),
-                px(p1_d * 0.5),
-                scaled_rgba(theme::ACCENT_AMBER, 0.85 * style.alpha),
-                px(0.0),
-                transparent_black(),
-                BorderStyle::Solid,
-            ));
-
-            // Tiny live activity LED at top-right of DIP package
-            if body.size.width.as_f32() >= 28.0 {
-                let led_d = (3.8 * style.zoom.clamp(0.6, 1.3)).max(2.0);
+                    size(px(slit_w), px(slit_h)),
+                );
                 window.paint_quad(quad(
-                    Bounds::new(
-                        point(
-                            px(body.origin.x.as_f32() + body.size.width.as_f32() - led_d - 4.5 * style.zoom.clamp(0.6, 1.3)),
-                            px(body.origin.y.as_f32() + 4.5 * style.zoom.clamp(0.6, 1.3)),
-                        ),
-                        size(px(led_d), px(led_d)),
-                    ),
-                    px(led_d * 0.5),
+                    slit_b,
+                    px(1.0),
                     scaled_rgba(
                         if style.live_is_high {
                             style.live_color_hex
                         } else {
-                            theme::SIG_LOW
+                            theme::LAMP_OFF
                         },
                         style.alpha,
                     ),
-                    px(0.0),
-                    transparent_black(),
+                    px(0.8),
+                    scaled_rgba(
+                        if style.live_is_high {
+                            theme::SIG_ONE_CORE
+                        } else {
+                            theme::STEEL_500
+                        },
+                        style.alpha,
+                    ),
                     BorderStyle::Solid,
                 ));
             }
@@ -1048,9 +1192,9 @@ pub fn paint_hardware_node_body(
     }
 }
 
-/// Paint a full vector hardware node on the schematic canvas — gold IC legs/pin stubs,
-/// curved ANSI silhouette or DIP IC body, tactile switches/lamps, clock chevron, and crisp
-/// laser-etched silkscreen labels.
+/// Paint a full physical vector hardware node on the schematic canvas — gold IC legs/pin stubs,
+/// molded ANSI silhouette or DIP IC body with shadows & bevels, beveled rocker switches or DIP
+/// switch banks, rectangular backlit engraved annunciator lamps, and engraved silkscreen labels.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_hardware_node_full(
     kind: &SchematicNodeKind,
@@ -1066,6 +1210,7 @@ pub fn paint_hardware_node_full(
     let silhouette = classify_silhouette(kind);
     let w = bounds.size.width.as_f32();
     let h = bounds.size.height.as_f32();
+    let z = style.zoom.clamp(0.55, 1.8);
 
     // 1. Paint metallic gold IC leads / pin stubs underneath the body
     match silhouette {
@@ -1125,14 +1270,13 @@ pub fn paint_hardware_node_full(
             paint_gate_leads(bounds, node_size, pins, 0.09, 0.94, style, window);
         }
         HardwareSilhouetteKind::DipIc => {
-            // Gull-wing gold IC leads protruding left & right from the ceramic package
-            let lead_w = (2.1 * style.zoom.clamp(0.65, 1.4)).max(1.3);
+            let lead_w = (2.2 * z).max(1.4);
             let nw = node_size.x.max(1.0);
             let nh = node_size.y.max(1.0);
             for pin in pins {
                 let u = (pin.offset.x / nw).clamp(0.0, 1.0);
                 let v = (pin.offset.y / nh).clamp(0.0, 1.0);
-                let col = if pin.color_hex == theme::SIG_HIGH || pin.color_hex == theme::SIG_BUS {
+                let col = if pin.color_hex == theme::SIG_ONE || pin.color_hex == theme::SIG_BUS {
                     pin.color_hex
                 } else {
                     theme::PIN_GOLD
@@ -1163,7 +1307,7 @@ pub fn paint_hardware_node_full(
     // 2. Paint the main physical vector body
     paint_hardware_node_body(kind, bounds, style, window);
 
-    // 3. Paint silkscreen markings, live readouts, and hardware sub-icons
+    // 3. Paint engraved silkscreen markings, DIP sliders, bar-graph LEDs & backlit legends
     match silhouette {
         HardwareSilhouetteKind::And { .. }
         | HardwareSilhouetteKind::Or { .. }
@@ -1174,164 +1318,301 @@ pub fn paint_hardware_node_full(
                 HardwareSilhouetteKind::Or { .. } => 0.46,
                 _ => 0.44,
             };
-            paint_silkscreen(
+            paint_engraved_text(
                 window,
                 cx,
                 tag,
-                uv(bounds, u_center, 0.46),
-                9.5 * style.zoom,
-                FontWeight::BOLD,
-                scaled_rgba(theme::TEXT_PRIMARY, style.alpha),
+                uv(bounds, u_center, 0.50),
+                12.5,
+                style.zoom,
+                theme::display_font(FontWeight::BOLD),
+                scaled_rgba(theme::SILK, style.alpha),
+                Some(bounds),
             );
-            if !label.is_empty() && style.zoom >= 0.72 {
-                paint_silkscreen(
-                    window,
-                    cx,
-                    label.to_string(),
-                    uv(bounds, u_center, 0.74),
-                    7.2 * style.zoom,
-                    FontWeight::MEDIUM,
-                    scaled_rgba(theme::TEXT_MUTED, style.alpha),
-                );
-            }
         }
         HardwareSilhouetteKind::Not { tri_state, .. } => {
             let tag = short_dock_glyph(kind);
-            paint_silkscreen(
+            paint_engraved_text(
                 window,
                 cx,
                 tag,
                 uv(bounds, 0.36, 0.50),
-                8.2 * style.zoom,
-                FontWeight::BOLD,
-                scaled_rgba(theme::TEXT_PRIMARY, style.alpha),
+                11.5,
+                style.zoom,
+                theme::display_font(FontWeight::BOLD),
+                scaled_rgba(theme::SILK, style.alpha),
+                Some(bounds),
             );
-            if tri_state && style.zoom >= 0.7 {
-                paint_silkscreen(
+            if tri_state && style.zoom >= 0.80 {
+                paint_engraved_text(
                     window,
                     cx,
                     "EN",
-                    uv(bounds, 0.24, 0.76),
-                    6.8 * style.zoom,
-                    FontWeight::SEMIBOLD,
+                    uv(bounds, 0.25, 0.78),
+                    11.0,
+                    style.zoom,
+                    theme::mono_font(FontWeight::SEMIBOLD),
                     scaled_rgba(theme::PIN_GOLD, style.alpha),
+                    Some(bounds),
                 );
             }
         }
         HardwareSilhouetteKind::Mux => {
-            paint_silkscreen(
+            paint_engraved_text(
                 window,
                 cx,
                 "MUX",
-                uv(bounds, 0.52, 0.44),
-                9.0 * style.zoom,
-                FontWeight::BOLD,
-                scaled_rgba(theme::TEXT_PRIMARY, style.alpha),
+                uv(bounds, 0.52, 0.48),
+                12.5,
+                style.zoom,
+                theme::display_font(FontWeight::BOLD),
+                scaled_rgba(theme::SILK, style.alpha),
+                Some(bounds),
             );
-            if style.zoom >= 0.65 {
-                paint_silkscreen(
-                    window,
-                    cx,
-                    "0",
-                    uv(bounds, 0.24, 0.24),
-                    7.6 * style.zoom,
-                    FontWeight::SEMIBOLD,
-                    scaled_rgba(theme::TEXT_SECONDARY, style.alpha),
-                );
-                paint_silkscreen(
-                    window,
-                    cx,
-                    "1",
-                    uv(bounds, 0.24, 0.64),
-                    7.6 * style.zoom,
-                    FontWeight::SEMIBOLD,
-                    scaled_rgba(theme::TEXT_SECONDARY, style.alpha),
-                );
-                paint_silkscreen(
-                    window,
-                    cx,
-                    "S",
-                    uv(bounds, 0.50, 0.80),
-                    7.6 * style.zoom,
-                    FontWeight::BOLD,
-                    scaled_rgba(theme::ACCENT_AMBER, style.alpha),
-                );
+            if style.zoom >= 0.80 {
+                for (txt, u, v, col) in [
+                    ("0", 0.23, 0.25, theme::SILK_DIM),
+                    ("1", 0.23, 0.68, theme::SILK_DIM),
+                    ("S", 0.50, 0.80, theme::AMBER),
+                ] {
+                    paint_engraved_text(
+                        window,
+                        cx,
+                        txt,
+                        uv(bounds, u, v),
+                        11.0,
+                        style.zoom,
+                        theme::mono_font(FontWeight::BOLD),
+                        scaled_rgba(col, style.alpha),
+                        Some(bounds),
+                    );
+                }
             }
         }
         HardwareSilhouetteKind::InputSwitch => {
-            let (name, width) = match kind {
+            let (port_name, width) = match kind {
                 SchematicNodeKind::InputPort { name, width }
                 | SchematicNodeKind::InOutPort { name, width, .. } => (name.as_str(), *width),
                 _ => (label, 1),
             };
-            // Value inside the rocker switch actuator on the left
-            paint_silkscreen(
-                window,
-                cx,
-                live_display_val.to_string(),
-                uv(bounds, 0.23, 0.50),
-                (if width > 1 { 7.6 } else { 10.5 }) * style.zoom,
-                FontWeight::BOLD,
-                scaled_rgba(
-                    if style.live_is_high {
-                        theme::TEXT_INVERSE
-                    } else {
-                        theme::TEXT_SECONDARY
-                    },
-                    style.alpha,
-                ),
-            );
-            // Port name silkscreen on the right half
-            paint_silkscreen(
-                window,
-                cx,
-                name.to_string(),
-                uv(bounds, 0.68, 0.50),
-                9.5 * style.zoom,
-                FontWeight::SEMIBOLD,
-                scaled_rgba(theme::TEXT_PRIMARY, style.alpha),
-            );
+            let display_name = if !label.is_empty() { label } else { port_name };
+            let body = Bounds::new(uv(bounds, 0.02, 0.06), size(px(w * 0.92), px(h * 0.88)));
+
+            if width <= 1 {
+                // Engraved `I` / `O` state glyph on the rocker paddle
+                let paddle_text = if style.live_is_high { "I" } else { "O" };
+                paint_engraved_text(
+                    window,
+                    cx,
+                    paddle_text,
+                    uv(bounds, 0.22, 0.50),
+                    12.5,
+                    style.zoom,
+                    theme::mono_font(FontWeight::BOLD),
+                    scaled_rgba(
+                        if style.live_is_high {
+                            theme::SIG_ONE_CORE
+                        } else {
+                            theme::INK_2
+                        },
+                        style.alpha,
+                    ),
+                    Some(body),
+                );
+                // Mission/port label in bold Barlow Condensed display face on the right
+                paint_engraved_text(
+                    window,
+                    cx,
+                    display_name.to_uppercase(),
+                    uv(bounds, 0.70, 0.50),
+                    12.5,
+                    style.zoom,
+                    theme::display_font(FontWeight::BOLD),
+                    scaled_rgba(theme::SILK, style.alpha),
+                    Some(body),
+                );
+            } else if width <= 8 {
+                // Multi-bit DIP switch bank: individual rectangular sliders inside the recessed well
+                let pad = (3.0 * z).max(2.0);
+                let well = Bounds::new(
+                    point(px(body.origin.x.as_f32() + pad), px(body.origin.y.as_f32() + pad)),
+                    size(
+                        px((body.size.width.as_f32() * 0.52).max(14.0)),
+                        px((body.size.height.as_f32() - pad * 2.0).max(6.0)),
+                    ),
+                );
+                let bits = parse_live_bits(live_display_val);
+                let count = width.min(8);
+                let gap = 1.5;
+                let inner_w = (well.size.width.as_f32() - 4.0).max(4.0);
+                let seg_w = ((inner_w - gap * (count.saturating_sub(1) as f32)) / count as f32).max(2.0);
+                let seg_h = (well.size.height.as_f32() - 4.0).max(4.0);
+                for i in 0..count {
+                    let bit_idx = count - 1 - i;
+                    let on = ((bits >> bit_idx) & 1) == 1;
+                    let sx = well.origin.x.as_f32() + 2.0 + (i as f32) * (seg_w + gap);
+                    let sy = well.origin.y.as_f32() + 2.0;
+                    // Track slot
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(sx), px(sy)), size(px(seg_w), px(seg_h))),
+                        scaled_rgba(theme::STEEL_900, style.alpha),
+                    ));
+                    // Slider nub (top half when ON, bottom half when OFF)
+                    let nub_h = (seg_h * 0.52).max(2.0);
+                    let nub_y = if on { sy } else { sy + seg_h - nub_h };
+                    window.paint_quad(quad(
+                        Bounds::new(point(px(sx), px(nub_y)), size(px(seg_w), px(nub_h))),
+                        px(1.0),
+                        scaled_rgba(if on { theme::SIG_ONE } else { theme::STEEL_500 }, style.alpha),
+                        px(0.0),
+                        transparent_black(),
+                        BorderStyle::Solid,
+                    ));
+                }
+                // Hex readout on the right side
+                paint_engraved_text(
+                    window,
+                    cx,
+                    live_display_val.to_string(),
+                    uv(bounds, 0.74, 0.50),
+                    11.5,
+                    style.zoom,
+                    theme::mono_font(FontWeight::BOLD),
+                    scaled_rgba(
+                        if style.live_is_high {
+                            theme::SIG_BUS
+                        } else {
+                            theme::INK_2
+                        },
+                        style.alpha,
+                    ),
+                    Some(body),
+                );
+            } else {
+                // >8-bit hex thumbwheel readout plate
+                paint_engraved_text(
+                    window,
+                    cx,
+                    live_display_val.to_string(),
+                    uv(bounds, 0.30, 0.50),
+                    11.5,
+                    style.zoom,
+                    theme::mono_font(FontWeight::BOLD),
+                    scaled_rgba(theme::SIG_BUS, style.alpha),
+                    Some(body),
+                );
+                paint_engraved_text(
+                    window,
+                    cx,
+                    display_name.to_uppercase(),
+                    uv(bounds, 0.76, 0.50),
+                    12.0,
+                    style.zoom,
+                    theme::display_font(FontWeight::BOLD),
+                    scaled_rgba(theme::SILK, style.alpha),
+                    Some(body),
+                );
+            }
         }
         HardwareSilhouetteKind::OutputLamp => {
-            let name = match kind {
-                SchematicNodeKind::OutputPort { name, .. }
-                | SchematicNodeKind::Probe { label: name } => name.as_str(),
-                _ => label,
+            let (port_name, width) = match kind {
+                SchematicNodeKind::OutputPort { name, width } => (name.as_str(), *width),
+                SchematicNodeKind::Probe { label: name } => (name.as_str(), 1),
+                _ => (label, 1),
             };
-            paint_silkscreen_left(
-                window,
-                cx,
-                name.to_string(),
-                point(
-                    px(bounds.origin.x.as_f32() + w * 0.14),
-                    px(bounds.origin.y.as_f32() + h * 0.14),
+            let display_name = if !label.is_empty() { label } else { port_name };
+            let body = Bounds::new(uv(bounds, 0.06, 0.06), size(px(w * 0.92), px(h * 0.88)));
+            let pad = (3.5 * z).clamp(2.0, 5.0);
+            let lens = Bounds::new(
+                point(px(body.origin.x.as_f32() + pad), px(body.origin.y.as_f32() + pad)),
+                size(
+                    px((body.size.width.as_f32() - pad * 2.0).max(6.0)),
+                    px((body.size.height.as_f32() - pad * 2.0).max(6.0)),
                 ),
-                9.0 * style.zoom,
-                FontWeight::SEMIBOLD,
-                scaled_rgba(theme::TEXT_PRIMARY, style.alpha),
             );
-            paint_silkscreen_left(
-                window,
-                cx,
-                live_display_val.to_string(),
-                point(
-                    px(bounds.origin.x.as_f32() + w * 0.14),
-                    px(bounds.origin.y.as_f32() + h * 0.52),
-                ),
-                8.2 * style.zoom,
-                FontWeight::BOLD,
-                scaled_rgba(style.live_color_hex, style.alpha),
-            );
+
+            if width <= 1 {
+                // 1-bit rectangular backlit annunciator lamp with engraved mission legend
+                let lamp_state = lamp_state_for_style(style);
+                materials::paint_lamp(
+                    window,
+                    cx,
+                    lens,
+                    &display_name.to_uppercase(),
+                    lamp_state,
+                    style.zoom,
+                );
+            } else {
+                // Multi-bit bar-graph LED row over recessed mono hex readout
+                window.paint_quad(quad(
+                    lens,
+                    px(2.0),
+                    scaled_rgba(theme::STEEL_950, style.alpha),
+                    px(1.0),
+                    scaled_rgba(theme::STEEL_500, style.alpha),
+                    BorderStyle::Solid,
+                ));
+                let bits = parse_live_bits(live_display_val);
+                let count = width.min(8);
+                let gap = 1.5;
+                let bar_area_w = (lens.size.width.as_f32() - 6.0).max(6.0);
+                let seg_w = ((bar_area_w - gap * (count.saturating_sub(1) as f32)) / count as f32).max(2.0);
+                let seg_h = (lens.size.height.as_f32() * 0.34).clamp(3.0, 8.0);
+                for i in 0..count {
+                    let bit_idx = count - 1 - i;
+                    let on = ((bits >> bit_idx) & 1) == 1;
+                    let sx = lens.origin.x.as_f32() + 3.0 + (i as f32) * (seg_w + gap);
+                    let sy = lens.origin.y.as_f32() + 2.5;
+                    window.paint_quad(quad(
+                        Bounds::new(point(px(sx), px(sy)), size(px(seg_w), px(seg_h))),
+                        px(1.0),
+                        scaled_rgba(
+                            if on {
+                                style.live_color_hex
+                            } else {
+                                theme::LAMP_OFF
+                            },
+                            style.alpha,
+                        ),
+                        px(0.0),
+                        transparent_black(),
+                        BorderStyle::Solid,
+                    ));
+                }
+                paint_engraved_text(
+                    window,
+                    cx,
+                    live_display_val.to_string(),
+                    point(
+                        px(lens.origin.x.as_f32() + lens.size.width.as_f32() * 0.5),
+                        px(lens.origin.y.as_f32() + lens.size.height.as_f32() * 0.72),
+                    ),
+                    11.5,
+                    style.zoom,
+                    theme::mono_font(FontWeight::BOLD),
+                    scaled_rgba(
+                        if style.live_is_high {
+                            theme::SIG_BUS
+                        } else {
+                            theme::SILK
+                        },
+                        style.alpha,
+                    ),
+                    Some(lens),
+                );
+            }
         }
         HardwareSilhouetteKind::ClockOscillator => {
-            paint_silkscreen(
+            paint_engraved_text(
                 window,
                 cx,
                 "CLK",
-                uv(bounds, 0.72, 0.54),
-                9.0 * style.zoom,
-                FontWeight::BOLD,
-                scaled_rgba(theme::TEXT_PRIMARY, style.alpha),
+                uv(bounds, 0.72, 0.56),
+                12.0,
+                style.zoom,
+                theme::display_font(FontWeight::BOLD),
+                scaled_rgba(theme::SILK, style.alpha),
+                Some(bounds),
             );
         }
         HardwareSilhouetteKind::VoltageRail => {
@@ -1339,60 +1620,66 @@ pub fn paint_hardware_node_full(
                 SchematicNodeKind::Primitive(CellKind::Const(v)) => {
                     if v.width() == 1 {
                         if v.get(0) == LogicBit::One {
-                            ("+5V", theme::SIG_HIGH)
+                            ("VCC", theme::SIG_ONE)
                         } else {
-                            ("GND", theme::TEXT_SECONDARY)
+                            ("GND", theme::SILK_DIM)
                         }
                     } else {
-                        ("CONST", theme::ACCENT_AMBER)
+                        ("CONST", theme::AMBER)
                     }
                 }
-                SchematicNodeKind::Primitive(CellKind::PullUp) => ("+5V", theme::SIG_HIGH),
-                _ => ("GND", theme::TEXT_SECONDARY),
+                SchematicNodeKind::Primitive(CellKind::PullUp) => ("VCC", theme::SIG_ONE),
+                _ => ("GND", theme::SILK_DIM),
             };
-            paint_silkscreen(
+            paint_engraved_text(
                 window,
                 cx,
                 rail_text,
                 uv(bounds, 0.62, 0.50),
-                8.8 * style.zoom,
-                FontWeight::BOLD,
+                12.0,
+                style.zoom,
+                theme::display_font(FontWeight::BOLD),
                 scaled_rgba(col, style.alpha),
+                Some(bounds),
             );
         }
         HardwareSilhouetteKind::DipIc => {
             let title = dip_ic_title(kind);
-            paint_silkscreen(
+            paint_engraved_text(
                 window,
                 cx,
                 title,
                 uv(bounds, 0.50, 0.44),
-                9.6 * style.zoom,
-                FontWeight::BOLD,
-                scaled_rgba(theme::TEXT_PRIMARY, style.alpha),
+                13.0,
+                style.zoom,
+                theme::display_font(FontWeight::BOLD),
+                scaled_rgba(theme::SILK, style.alpha),
+                Some(bounds),
             );
-            if !label.is_empty() && h >= 36.0 * style.zoom.min(1.0) && style.zoom >= 0.68 {
-                paint_silkscreen(
+            if !label.is_empty() && h >= 44.0 * style.zoom.min(1.0) && style.zoom >= 0.80 {
+                paint_engraved_text(
                     window,
                     cx,
                     label.to_string(),
                     uv(bounds, 0.50, 0.74),
-                    7.4 * style.zoom,
-                    FontWeight::MEDIUM,
-                    scaled_rgba(theme::TEXT_MUTED, style.alpha),
+                    11.0,
+                    style.zoom,
+                    theme::mono_font(FontWeight::MEDIUM),
+                    scaled_rgba(theme::SILK_DIM, style.alpha),
+                    Some(bounds),
                 );
             }
-            // Clock chevron `▷` on any `clk` input pin (e.g., DFF, REG8, SRAM)
+            // Clock chevron `▷` on any `clk` input pin
             let nh = node_size.y.max(1.0);
             for pin in pins {
                 if pin.dir == PortDir::Input && pin.name.eq_ignore_ascii_case("clk") {
                     let v = (pin.offset.y / nh).clamp(0.1, 0.9);
-                    let mut chev = PathBuilder::stroke(px((1.3 * style.zoom.clamp(0.65, 1.4)).max(1.0)));
+                    let mut chev = PathBuilder::stroke(px((1.4 * z).max(1.0)));
                     chev.move_to(uv(bounds, 0.10, v - 0.08));
                     chev.line_to(uv(bounds, 0.18, v));
                     chev.line_to(uv(bounds, 0.10, v + 0.08));
                     if let Ok(path) = chev.build() {
-                        window.paint_path(path, scaled_rgba(theme::ACCENT_AMBER, style.alpha));
+                        window.paint_path(path, scaled_rgba(theme::AMBER, style.alpha));
                     }
                 }
             }
@@ -1401,7 +1688,7 @@ pub fn paint_hardware_node_full(
 }
 
 /// Paint a snapping translucent vector ghost silhouette directly on the canvas during
-/// Dock-to-Canvas drag-and-drop.
+/// Parts-Bay-to-Canvas drag-and-drop.
 pub fn paint_dock_drag_ghost(
     kind: &SchematicNodeKind,
     label: &str,
@@ -1414,87 +1701,133 @@ pub fn paint_dock_drag_ghost(
         zoom,
         selected: true,
         hovered: false,
-        live_color_hex: theme::ACCENT_AMBER,
+        live_color_hex: theme::AMBER,
         live_is_high: false,
-        alpha: 0.72,
+        alpha: 0.76,
     };
     paint_hardware_node_body(kind, bounds, style, window);
-    paint_silkscreen(
+    paint_engraved_text(
         window,
         cx,
-        label.to_string(),
+        label.to_uppercase(),
         uv(bounds, 0.50, 0.50),
-        9.0 * zoom.clamp(0.75, 1.3),
-        FontWeight::BOLD,
-        scaled_rgba(theme::TEXT_PRIMARY, 0.85),
+        12.0,
+        zoom.max(0.75),
+        theme::display_font(FontWeight::BOLD),
+        scaled_rgba(theme::SILK, 0.90),
+        Some(bounds),
     );
 }
 
-/// Render a crisp miniature vector silhouette of any gate/IC right inside the floating
-/// component dock tiles (`canvas(...)` backed by the exact same `PathBuilder` geometry!).
+/// Render a crisp scalable physical vector preview of any gate/IC — works cleanly at both
+/// compact toolbar icon sizes (`40×24`) and large KSP Parts Bay card wells (`104×64` / `104×116`).
 pub fn dock_gate_icon(kind: &SchematicNodeKind, icon_size: Size<Pixels>) -> AnyElement {
     let kind_owned = kind.clone();
     let accent_hex = dock_accent_hex(kind);
 
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _cx| {
-            let pad_x = 2.0;
-            let pad_y = 2.0;
+        move |bounds, _, window, cx| {
+            let bw = bounds.size.width.as_f32();
+            let bh = bounds.size.height.as_f32();
+            let scale_z = (bw / 76.0).clamp(0.62, 1.30);
+            let pad_x = (bw * 0.06).clamp(2.0, 8.0);
+            let pad_y = (bh * 0.08).clamp(2.0, 8.0);
             let inner = Bounds::new(
                 point(
                     px(bounds.origin.x.as_f32() + pad_x),
                     px(bounds.origin.y.as_f32() + pad_y),
                 ),
                 size(
-                    px((bounds.size.width.as_f32() - pad_x * 2.0).max(8.0)),
-                    px((bounds.size.height.as_f32() - pad_y * 2.0).max(8.0)),
+                    px((bw - pad_x * 2.0).max(8.0)),
+                    px((bh - pad_y * 2.0).max(8.0)),
                 ),
             );
-            // Tiny gold input/output pin stubs for immediate hardware readability
-            let lead_w = 1.2;
+
+            // Gold input/output pin stubs for immediate physical hardware readability
+            let lead_w = (1.8 * scale_z).max(1.2);
             match classify_silhouette(&kind_owned) {
                 HardwareSilhouetteKind::And { .. }
                 | HardwareSilhouetteKind::Or { .. }
                 | HardwareSilhouetteKind::Xor { .. } => {
-                    paint_lead_segment(uv(inner, 0.0, 0.30), uv(inner, 0.16, 0.30), lead_w, theme::PIN_GOLD, 0.9, window);
-                    paint_lead_segment(uv(inner, 0.0, 0.70), uv(inner, 0.16, 0.70), lead_w, theme::PIN_GOLD, 0.9, window);
-                    paint_lead_segment(uv(inner, 0.88, 0.50), uv(inner, 1.0, 0.50), lead_w, theme::PIN_GOLD, 0.9, window);
+                    paint_lead_segment(uv(inner, 0.0, 0.30), uv(inner, 0.16, 0.30), lead_w, theme::PIN_GOLD, 0.95, window);
+                    paint_lead_segment(uv(inner, 0.0, 0.70), uv(inner, 0.16, 0.70), lead_w, theme::PIN_GOLD, 0.95, window);
+                    paint_lead_segment(uv(inner, 0.88, 0.50), uv(inner, 1.0, 0.50), lead_w, theme::PIN_GOLD, 0.95, window);
                 }
                 HardwareSilhouetteKind::Not { .. } => {
-                    paint_lead_segment(uv(inner, 0.0, 0.50), uv(inner, 0.14, 0.50), lead_w, theme::PIN_GOLD, 0.9, window);
-                    paint_lead_segment(uv(inner, 0.86, 0.50), uv(inner, 1.0, 0.50), lead_w, theme::PIN_GOLD, 0.9, window);
+                    paint_lead_segment(uv(inner, 0.0, 0.50), uv(inner, 0.14, 0.50), lead_w, theme::PIN_GOLD, 0.95, window);
+                    paint_lead_segment(uv(inner, 0.86, 0.50), uv(inner, 1.0, 0.50), lead_w, theme::PIN_GOLD, 0.95, window);
                 }
                 HardwareSilhouetteKind::Mux => {
-                    paint_lead_segment(uv(inner, 0.0, 0.30), uv(inner, 0.14, 0.30), lead_w, theme::PIN_GOLD, 0.9, window);
-                    paint_lead_segment(uv(inner, 0.0, 0.70), uv(inner, 0.14, 0.70), lead_w, theme::PIN_GOLD, 0.9, window);
-                    paint_lead_segment(uv(inner, 0.88, 0.50), uv(inner, 1.0, 0.50), lead_w, theme::PIN_GOLD, 0.9, window);
-                    paint_lead_segment(uv(inner, 0.50, 0.86), uv(inner, 0.50, 1.0), lead_w, theme::ACCENT_AMBER, 0.9, window);
+                    paint_lead_segment(uv(inner, 0.0, 0.30), uv(inner, 0.14, 0.30), lead_w, theme::PIN_GOLD, 0.95, window);
+                    paint_lead_segment(uv(inner, 0.0, 0.70), uv(inner, 0.14, 0.70), lead_w, theme::PIN_GOLD, 0.95, window);
+                    paint_lead_segment(uv(inner, 0.88, 0.50), uv(inner, 1.0, 0.50), lead_w, theme::PIN_GOLD, 0.95, window);
+                    paint_lead_segment(uv(inner, 0.50, 0.86), uv(inner, 0.50, 1.0), lead_w, theme::AMBER, 0.95, window);
                 }
                 HardwareSilhouetteKind::DipIc => {
-                    for v in [0.28, 0.50, 0.72] {
-                        paint_lead_segment(uv(inner, 0.0, v), uv(inner, 0.11, v), lead_w, theme::PIN_GOLD, 0.9, window);
-                        paint_lead_segment(uv(inner, 0.89, v), uv(inner, 1.0, v), lead_w, theme::PIN_GOLD, 0.9, window);
+                    for v in [0.24, 0.50, 0.76] {
+                        paint_lead_segment(uv(inner, 0.0, v), uv(inner, 0.11, v), lead_w, theme::PIN_GOLD, 0.95, window);
+                        paint_lead_segment(uv(inner, 0.89, v), uv(inner, 1.0, v), lead_w, theme::PIN_GOLD, 0.95, window);
                     }
                 }
-                _ => {}
+                HardwareSilhouetteKind::InputSwitch
+                | HardwareSilhouetteKind::ClockOscillator
+                | HardwareSilhouetteKind::VoltageRail => {
+                    paint_lead_segment(uv(inner, 0.90, 0.50), uv(inner, 1.0, 0.50), lead_w, theme::PIN_GOLD, 0.95, window);
+                }
+                HardwareSilhouetteKind::OutputLamp => {
+                    paint_lead_segment(uv(inner, 0.0, 0.50), uv(inner, 0.10, 0.50), lead_w, theme::PIN_GOLD, 0.95, window);
+                }
             }
 
+            let is_high = matches!(
+                kind_owned,
+                SchematicNodeKind::Primitive(CellKind::Const(ref v)) if v.to_u128() != Some(0)
+            ) || matches!(
+                kind_owned,
+                SchematicNodeKind::InputPort { .. }
+                    | SchematicNodeKind::OutputPort { .. }
+                    | SchematicNodeKind::ClockSource { .. }
+            );
             let style = HardwareNodeStyle {
-                zoom: 0.72,
+                zoom: scale_z,
                 selected: false,
                 hovered: false,
                 live_color_hex: accent_hex,
-                live_is_high: matches!(
-                    kind_owned,
-                    SchematicNodeKind::Primitive(CellKind::Const(ref v)) if v.to_u128() != Some(0)
-                ) || matches!(
-                    kind_owned,
-                    SchematicNodeKind::InputPort { .. } | SchematicNodeKind::OutputPort { .. } | SchematicNodeKind::ClockSource { .. }
-                ),
+                live_is_high: is_high,
                 alpha: 1.0,
             };
             paint_hardware_node_body(&kind_owned, inner, style, window);
+
+            // At KSP Parts Bay card scale (>= 72px wide), engrave crisp component silkscreen too
+            if bw >= 72.0 && bh >= 40.0 {
+                let tag = dock_tile_label(&kind_owned);
+                let center_u = match classify_silhouette(&kind_owned) {
+                    HardwareSilhouetteKind::InputSwitch => 0.70,
+                    HardwareSilhouetteKind::ClockOscillator => 0.72,
+                    HardwareSilhouetteKind::VoltageRail => 0.62,
+                    HardwareSilhouetteKind::Not { .. } => 0.36,
+                    _ => 0.48,
+                };
+                let text_col = if matches!(classify_silhouette(&kind_owned), HardwareSilhouetteKind::OutputLamp)
+                    && is_high
+                {
+                    rgb(theme::STEEL_950)
+                } else {
+                    rgb(theme::SILK)
+                };
+                paint_engraved_text(
+                    window,
+                    cx,
+                    tag,
+                    uv(inner, center_u, 0.50),
+                    11.5,
+                    1.0,
+                    theme::display_font(FontWeight::BOLD),
+                    text_col,
+                    Some(inner),
+                );
+            }
         },
     )
     .w(icon_size.width)
@@ -1504,101 +1837,61 @@ pub fn dock_gate_icon(kind: &SchematicNodeKind, icon_size: Size<Pixels>) -> AnyE
 }
 
 // ---------------------------------------------------------------------------
-// Animated Signal Flow Energy Pulses & Live Inline Multi-Bit Bus Readout Pills
+// Edge-Sweep Polyline Prefix Sampler & Inline Multi-Bit Bus Readout Plate
 // ---------------------------------------------------------------------------
 
-/// Sample evenly-spaced traveling pulse positions & unit tangent vectors along a polyline
-/// (`from -> to`), driven by `phase in [0, 1)`. Pure function for deterministic unit testing.
-pub fn sample_polyline_pulses(points: &[Vec2], phase: f32, spacing: f32) -> Vec<(Vec2, Vec2)> {
-    if points.len() < 2 || spacing <= 1.0 {
+/// Compute a prefix polyline covering `fraction` (`0.0..=1.0`) of the total arc length of
+/// `points` starting from the driver end (`points[0]`). Pure function for edge-sweep animation.
+pub fn sample_polyline_prefix(points: &[Point<Pixels>], fraction: f32) -> Vec<Point<Pixels>> {
+    if points.len() < 2 {
         return Vec::new();
     }
-    let mut segs: Vec<(Vec2, Vec2, f32)> = Vec::with_capacity(points.len() - 1);
+    let frac = fraction.clamp(0.0, 1.0);
+    if frac <= 0.0 {
+        return Vec::new();
+    }
+    if frac >= 1.0 {
+        return points.to_vec();
+    }
+
     let mut total_len = 0.0_f32;
-    for pair in points.windows(2) {
-        let dx = pair[1].x - pair[0].x;
-        let dy = pair[1].y - pair[0].y;
-        let len = (dx * dx + dy * dy).sqrt();
-        if len > 0.5 {
-            segs.push((pair[0], Vec2::new(dx / len, dy / len), len));
-            total_len += len;
-        }
+    for seg in points.windows(2) {
+        let dx = seg[1].x.as_f32() - seg[0].x.as_f32();
+        let dy = seg[1].y.as_f32() - seg[0].y.as_f32();
+        total_len += (dx * dx + dy * dy).sqrt();
     }
-    if total_len < 12.0 {
+    if total_len <= 1e-4 {
         return Vec::new();
     }
 
-    let p = phase.rem_euclid(1.0);
-    let mut dist = p * spacing;
-    let mut out = Vec::new();
-    let mut seg_idx = 0usize;
-    let mut seg_start = 0.0_f32;
+    let target = total_len * frac;
+    let mut accum = 0.0_f32;
+    let mut out = vec![points[0]];
 
-    while dist < total_len && out.len() < 32 {
-        while seg_idx + 1 < segs.len() && dist > seg_start + segs[seg_idx].2 {
-            seg_start += segs[seg_idx].2;
-            seg_idx += 1;
+    for seg in points.windows(2) {
+        let dx = seg[1].x.as_f32() - seg[0].x.as_f32();
+        let dy = seg[1].y.as_f32() - seg[0].y.as_f32();
+        let len = (dx * dx + dy * dy).sqrt();
+        if accum + len >= target {
+            let local_t = if len > 1e-4 {
+                ((target - accum) / len).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            out.push(point(
+                px(seg[0].x.as_f32() + dx * local_t),
+                px(seg[0].y.as_f32() + dy * local_t),
+            ));
+            break;
         }
-        let (a, dir, _) = segs[seg_idx];
-        let local = dist - seg_start;
-        out.push((Vec2::new(a.x + dir.x * local, a.y + dir.y * local), dir));
-        dist += spacing;
+        accum += len;
+        out.push(seg[1]);
     }
     out
 }
 
-/// Paint luminous animated signal-energy capsules traveling along an active wire polyline (`from -> to`).
-pub fn paint_wire_energy_pulses(
-    points: &[Point<Pixels>],
-    phase: f32,
-    is_bus: bool,
-    zoom: f32,
-    window: &mut Window,
-) {
-    if points.len() < 2 {
-        return;
-    }
-    let vec_pts: Vec<Vec2> = points
-        .iter()
-        .map(|p| Vec2::new(p.x.as_f32(), p.y.as_f32()))
-        .collect();
-    let spacing = (48.0 * zoom.clamp(0.7, 1.4)).max(28.0);
-    let samples = sample_polyline_pulses(&vec_pts, phase, spacing);
-    if samples.is_empty() {
-        return;
-    }
-
-    let (glow_hex, core_hex) = if is_bus {
-        (theme::ACCENT_AMBER, 0xFFE6B3)
-    } else {
-        (theme::SIG_HIGH, theme::SIG_HIGH_CORE)
-    };
-    let half_len = (4.2 * zoom.clamp(0.7, 1.4)).max(2.5);
-    let stroke_core = (2.6 * zoom.clamp(0.7, 1.35)).max(1.8);
-    let stroke_glow = stroke_core + 3.5;
-
-    for (pos, dir) in samples {
-        let p0 = point(px(pos.x - dir.x * half_len), px(pos.y - dir.y * half_len));
-        let p1 = point(px(pos.x + dir.x * half_len), px(pos.y + dir.y * half_len));
-
-        let mut glow_pb = PathBuilder::stroke(px(stroke_glow));
-        glow_pb.move_to(p0);
-        glow_pb.line_to(p1);
-        if let Ok(path) = glow_pb.build() {
-            window.paint_path(path, theme::rgba_hex(glow_hex, 0.32));
-        }
-
-        let mut core_pb = PathBuilder::stroke(px(stroke_core));
-        core_pb.move_to(p0);
-        core_pb.line_to(p1);
-        if let Ok(path) = core_pb.build() {
-            window.paint_path(path, rgb(core_hex));
-        }
-    }
-}
-
-/// Find the midpoint of the longest straight segment of a wire polyline (ideal anchor for inline
-/// bus value pills).
+/// Find the midpoint of the longest straight segment of a wire polyline (anchor for inline
+/// bus value plates).
 pub fn longest_segment_midpoint(points: &[Point<Pixels>]) -> Option<Point<Pixels>> {
     if points.len() < 2 {
         return None;
@@ -1620,7 +1913,7 @@ pub fn longest_segment_midpoint(points: &[Point<Pixels>]) -> Option<Point<Pixels
     Some(best_mid)
 }
 
-/// Format a crisp numeric readout pill label for a multi-bit bus wire (e.g. `0x5A`, `42`, `0x0F`).
+/// Format a crisp numeric readout label for a multi-bit bus wire (e.g. `0x5A`, `0x0F`).
 pub fn format_bus_pill_text(val: Option<&LogicVec>, width: usize) -> String {
     match val {
         Some(v) if v.has_unknown() => format!("[{width}] X"),
@@ -1640,8 +1933,8 @@ pub fn format_bus_pill_text(val: Option<&LogicVec>, width: usize) -> String {
     }
 }
 
-/// Paint a crisp live numeric bus readout pill directly onto the longest straight segment of a
-/// multi-bit trace (`width > 1`).
+/// Paint a crisp 2px-radius rectangular bus value plate (`STEEL_900` fill, 1px `accent_hex` border,
+/// `T11` mono) directly onto the longest straight segment of a multi-bit trace (`width > 1`).
 pub fn paint_bus_value_pill(
     points: &[Point<Pixels>],
     label: &str,
@@ -1650,13 +1943,15 @@ pub fn paint_bus_value_pill(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if zoom < 0.60 {
+        return;
+    }
     let Some(mid) = longest_segment_midpoint(points) else {
         return;
     };
-    let z = zoom.clamp(0.75, 1.25);
-    let font_sz = 8.4 * z;
-    let pill_w = ((label.len() as f32) * font_sz * 0.64 + 10.0 * z).max(26.0 * z);
-    let pill_h = 14.5 * z;
+    let font_sz = (11.0 * zoom.clamp(0.85, 1.25)).max(theme::T11);
+    let pill_w = ((label.len() as f32) * font_sz * 0.64 + 10.0).max(34.0);
+    let pill_h = (font_sz + 6.0).max(17.0);
     let rect = Bounds::new(
         point(
             px(mid.x.as_f32() - pill_w * 0.5),
@@ -1664,22 +1959,34 @@ pub fn paint_bus_value_pill(
         ),
         size(px(pill_w), px(pill_h)),
     );
+    window.paint_drop_shadows(
+        rect,
+        Corners::all(px(2.0)),
+        &[BoxShadow::new(
+            px(0.0),
+            px(2.0),
+            theme::rgba_hex(theme::SHADOW_INK, 0.70).into(),
+        )
+        .blur_radius(px(4.0))],
+    );
     window.paint_quad(quad(
         rect,
-        px(4.0 * z),
-        rgb(theme::BG_RECESSED),
+        px(2.0),
+        rgb(theme::STEEL_900),
         px(1.0),
         rgb(accent_hex),
         BorderStyle::Solid,
     ));
-    paint_silkscreen(
+    paint_engraved_text(
         window,
         cx,
         label.to_string(),
         mid,
         font_sz,
-        FontWeight::BOLD,
+        1.0,
+        theme::mono_font(FontWeight::BOLD),
         rgb(accent_hex),
+        Some(rect),
     );
 }
 
@@ -1692,17 +1999,18 @@ pub fn dock_accent_hex(kind: &SchematicNodeKind) -> u32 {
         SchematicNodeKind::InputPort { .. }
         | SchematicNodeKind::OutputPort { .. }
         | SchematicNodeKind::InOutPort { .. }
-        | SchematicNodeKind::Probe { .. } => theme::SIG_HIGH,
-        SchematicNodeKind::ClockSource { .. } => theme::ACCENT_AMBER,
+        | SchematicNodeKind::Probe { .. } => theme::SIG_ONE,
+        SchematicNodeKind::ClockSource { .. } => theme::AMBER,
         SchematicNodeKind::CustomComponent(_) => theme::PIN_GOLD,
         SchematicNodeKind::Primitive(ck) => match ck {
-            CellKind::Dff { .. } | CellKind::Dlatch | CellKind::Sram { .. } | CellKind::Rom { .. } => {
-                theme::ACCENT_AMBER
-            }
+            CellKind::Dff { .. }
+            | CellKind::Dlatch
+            | CellKind::Sram { .. }
+            | CellKind::Rom { .. } => theme::AMBER,
             CellKind::Mux { .. } | CellKind::Add | CellKind::Sub => theme::PIN_GOLD,
-            CellKind::Const(v) if v.to_u128() != Some(0) => theme::SIG_HIGH,
-            CellKind::Const(_) => theme::TEXT_SECONDARY,
-            _ => theme::BORDER_STRONG,
+            CellKind::Const(v) if v.to_u128() != Some(0) => theme::SIG_ONE,
+            CellKind::Const(_) => theme::COPPER,
+            _ => theme::STEEL_RIM_HI,
         },
     }
 }
@@ -1735,7 +2043,7 @@ fn dip_ic_title(kind: &SchematicNodeKind) -> String {
     }
 }
 
-/// Short human-readable silkscreen label for dock tiles and ghost previews.
+/// Short human-readable silkscreen label for parts bay cards and ghost previews.
 pub fn short_dock_glyph(kind: &SchematicNodeKind) -> &'static str {
     match kind {
         SchematicNodeKind::InputPort { .. } => "IN",
@@ -1767,12 +2075,12 @@ pub fn short_dock_glyph(kind: &SchematicNodeKind) -> &'static str {
             CellKind::Sram { .. } => "SRAM",
             CellKind::Const(v) => {
                 if v.to_u128() != Some(0) {
-                    "+5V"
+                    "VCC"
                 } else {
                     "GND"
                 }
             }
-            CellKind::PullUp => "+5V",
+            CellKind::PullUp => "VCC",
             CellKind::PullDown => "GND",
             CellKind::Bl16Core { .. } => "BL16",
             CellKind::BitPioCore { .. } => "PIO",
@@ -1781,7 +2089,7 @@ pub fn short_dock_glyph(kind: &SchematicNodeKind) -> &'static str {
     }
 }
 
-/// Owned display label for dock tiles (preserves custom IC IDs like `ADD8`, `ALU8`, `REG8`, etc.).
+/// Owned display label for parts bay tiles (preserves custom IC IDs like `ADD8`, `ALU8`, `REG8`).
 pub fn dock_tile_label(kind: &SchematicNodeKind) -> String {
     match kind {
         SchematicNodeKind::CustomComponent(cref) => cref.id.0.clone(),
@@ -1898,38 +2206,40 @@ mod tests {
             assert!(u1 > u0 + 0.5 && u1 < 1.0, "right lead/bubble room for {kind:?}");
             assert!(v0 >= 0.0 && v1 <= 1.0 && v1 > v0 + 0.7);
         }
-        // Inverted gates reserve extra right margin for the circular inversion bubble
-        let (_, _, and_u1, _) =
-            normalized_body_bounds(&SchematicNodeKind::Primitive(CellKind::And));
-        let (_, _, nand_u1, _) =
-            normalized_body_bounds(&SchematicNodeKind::Primitive(CellKind::Nand));
-        assert!(nand_u1 < and_u1);
     }
 
     #[::core::prelude::v1::test]
-    fn wire_energy_pulses_travel_forward_along_manhattan_polyline() {
+    fn polyline_prefix_advances_monotonically_along_trace() {
         let poly = vec![
-            Vec2::new(0.0, 0.0),
-            Vec2::new(100.0, 0.0),
-            Vec2::new(100.0, 100.0),
+            point(px(0.0), px(0.0)),
+            point(px(100.0), px(0.0)),
+            point(px(100.0), px(100.0)),
         ];
-        let p0 = sample_polyline_pulses(&poly, 0.1, 50.0);
-        let p1 = sample_polyline_pulses(&poly, 0.3, 50.0);
-        assert_eq!(p0.len(), 4);
-        assert_eq!(p1.len(), 4);
-        // First pulse moves monotonically along +X on the first horizontal segment
-        assert!(p1[0].0.x > p0[0].0.x);
-        assert!((p0[0].1.x - 1.0).abs() < 1e-4);
-        // Later pulse travels downward along +Y on the second vertical segment
-        assert!((p0[2].1.y - 1.0).abs() < 1e-4);
+        assert!(sample_polyline_prefix(&poly, 0.0).is_empty());
+        let half = sample_polyline_prefix(&poly, 0.5);
+        assert_eq!(half.len(), 2);
+        assert!((half[1].x.as_f32() - 100.0).abs() < 1e-3);
+        assert!((half[1].y.as_f32() - 0.0).abs() < 1e-3);
+        let three_q = sample_polyline_prefix(&poly, 0.75);
+        assert_eq!(three_q.len(), 3);
+        assert!((three_q[2].y.as_f32() - 50.0).abs() < 1e-3);
+        assert_eq!(sample_polyline_prefix(&poly, 1.0).len(), 3);
     }
 
     #[::core::prelude::v1::test]
-    fn bus_pill_formats_live_hex_and_unknown_states() {
-        let val = LogicVec::from_u64(0x5A, 8);
-        assert_eq!(format_bus_pill_text(Some(&val), 8), "0x5A");
-        assert_eq!(format_bus_pill_text(None, 8), "[8b]");
-        let unk = LogicVec::unknown(4);
-        assert_eq!(format_bus_pill_text(Some(&unk), 4), "[4] X");
+    fn format_bus_pill_text_handles_hex_x_z_and_unknown() {
+        assert_eq!(
+            format_bus_pill_text(Some(&LogicVec::from_u64(0x5A, 8)), 8),
+            "0x5A"
+        );
+        assert_eq!(
+            format_bus_pill_text(Some(&LogicVec::unknown(4)), 4),
+            "[4] X"
+        );
+        assert_eq!(
+            format_bus_pill_text(Some(&LogicVec::high_z(8)), 8),
+            "[8] Z"
+        );
+        assert_eq!(format_bus_pill_text(None, 16), "[16b]");
     }
 }

@@ -8,12 +8,13 @@
 //! Phase 3B UI module contract: keep `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
 
 use crate::app::BitLevelApp;
+use crate::materials::{self, Elevation};
 use crate::theme;
 use bitlevel_core::{
     CellKind, CellMetrics, LevelId, Netlist, TINY_TAPEOUT_CELL_BUDGET, TINY_TAPEOUT_COLS,
     TINY_TAPEOUT_ROWS,
 };
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::RefCell;
@@ -22,17 +23,17 @@ use std::path::PathBuf;
 const CAPSTONE_NETLIST_GROUP: &str = "asic_capstone_v1";
 const TOTAL_TILES: usize = TINY_TAPEOUT_COLS * TINY_TAPEOUT_ROWS; // 32 tiles
 
-// Anodized Silicon Bench die layer palette (matte silicon wafer, gold bond pads, amber/emerald/copper/brass macros)
-const DIE_COMB_AMBER: u32 = theme::ACCENT_AMBER; // #E89B2D
-const DIE_FF_EMERALD: u32 = theme::SIG_HIGH; // #3EE67B
-const DIE_PIO_COPPER: u32 = 0xD47B4A; // Burnished copper oxide
-const DIE_SRAM_BRASS: u32 = theme::PIN_GOLD; // #D4A955 anodized brass
-const DIE_FREE_SILICON: u32 = theme::BG_SURFACE; // #1A1D22 unallocated tile
-const DIE_SUBSTRATE: u32 = theme::BG_RECESSED; // #111316 matte silicon wafer
-const DIE_CORE_BED: u32 = theme::BG_CANVAS; // #16181B
-const DIE_PAD_GOLD: u32 = theme::PIN_GOLD; // #D4A955 gold bond pads
-const DIE_TRACE_GRAPHITE: u32 = theme::BORDER_RIM;
-const DIE_TILE_BORDER: u32 = theme::BORDER_SUBTLE;
+// Solder-Mask Flight Bench die layer palette (solder-mask wafer, gold bond pads, amber/emerald/copper/brass macros)
+const DIE_COMB_AMBER: u32 = theme::AMBER;
+const DIE_FF_EMERALD: u32 = theme::SIG_ONE;
+const DIE_PIO_COPPER: u32 = theme::COPPER;
+const DIE_SRAM_BRASS: u32 = theme::PIN_GOLD;
+const DIE_FREE_SILICON: u32 = theme::MASK;
+const DIE_SUBSTRATE: u32 = theme::MASK_DEEP;
+const DIE_CORE_BED: u32 = theme::STEEL_950;
+const DIE_PAD_GOLD: u32 = theme::PIN_GOLD;
+const DIE_TRACE_GRAPHITE: u32 = theme::COPPER_DIM;
+const DIE_TILE_BORDER: u32 = theme::MASK_HAIR_MAJOR;
 
 thread_local! {
     static LAST_EXPORT_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -274,33 +275,20 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
-    let mono = cx.theme().mono_font_family.clone();
+    let mono: SharedString = theme::FONT_MONO.into();
     let metrics = &app.controller.cell_metrics;
     let budget = SiliconMacroBudget::compute(app.controller.netlist.as_ref(), metrics);
     let tile_map = budget.build_tile_map();
     let over_budget = !metrics.fits_budget();
 
-    let close_btn = div()
-        .id("asic-close-btn")
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .size(px(22.0))
-        .rounded_sm()
-        .cursor(CursorStyle::Arrow)
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(theme::TEXT_MUTED))
-        .hover(|s| {
-            s.bg(rgb(theme::BG_HOVER))
-                .text_color(rgb(theme::TEXT_PRIMARY))
-        })
+    let close_btn = theme::icon_toggle_btn("asic-close-btn", "×", false)
+        .size(px(24.0))
+        .min_w(px(24.0))
         .on_click(cx.listener(|app, _, _, cx| {
             app.active_popout = None;
             app.show_asic_floorplan = false;
             cx.notify();
-        }))
-        .child("×");
+        }));
 
     let header = div()
         .h_flex()
@@ -308,20 +296,31 @@ pub fn render(
         .justify_between()
         .h(px(36.0))
         .px_3()
-        .bg(rgb(theme::BG_CHROME))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(theme::STEEL_700), 0.0),
+            linear_color_stop(rgb(theme::STEEL_800), 1.0),
+        ))
         .border_b_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
                 .h_flex()
                 .items_center()
                 .gap_2()
-                .child(div().size(px(6.0)).rounded_full().bg(rgb(DIE_PAD_GOLD)))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .w(px(4.0))
+                        .h(px(14.0))
+                        .rounded(px(1.0))
+                        .bg(rgb(DIE_PAD_GOLD)),
+                )
+                .child(
+                    div()
+                        .font_family(theme::FONT_DISPLAY)
+                        .text_size(px(theme::T15))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::INK))
                         .child("SILICON DIE & TINY TAPEOUT BUDGET (130nm · 8×4 TILES)"),
                 ),
         )
@@ -337,9 +336,9 @@ pub fn render(
                         "✓ Silicon-ready"
                     },
                     if over_budget {
-                        rgb(theme::DANGER)
+                        rgb(theme::SIG_X)
                     } else {
-                        rgb(theme::SIG_HIGH)
+                        rgb(theme::SIG_ONE)
                     },
                 ))
                 .child(close_btn),
@@ -351,21 +350,22 @@ pub fn render(
         .gap_2()
         .px_3()
         .py(px(7.0))
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::STEEL_800))
         .border_b_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
-                .w(px(2.5))
+                .w(px(3.0))
                 .h(px(14.0))
-                .rounded_full()
-                .bg(rgb(theme::ACCENT_AMBER)),
+                .rounded(px(1.0))
+                .bg(rgb(theme::AMBER)),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_SECONDARY))
-                .child("Your chip's real silicon area budget (32,000 cells ≈ 1 mm² on 130nm Tiny Tapeout) — swap firmware, keep one fixed netlist."),
+                .text_size(px(theme::T11))
+                .font_family(theme::FONT_MONO)
+                .text_color(rgb(theme::INK_2))
+                .child("Silicon area budget: 32,000 standard cells (~1 mm^2 on 130nm Tiny Tapeout). Swap firmware on one fixed netlist."),
         );
 
     let die_card = render_die_floorplan_card(&budget, tile_map, over_budget, &mono);
@@ -373,13 +373,12 @@ pub fn render(
     let lock_card = render_single_netlist_lock_card(app, &mono);
     let export_card = render_export_card(&mono, cx);
 
-    div()
+    materials::panel(Elevation::Raised)
         .v_flex()
         .size_full()
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(rgb(theme::BG_CHROME))
         .child(header)
         .child(explainer_banner)
         .child(
@@ -391,7 +390,7 @@ pub fn render(
                 .min_h_0()
                 .gap_2()
                 .p_3()
-                .bg(rgb(theme::BG_RECESSED))
+                .bg(rgb(theme::STEEL_900))
                 .overflow_y_scroll()
                 .child(die_card)
                 .child(budget_card)
@@ -715,17 +714,17 @@ fn render_cell_budget_gauge(
         .child(
             div()
                 .w_full()
-                .h(px(8.0))
-                .rounded_full()
-                .bg(rgb(theme::BG_VOID))
+                .h(px(9.0))
+                .rounded(px(2.0))
+                .bg(rgb(theme::STEEL_950))
                 .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(theme::STEEL_500))
                 .overflow_hidden()
                 .child(
                     div()
                         .h_full()
                         .w(relative(clamped))
-                        .rounded_full()
+                        .rounded(px(1.0))
                         .bg(bar_color),
                 ),
         )
