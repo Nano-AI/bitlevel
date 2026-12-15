@@ -1,0 +1,224 @@
+//! Fast-Track Placement Trial evaluation, tier skip-ahead unlocks, and Sandbox presets.
+
+use crate::catalog::{default_campaign_levels, level_by_id};
+use crate::model::{CurriculumError, StarterTemplates};
+use crate::reference_lib::reference_component_by_id;
+use bitlevel_core::{
+    CustomComponentDef, LevelId, LevelMode, LevelTrack, PlayMode, PlayerProgress, PortDef, TierId,
+    TINY_TAPEOUT_CELL_BUDGET,
+};
+use serde::{Deserialize, Serialize};
+
+/// Outcome of passing a Fast-Track Placement Trial (`T1-SKIP` .. `T6-SKIP`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastTrackOutcome {
+    pub trial_id: LevelId,
+    pub cleared_tier: TierId,
+    pub unlocked_levels: Vec<LevelId>,
+    pub granted_reference_ics: Vec<String>,
+    pub granted_tools: Vec<String>,
+}
+
+/// Return the Placement Trial `LevelId` associated with a given tier.
+pub fn placement_trial_for_tier(tier: TierId) -> LevelId {
+    match tier {
+        TierId::Tier1Logic => LevelId::new("T1-SKIP"),
+        TierId::Tier2Sequential => LevelId::new("T2-SKIP"),
+        TierId::Tier3HdlBridge => LevelId::new("T3-SKIP"),
+        TierId::Tier4CpuArch => LevelId::new("T4-SKIP"),
+        TierId::Tier5AssemblyC => LevelId::new("T5-SKIP"),
+        TierId::Tier6ProtocolAsic => LevelId::new("T6-SKIP"),
+    }
+}
+
+/// Return the first core level and next placement trial unlocked when skipping past `tier`.
+pub fn next_tier_gate_levels(cleared_tier: TierId) -> Vec<LevelId> {
+    match cleared_tier {
+        TierId::Tier1Logic => vec![LevelId::new("2.01"), LevelId::new("T2-SKIP")],
+        TierId::Tier2Sequential => vec![LevelId::new("3.01"), LevelId::new("T3-SKIP")],
+        TierId::Tier3HdlBridge => vec![LevelId::new("4.01"), LevelId::new("T4-SKIP")],
+        TierId::Tier4CpuArch => vec![LevelId::new("5.01"), LevelId::new("T5-SKIP")],
+        TierId::Tier5AssemblyC => vec![LevelId::new("6.01"), LevelId::new("T6-SKIP")],
+        TierId::Tier6ProtocolAsic => vec![
+            LevelId::new("6.S1"),
+            LevelId::new("6.S2"),
+            LevelId::new("6.S3"),
+            LevelId::new("6.S4"),
+            LevelId::new("6.S5"),
+        ],
+    }
+}
+
+/// Apply a verified Fast-Track Placement Trial pass to `progress`, unlocking all levels of the
+/// skipped tier, the next tier's entry gate + next placement trial, and all verified Reference
+/// Library ICs & tools for that tier.
+pub fn apply_fast_track_pass(
+    progress: &mut PlayerProgress,
+    trial_id: &LevelId,
+) -> Result<FastTrackOutcome, CurriculumError> {
+    let spec = level_by_id(trial_id)
+        .ok_or_else(|| CurriculumError::LevelNotFound(trial_id.0.clone()))?;
+    if spec.track != LevelTrack::PlacementTrial {
+        return Err(CurriculumError::InvalidDag(format!(
+            "`{}` is not a Fast-Track Placement Trial",
+            trial_id
+        )));
+    }
+
+    let mut unlocked_levels = Vec::new();
+    let mut granted_reference_ics = Vec::new();
+    let mut granted_tools = Vec::new();
+
+    // Unlock every level in the cleared tier so the player can revisit or medal-hunt freely
+    for lvl in default_campaign_levels()
+        .into_iter()
+        .filter(|l| l.tier == spec.tier)
+    {
+        if progress.unlocked_levels.insert(lvl.id.clone()) {
+            unlocked_levels.push(lvl.id);
+        }
+    }
+
+    // Unlock next tier entry gate + next placement trial (or Tier 6 stretch bosses)
+    for gate in next_tier_gate_levels(spec.tier) {
+        if progress.unlocked_levels.insert(gate.clone()) {
+            unlocked_levels.push(gate);
+        }
+    }
+
+    // Grant verified Reference Library ICs and tools declared by the trial
+    for comp in &spec.unlocks_components {
+        if progress.unlocked_components.insert(comp.clone()) {
+            granted_reference_ics.push(comp.clone());
+        }
+    }
+    for tool in &spec.unlocks_tools {
+        if progress.unlocked_tools.insert(tool.clone()) {
+            granted_tools.push(tool.clone());
+        }
+    }
+
+    // Ensure progress mode reflects FastTrack if still default Guided
+    if progress.play_mode == PlayMode::Guided {
+        progress.play_mode = PlayMode::FastTrack;
+    }
+
+    Ok(FastTrackOutcome {
+        trial_id: spec.id,
+        cleared_tier: spec.tier,
+        unlocked_levels,
+        granted_reference_ics,
+        granted_tools,
+    })
+}
+
+/// Resolve all verified Reference Library [`CustomComponentDef`]s currently unlocked in `progress`.
+pub fn unlocked_reference_ics(progress: &PlayerProgress) -> Vec<CustomComponentDef> {
+    if progress.play_mode == PlayMode::Sandbox {
+        return crate::reference_lib::reference_library_components();
+    }
+    progress
+        .unlocked_components
+        .iter()
+        .filter_map(|id| reference_component_by_id(id))
+        .collect()
+}
+
+/// Pre-configured open-ended Sandbox workspace preset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SandboxPreset {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub mode: LevelMode,
+    pub cell_budget: Option<u32>,
+    pub ports: Vec<PortDef>,
+    pub starters: StarterTemplates,
+    pub included_reference_ics: Vec<String>,
+}
+
+/// Built-in open-ended Sandbox presets available from the main launcher.
+pub fn sandbox_presets() -> Vec<SandboxPreset> {
+    let logic_ports = vec![
+        PortDef::input("clk", 1),
+        PortDef::input("rst", 1),
+        PortDef::input("in_a", 8),
+        PortDef::input("in_b", 8),
+        PortDef::output("out_y", 8),
+    ];
+    let cpu_ports = vec![
+        PortDef::input("clk", 1),
+        PortDef::input("rst", 1),
+        PortDef::input("mmio_in", 16),
+        PortDef::output("mmio_out", 16),
+        PortDef::output("halted", 1),
+    ];
+    let asic_ports = crate::catalog::tiny_tapeout_ports();
+
+    vec![
+        SandboxPreset {
+            id: "sandbox_logic".into(),
+            title: "Digital Logic & RTL Sandbox".into(),
+            subtitle: "Unrestricted Schematic + Verilog Playground".into(),
+            description: "Experiment freely with every gate, bus, register, FSM, and Verilog module with live waveforms and area metrics.".into(),
+            mode: LevelMode::DualMirror,
+            cell_budget: None,
+            ports: logic_ports.clone(),
+            starters: StarterTemplates {
+                starter_schematic: Some(crate::catalog::starter_schematic_from_ports("logic_sandbox", &logic_ports)),
+                starter_verilog: Some(
+                    "module sandbox_top(\n  input clk, rst,\n  input [7:0] in_a, in_b,\n  output [7:0] out_y\n);\n  assign out_y = in_a + in_b;\nendmodule\n"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            included_reference_ics: vec![
+                "NOT".into(), "AND".into(), "OR".into(), "XOR".into(),
+                "MUX2".into(), "MUX4".into(), "ADD8".into(), "ALU8".into(),
+                "DFF".into(), "REG8".into(), "CNT8".into(), "FIFO_8x8".into(),
+            ],
+        },
+        SandboxPreset {
+            id: "sandbox_bl16".into(),
+            title: "BL-16 Computer & Compiler Sandbox".into(),
+            subtitle: "Assembly, Tiny-C, Custom Opcodes & Pipeline Profiler".into(),
+            description: "Write BL-16 Assembly or Tiny-C programs, inspect live 3-address IR and pipeline forwarding, and benchmark custom ISA extensions.".into(),
+            mode: LevelMode::TinyC,
+            cell_budget: None,
+            ports: cpu_ports,
+            starters: StarterTemplates {
+                starter_tiny_c: Some(
+                    "int fib(int n) {\n  if (n < 2) return n;\n  return fib(n - 1) + fib(n - 2);\n}\n\nint main() {\n  return fib(8);\n}\n"
+                        .into(),
+                ),
+                starter_asm: Some(
+                    "; BL-16 Sandbox starter\n  addi r1, r0, 21\n  add  r1, r1, r1\n  halt\n".into(),
+                ),
+                ..Default::default()
+            },
+            included_reference_ics: vec!["BL16_CPU".into(), "BL16_PIPE".into()],
+        },
+        SandboxPreset {
+            id: "sandbox_asic_protocol".into(),
+            title: "Tiny Tapeout ASIC Protocol Sandbox".into(),
+            subtitle: "IHP 130nm 8x4 Tile (32K-Cell) Protocol Emulator Workbench".into(),
+            description: "Prototype custom programmable protocol-emulator ASICs and BitPIO firmwares against live UART, SPI, I2C, CAN, USB-LS, and Ethernet decoders with 1-click Tiny Tapeout export.".into(),
+            mode: LevelMode::AsicProtocol,
+            cell_budget: Some(TINY_TAPEOUT_CELL_BUDGET),
+            ports: asic_ports,
+            starters: StarterTemplates {
+                starter_verilog: Some(
+                    "module tt_um_bitlevel_sandbox(\n  input clk, rst_n, ena,\n  input [7:0] ui_in,\n  output [7:0] uo_out,\n  input [7:0] uio_in,\n  output [7:0] uio_out,\n  output [7:0] uio_oe\n);\n  assign uo_out = ui_in;\n  assign uio_out = 8'd0;\n  assign uio_oe = 8'd0;\nendmodule\n"
+                        .into(),
+                ),
+                starter_pio: Some(
+                    ".program uart_tx\n.side_set 1 opt\n.wrap_target\n  pull           side 1 [7]\n  set x, 7       side 0 [7]\nbitloop:\n  out pins, 1\n  jmp x-- bitloop       [6]\n.wrap\n"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            included_reference_ics: vec!["BITPIO_CORE".into(), "PROTOCOL_ASIC_TOP".into()],
+        },
+    ]
+}
