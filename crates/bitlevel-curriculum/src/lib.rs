@@ -15,6 +15,7 @@ pub mod tier3;
 pub mod tier4;
 pub mod tier5;
 pub mod tier6;
+pub mod translate;
 
 pub use catalog::{
     catalog_counts, default_campaign_levels, level_by_id, levels_in_tier,
@@ -38,6 +39,7 @@ pub use progress::{
     record_level_completion, CampaignSummary, ProgressStore, SaveBundle, TierMastery,
     UserComponentLibrary,
 };
+pub use translate::{translation_for, Translation, PHRASEBOOK};
 pub use reference_lib::{
     reference_component_by_id, reference_library_components, reference_library_entries,
     reference_verilog, ReferenceIcEntry,
