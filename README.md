@@ -87,7 +87,32 @@ cargo run -p bitlevel-ui
 
 # Full release build
 cargo run --release -p bitlevel-ui
+
+# Jump directly into a specific view, level, or sandbox
+cargo run -p bitlevel-ui -- --view campaign
+cargo run -p bitlevel-ui -- --view workbench --level T1-01
+cargo run -p bitlevel-ui -- --view asic --level T6-01
+cargo run -p bitlevel-ui -- --sandbox 0
 ```
+
+#### CLI Launch Options
+
+| Flag | Values | Description |
+| :--- | :--- | :--- |
+| `--view` | `campaign`, `workbench`, `asic` | Open directly in the Campaign Tech-Tree, Workbench, or ASIC Die Floorplan |
+| `--level` | `<id>` (e.g., `T1-01`, `T6-01`) | Load a specific campaign level on startup |
+| `--sandbox` | `0`, `1`, `2` | Launch directly into Logic & RTL (`0`), BL-16 Computer (`1`), or Tiny Tapeout ASIC (`2`) Sandbox |
+
+### Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Cmd+Enter` | Verify & Submit current level |
+| `Cmd+1` / `Cmd+2` / `Cmd+3` | Switch between Campaign Tree, Workbench, and ASIC Die |
+| `Cmd+E` | Open active source file in Zed (or configured external editor) |
+| `Cmd+Z` / `Cmd+Shift+Z` | Undo / Redo schematic edits (when not typing in a code editor) |
+| `Space` | Step simulation clock by 1 cycle (when not typing in a code editor) |
+| `Esc` | Dismiss status banner / cancel active wiring |
 
 ### Lint Check
 
