@@ -1,34 +1,39 @@
-//! Full-bleed GPU-accelerated 2D Schematic & Circuit Canvas ("Anodized Silicon Bench").
+//! Full-bleed GPU-accelerated 2D Schematic & Circuit Canvas ("Solder-Mask Flight Bench").
 //!
 //! Features:
-//! - 85%+ full-bleed matte graphite PCB (`#16181B`) with dual-scale dot & crosshair fiducial grid
-//! - Progressive floating Vector Component Dock (`unlocked_dock_kinds()`) with real drag-and-drop
-//!   onto the board (snapping translucent vector ghost + quick-click placement fallback)
-//! - True vector ANSI logic gates, tactile switches/dome LEDs, Pin-1 DIP ICs (`gate_shapes.rs`)
-//! - Animated signal-energy pulses along active wires + live inline multi-bit bus readout pills
+//! - Green-black solder-mask PCB (`#0A1310`) with hairline drafting grid, copper perimeter rulers
+//!   (`A B C …` / `1 2 3 …`), corner registration brackets, four-edge vignette, and bottom-right
+//!   PCB title block
+//! - 45°-chamfered copper traces (`COPPER_DIM` + `COPPER_HI` highlight at logic 0, glowing
+//!   `SIG_ONE` phosphor at logic 1, tinned `SIG_BUS` with rectangular `T11` value plates)
+//! - Event-driven edge-sweep transition animation in topological gate order — idle boards request
+//!   zero animation frames
+//! - Rectangular SMD solder pads (`6×6` input, `10×6` directional notched output) & four-corner
+//!   hover/wiring brackets (zero circular dots, rings, or halos)
+//! - Bidirectional Verilog ↔ hardware highlighting & VHW synth error hazard overlay
 //! - Smooth macOS trackpad pan (`ScrollDelta::Pixels`), Cmd/Ctrl exponential zoom, mouse-wheel
 //!   clamped zoom (`ScrollDelta::Lines`), native trackpad `on_pinch`, middle-mouse & Space+drag pan
-//! - Dual wiring (drag-to-wire AND click-to-wire), wire hit-testing & right/double-click delete
-//! - Single-snapshot drag undo (`begin_drag_snapshot` + `move_node_live`), `Shift+drag` box
-//!   selection + multi-node move & delete, focus tracking, and `on_mouse_up_out` safety.
+//! - Dual wiring (drag-to-wire AND click-to-wire), wire hit-testing & right/double-click delete,
+//!   single-snapshot drag undo, `Shift+drag` box selection, focus tracking, and `on_mouse_up_out`.
 
 use crate::app::BitLevelApp;
-use crate::controller::default_geometry_for_kind;
-use crate::gate_shapes::{
-    self, HardwareNodeStyle, VectorPinStub,
-};
+use crate::controller::{BenchMode, default_geometry_for_kind};
+use crate::gate_shapes::{self, HardwareNodeStyle, VectorPinStub};
+use crate::materials::{self, Elevation};
 use crate::theme;
 use bitlevel_core::{
-    CellKind, LogicBit, LogicVec, NodeId, PinId, PortDir, SchematicGraph,
-    SchematicNode, SchematicNodeKind, Vec2, Viewport, Wire, WireId,
+    CellKind, LogicBit, LogicVec, NodeId, PinId, PortDir, SchematicGraph, SchematicNode,
+    SchematicNodeKind, Vec2, Viewport, Wire, WireId,
 };
+use bitlevel_curriculum::LampColor;
+use gpui_kit::component::input::Position;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Canvas Geometry & Interaction Constants
@@ -39,8 +44,12 @@ const MAX_ZOOM: f32 = 2.75;
 const PIN_HIT_RADIUS_PX: f32 = 15.0;
 const WIRE_HIT_THRESHOLD_PX: f32 = 8.0;
 const GRID_SIZE: f32 = 16.0;
+const MAJOR_GRID_SIZE: f32 = GRID_SIZE * 5.0; // 80 world units
+const RULER_GUTTER_PX: f32 = 22.0;
 const DRAG_THRESHOLD_PX: f32 = 4.0;
 const WIRE_DRAG_THRESHOLD_PX: f32 = 6.0;
+const STAGE_SWEEP_DELAY_MS: u64 = 40;
+const MATERIALIZE_DURATION_MS: u64 = 200;
 
 // ---------------------------------------------------------------------------
 // Transient Per-Window Interactive Canvas State (stored via window.use_keyed_state)
@@ -72,6 +81,14 @@ enum DragMode {
     },
 }
 
+/// Active edge-sweep transition on a single trace.
+#[derive(Debug, Clone, Copy)]
+struct WireTransition {
+    old_color_hex: u32,
+    old_is_high: bool,
+    start: Instant,
+}
+
 pub(crate) struct SchematicUiState {
     drag_mode: DragMode,
     mouse_screen: Option<Point<Pixels>>,
@@ -87,6 +104,16 @@ pub(crate) struct SchematicUiState {
     pub(crate) show_ic_popover: bool,
     placement_seq: u32,
     sim_task_gen: u64,
+    /// Last-seen `(color_hex, is_high)` per wire for transition detection.
+    prev_wire_states: BTreeMap<WireId, (u32, bool)>,
+    /// Active edge-sweep waves (`start` may be slightly in the future for downstream depth delay).
+    transitions: BTreeMap<WireId, WireTransition>,
+    /// Last-seen level/mode key so switching levels resets transitions without false sweeps.
+    last_graph_context: String,
+    /// Last-seen VHW stable keys to detect newly materialized nodes.
+    prev_stable_keys: BTreeSet<u64>,
+    /// Active materialize animations for newly synthesized VHW nodes.
+    node_materializations: BTreeMap<NodeId, Instant>,
 }
 
 impl SchematicUiState {
@@ -112,6 +139,11 @@ impl SchematicUiState {
             show_ic_popover: false,
             placement_seq: 0,
             sim_task_gen: 0,
+            prev_wire_states: BTreeMap::new(),
+            transitions: BTreeMap::new(),
+            last_graph_context: String::new(),
+            prev_stable_keys: BTreeSet::new(),
+            node_materializations: BTreeMap::new(),
         }
     }
 }
@@ -128,7 +160,7 @@ pub(crate) fn ui_state(
 }
 
 // ---------------------------------------------------------------------------
-// Pure Coordinate, Zoom/Pan, Routing, Hit-Testing & Selection Math (Unit Tested)
+// Pure Coordinate, Zoom/Pan, Routing, Hit-Testing, Depth & Drafting Math
 // ---------------------------------------------------------------------------
 
 /// Convert world coordinates to window-space screen coordinates.
@@ -175,10 +207,6 @@ pub(crate) fn zoom_around_cursor(
 }
 
 /// Apply trackpad pan vs Cmd/Ctrl logarithmic zoom vs mouse-wheel discrete zoom cleanly.
-///
-/// - `ScrollDelta::Pixels(p)` without Ctrl/Cmd: smooth two-finger trackpad pan.
-/// - `ScrollDelta::Pixels(p)` with Ctrl/Cmd: continuous logarithmic cursor-anchored zoom.
-/// - `ScrollDelta::Lines(l)`: clamped `1.12^lines` discrete mouse-wheel cursor-anchored zoom.
 pub(crate) fn apply_scroll_event(
     viewport: Viewport,
     delta: ScrollDelta,
@@ -251,7 +279,7 @@ pub(crate) fn compute_fit_viewport(graph: &SchematicGraph, canvas_size: Size<Pix
 
     let content_w = (max_x - min_x).max(64.0);
     let content_h = (max_y - min_y).max(64.0);
-    let pad = 72.0;
+    let pad = 76.0;
     let avail_w = (canvas_size.width.as_f32() - pad * 2.0).max(80.0);
     let avail_h = (canvas_size.height.as_f32() - pad * 2.0).max(80.0);
     let zoom = (avail_w / content_w)
@@ -297,6 +325,22 @@ pub(crate) fn manhattan_wire_points(p0: Vec2, p1: Vec2) -> Vec<Vec2> {
             Vec2::new(in_x, p1.y),
             p1,
         ]
+    }
+}
+
+/// World-space polyline for a wire: uses explicit `wire.waypoints` (e.g. from `SynthLayout` track
+/// routing) when present, otherwise computes a clean Manhattan route.
+fn wire_world_points(graph: &SchematicGraph, wire: &Wire) -> Option<Vec<Vec2>> {
+    let p0 = graph.pin_world_pos(wire.from)?;
+    let p1 = graph.pin_world_pos(wire.to)?;
+    if wire.waypoints.is_empty() {
+        Some(manhattan_wire_points(p0, p1))
+    } else {
+        let mut pts = Vec::with_capacity(wire.waypoints.len() + 2);
+        pts.push(p0);
+        pts.extend_from_slice(&wire.waypoints);
+        pts.push(p1);
+        Some(pts)
     }
 }
 
@@ -376,8 +420,8 @@ pub(crate) fn hit_test_node(graph: &SchematicGraph, world: Vec2) -> Option<NodeI
     None
 }
 
-/// Hit-test every Manhattan segment of every wire in screen space, returning the closest wire
-/// within `threshold_px`.
+/// Hit-test every segment of every wire in screen space, returning the closest wire within
+/// `threshold_px`.
 pub(crate) fn hit_test_wire(
     graph: &SchematicGraph,
     screen: Point<Pixels>,
@@ -390,13 +434,10 @@ pub(crate) fn hit_test_wire(
     let mut best: Option<(WireId, f32)> = None;
 
     for wire in &graph.wires {
-        let Some(p0) = graph.pin_world_pos(wire.from) else {
+        let Some(world_pts) = wire_world_points(graph, wire) else {
             continue;
         };
-        let Some(p1) = graph.pin_world_pos(wire.to) else {
-            continue;
-        };
-        let pts_screen: Vec<Vec2> = manhattan_wire_points(p0, p1)
+        let pts_screen: Vec<Vec2> = world_pts
             .into_iter()
             .map(|w| {
                 let sp = world_to_screen(w, viewport, origin);
@@ -433,6 +474,77 @@ pub(crate) fn nodes_in_world_rect(graph: &SchematicGraph, a: Vec2, b: Vec2) -> B
         .collect()
 }
 
+/// Compute topological depth (number of combinational hops from inputs/clocks/consts) for every
+/// wire so edge-sweep signal waves propagate gate-by-gate across the board.
+pub(crate) fn compute_wire_depths(graph: &SchematicGraph) -> BTreeMap<WireId, u32> {
+    let mut node_depth: BTreeMap<NodeId, u32> = BTreeMap::new();
+    let mut out_edges: BTreeMap<NodeId, Vec<(NodeId, WireId)>> = BTreeMap::new();
+    for w in &graph.wires {
+        out_edges
+            .entry(w.from.node)
+            .or_default()
+            .push((w.to.node, w.id));
+    }
+
+    let mut queue = VecDeque::new();
+    for node in &graph.nodes {
+        let is_source = matches!(
+            node.kind,
+            SchematicNodeKind::InputPort { .. }
+                | SchematicNodeKind::InOutPort { .. }
+                | SchematicNodeKind::ClockSource { .. }
+                | SchematicNodeKind::Primitive(
+                    CellKind::Const(_) | CellKind::PullUp | CellKind::PullDown | CellKind::Dff { .. } | CellKind::Dlatch
+                )
+        );
+        if is_source {
+            node_depth.insert(node.id, 0);
+            queue.push_back(node.id);
+        }
+    }
+
+    while let Some(u) = queue.pop_front() {
+        let d = node_depth[&u];
+        if d >= 10 {
+            continue;
+        }
+        if let Some(neighbors) = out_edges.get(&u) {
+            for &(v, _) in neighbors {
+                let next_d = d + 1;
+                if node_depth.get(&v).is_none_or(|&prev| next_d < prev) {
+                    node_depth.insert(v, next_d);
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+
+    let mut wire_depths = BTreeMap::new();
+    for w in &graph.wires {
+        let d = node_depth.get(&w.from.node).copied().unwrap_or(0);
+        wire_depths.insert(w.id, d.min(10));
+    }
+    wire_depths
+}
+
+/// Format an engineering drafting sheet column label (`0 -> "A"`, `1 -> "B"`, …, `26 -> "AA"`).
+pub(crate) fn drafting_col_label(col_index: i32) -> String {
+    if col_index < 0 {
+        return format!("-{}", drafting_col_label(-col_index - 1));
+    }
+    let mut n = col_index;
+    let mut chars = Vec::new();
+    loop {
+        let rem = (n % 26) as u8;
+        chars.push((b'A' + rem) as char);
+        n = n / 26 - 1;
+        if n < 0 {
+            break;
+        }
+    }
+    chars.into_iter().rev().collect()
+}
+
 fn is_node_deletable(kind: &SchematicNodeKind) -> bool {
     !matches!(
         kind,
@@ -458,7 +570,7 @@ fn next_placement_world_pos(viewport: Viewport, bounds: Bounds<Pixels>, seq: u32
 }
 
 // ---------------------------------------------------------------------------
-// Signal & Text Helpers (100% Anodized Silicon Bench Palette)
+// Signal & Text Helpers (Solder-Mask Flight Bench Palette)
 // ---------------------------------------------------------------------------
 
 fn signal_hex_for_vec(val: Option<&LogicVec>, width: usize) -> (u32, bool, bool) {
@@ -470,21 +582,21 @@ fn signal_hex_for_vec(val: Option<&LogicVec>, width: usize) -> (u32, bool, bool)
                 (theme::SIG_Z, false, true)
             } else if v.width() > 1 || width > 1 {
                 if v.to_u128() == Some(0) {
-                    (theme::SIG_LOW, false, false)
+                    (theme::SIG_ZERO, false, false)
                 } else {
                     (theme::SIG_BUS, true, false)
                 }
             } else if v.get(0) == LogicBit::One {
-                (theme::SIG_HIGH, true, false)
+                (theme::SIG_ONE, true, false)
             } else {
-                (theme::SIG_LOW, false, false)
+                (theme::SIG_ZERO, false, false)
             }
         }
         None => {
             if width > 1 {
                 (theme::SIG_BUS, false, false)
             } else {
-                (theme::SIG_LOW, false, false)
+                (theme::SIG_ZERO, false, false)
             }
         }
     }
@@ -538,17 +650,7 @@ fn signal_state_label(val: Option<&LogicVec>, width: usize) -> &'static str {
     }
 }
 
-fn mono_font(weight: FontWeight) -> Font {
-    Font {
-        family: "Menlo".into(),
-        features: FontFeatures::default(),
-        fallbacks: None,
-        weight,
-        style: FontStyle::Normal,
-    }
-}
-
-fn paint_text(
+fn paint_mono_text(
     window: &mut Window,
     cx: &mut App,
     text: impl Into<SharedString>,
@@ -558,12 +660,13 @@ fn paint_text(
     color: Rgba,
 ) {
     let s: SharedString = text.into();
-    if s.is_empty() || font_size < 5.0 {
+    if s.is_empty() {
         return;
     }
+    let clamped = font_size.max(theme::T11);
     let run = TextRun {
         len: s.len(),
-        font: mono_font(weight),
+        font: theme::mono_font(weight),
         color: color.into(),
         background_color: None,
         underline: None,
@@ -571,25 +674,21 @@ fn paint_text(
     };
     let line = window
         .text_system()
-        .shape_line(s, px(font_size), &[run], None);
-    let _ = line.paint(origin, px(font_size * 1.25), TextAlign::Left, None, window, cx);
+        .shape_line(s, px(clamped), &[run], None);
+    let _ = line.paint(origin, px(clamped * 1.2), TextAlign::Left, None, window, cx);
 }
 
-/// Build a smooth-cornered orthogonal polyline path from screen-space points.
-fn build_orthogonal_path(
+/// Build a 45°-chamfered PCB copper trace polyline path from screen-space points.
+/// Every 90° bend is replaced with a true 45° chamfer of `min(chamfer_px, seg/2)`.
+pub(crate) fn build_chamfered_points(
     points: &[Point<Pixels>],
-    stroke_width: Pixels,
-    corner_radius: f32,
-    dashed: bool,
-) -> Option<Path<Pixels>> {
-    if points.len() < 2 {
-        return None;
+    chamfer_px: f32,
+) -> Vec<Point<Pixels>> {
+    if points.len() < 3 || chamfer_px < 1.0 {
+        return points.to_vec();
     }
-    let mut pb = PathBuilder::stroke(stroke_width);
-    if dashed {
-        pb = pb.dash_array(&[px(7.0), px(5.0)]);
-    }
-    pb.move_to(points[0]);
+    let mut out = Vec::with_capacity(points.len() * 2);
+    out.push(points[0]);
 
     for i in 1..points.len() - 1 {
         let prev = points[i - 1];
@@ -604,30 +703,140 @@ fn build_orthogonal_path(
         let v2y = next.y.as_f32() - curr.y.as_f32();
         let len2 = (v2x * v2x + v2y * v2y).sqrt();
 
-        let r = corner_radius.min(len1 * 0.4).min(len2 * 0.4);
-        if r >= 1.5 && len1 > 0.1 && len2 > 0.1 {
-            let enter = point(
-                px(curr.x.as_f32() - (v1x / len1) * r),
-                px(curr.y.as_f32() - (v1y / len1) * r),
-            );
-            let exit = point(
-                px(curr.x.as_f32() + (v2x / len2) * r),
-                px(curr.y.as_f32() + (v2y / len2) * r),
-            );
-            pb.line_to(enter);
-            pb.curve_to(exit, curr);
+        let c = chamfer_px.min(len1 * 0.45).min(len2 * 0.45);
+        if c >= 1.5 && len1 > 0.1 && len2 > 0.1 {
+            out.push(point(
+                px(curr.x.as_f32() - (v1x / len1) * c),
+                px(curr.y.as_f32() - (v1y / len1) * c),
+            ));
+            out.push(point(
+                px(curr.x.as_f32() + (v2x / len2) * c),
+                px(curr.y.as_f32() + (v2y / len2) * c),
+            ));
         } else {
-            pb.line_to(curr);
+            out.push(curr);
         }
     }
 
-    pb.line_to(*points.last().unwrap());
+    out.push(*points.last().unwrap());
+    out
+}
+
+/// Build a stroked GPUI [`Path`] along a 45°-chamfered PCB trace polyline.
+fn build_orthogonal_path(
+    points: &[Point<Pixels>],
+    stroke_width: Pixels,
+    chamfer_px: f32,
+    dashed: bool,
+) -> Option<Path<Pixels>> {
+    if points.len() < 2 {
+        return None;
+    }
+    let chamfered = build_chamfered_points(points, chamfer_px);
+    let mut pb = PathBuilder::stroke(stroke_width);
+    if dashed {
+        pb = pb.dash_array(&[px(7.0), px(5.0)]);
+    }
+    pb.move_to(chamfered[0]);
+    for pt in &chamfered[1..] {
+        pb.line_to(*pt);
+    }
     pb.build().ok()
+}
+
+/// Paint four crisp L-shaped corner brackets around `bounds` (replaces circular hover/source halos).
+fn paint_corner_brackets(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    arm: f32,
+    stroke_w: f32,
+    color: Rgba,
+) {
+    let x0 = bounds.origin.x.as_f32();
+    let y0 = bounds.origin.y.as_f32();
+    let x1 = x0 + bounds.size.width.as_f32();
+    let y1 = y0 + bounds.size.height.as_f32();
+    let a = arm.max(3.0);
+
+    let mut pb = PathBuilder::stroke(px(stroke_w.max(1.2)));
+    // Top-left
+    pb.move_to(point(px(x0), px(y0 + a)));
+    pb.line_to(point(px(x0), px(y0)));
+    pb.line_to(point(px(x0 + a), px(y0)));
+    // Top-right
+    pb.move_to(point(px(x1 - a), px(y0)));
+    pb.line_to(point(px(x1), px(y0)));
+    pb.line_to(point(px(x1), px(y0 + a)));
+    // Bottom-right
+    pb.move_to(point(px(x1), px(y1 - a)));
+    pb.line_to(point(px(x1), px(y1)));
+    pb.line_to(point(px(x1 - a), px(y1)));
+    // Bottom-left
+    pb.move_to(point(px(x0 + a), px(y1)));
+    pb.line_to(point(px(x0), px(y1)));
+    pb.line_to(point(px(x0), px(y1 - a)));
+
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paint a single PCB copper/phosphor/bus trace polyline (with layered highlight/underlay).
+#[allow(clippy::too_many_arguments)]
+fn paint_trace_polyline(
+    window: &mut Window,
+    pts: &[Point<Pixels>],
+    base_w: f32,
+    chamfer: f32,
+    color_hex: u32,
+    is_active_high: bool,
+    is_bus: bool,
+    is_high_z: bool,
+    alpha: f32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+
+    // Active logic-1 phosphor underlay bloom
+    if is_active_high
+        && !is_bus
+        && let Some(glow) = build_orthogonal_path(pts, px(base_w + 5.0), chamfer, false)
+    {
+        window.paint_path(glow, theme::rgba_hex(color_hex, 0.22 * alpha));
+    }
+
+    // Core trace stroke
+    if let Some(core) = build_orthogonal_path(pts, px(base_w), chamfer, is_high_z) {
+        window.paint_path(core, theme::rgba_hex(color_hex, alpha));
+    }
+
+    // Center metallic / phosphor specular core line
+    if color_hex == theme::SIG_ZERO {
+        if let Some(hi) = build_orthogonal_path(pts, px(1.0), chamfer, false) {
+            window.paint_path(hi, theme::rgba_hex(theme::COPPER_HI, 0.35 * alpha));
+        }
+    } else if is_active_high && !is_bus {
+        if let Some(hi) = build_orthogonal_path(pts, px(1.0), chamfer, false) {
+            window.paint_path(hi, theme::rgba_hex(theme::SIG_ONE_CORE, 0.60 * alpha));
+        }
+    } else if is_bus
+        && is_active_high
+        && let Some(hi) = build_orthogonal_path(pts, px(1.0), chamfer, false)
+    {
+        window.paint_path(hi, theme::rgba_hex(0xFFFFFF, 0.22 * alpha));
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Immutable Per-Frame Canvas Paint Snapshot
 // ---------------------------------------------------------------------------
+
+struct WireSweepSnapshot {
+    old_color_hex: u32,
+    old_is_high: bool,
+    progress: f32, // 0.0 = still waiting for upstream delay, 0..1 = mid-sweep
+}
 
 struct WirePaintItem {
     points_world: Vec<Vec2>,
@@ -638,6 +847,7 @@ struct WirePaintItem {
     hovered: bool,
     selected: bool,
     bus_label: Option<String>,
+    sweep: Option<WireSweepSnapshot>,
 }
 
 struct PinPaintItem {
@@ -647,11 +857,9 @@ struct PinPaintItem {
     width: usize,
     offset: Vec2,
     color_hex: u32,
-    is_active_high: bool,
 }
 
 struct NodePaintItem {
-    id: NodeId,
     label: String,
     kind: SchematicNodeKind,
     position: Vec2,
@@ -662,6 +870,9 @@ struct NodePaintItem {
     live_is_high: bool,
     selected: bool,
     hovered: bool,
+    verilog_highlighted: bool,
+    alpha: f32,
+    y_settle_px: f32,
 }
 
 struct DockGhostSnapshot {
@@ -671,9 +882,15 @@ struct DockGhostSnapshot {
     node_size: Vec2,
 }
 
+struct TitleBlockInfo {
+    mission_tag: String,
+    codename: String,
+    rev_tag: String,
+}
+
 struct CanvasPaintSnapshot {
     viewport: Viewport,
-    pulse_phase: f32,
+    board_alpha: f32,
     wires: Vec<WirePaintItem>,
     nodes: Vec<NodePaintItem>,
     wiring_from: Option<(PinId, Vec2)>,
@@ -681,18 +898,36 @@ struct CanvasPaintSnapshot {
     hovered_pin: Option<PinId>,
     selection_box: Option<(Vec2, Vec2)>,
     dock_ghost: Option<DockGhostSnapshot>,
+    title_block: TitleBlockInfo,
 }
 
-fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaintSnapshot {
+fn mission_lamp_hex(lamp: LampColor) -> u32 {
+    match lamp {
+        LampColor::Amber => theme::AMBER,
+        LampColor::Green => theme::SIG_ONE,
+        LampColor::Red => theme::SIG_X,
+        LampColor::Ice => theme::SIG_Z,
+    }
+}
+
+fn build_paint_snapshot(
+    app: &BitLevelApp,
+    ui: &SchematicUiState,
+    active_verilog_line: Option<u32>,
+    now: Instant,
+) -> CanvasPaintSnapshot {
     let ctrl = &app.controller;
     let graph = ctrl.board_graph();
+    let vhw_halted = ctrl.bench_mode == BenchMode::VerilogHw && ctrl.synth_error.is_some();
+    let board_alpha = if vhw_halted { 0.40 } else { 1.0 };
+
+    let sweep_secs = theme::MOTION_SWEEP.as_secs_f32().max(0.01);
 
     let wires = graph
         .wires
         .iter()
         .filter_map(|w: &Wire| {
-            let p0 = graph.pin_world_pos(w.from)?;
-            let p1 = graph.pin_world_pos(w.to)?;
+            let points_world = wire_world_points(graph, w)?;
             let val = ctrl
                 .live_pin_value(w.from)
                 .or_else(|| ctrl.live_pin_value(w.to));
@@ -702,8 +937,21 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
             } else {
                 None
             };
+            let sweep = ui.transitions.get(&w.id).map(|tr| {
+                let progress = if now <= tr.start {
+                    0.0
+                } else {
+                    let raw = now.saturating_duration_since(tr.start).as_secs_f32() / sweep_secs;
+                    theme::ease_out_cubic(raw)
+                };
+                WireSweepSnapshot {
+                    old_color_hex: tr.old_color_hex,
+                    old_is_high: tr.old_is_high,
+                    progress,
+                }
+            });
             Some(WirePaintItem {
-                points_world: manhattan_wire_points(p0, p1),
+                points_world,
                 width: w.width,
                 color_hex,
                 is_active_high,
@@ -711,9 +959,18 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
                 hovered: ui.hovered_wire == Some(w.id),
                 selected: ui.selected_wire == Some(w.id),
                 bus_label,
+                sweep,
             })
         })
         .collect();
+
+    let node_lines = if ctrl.bench_mode == BenchMode::VerilogHw {
+        ctrl.synth_layout.as_ref().map(|sl| &sl.node_lines)
+    } else {
+        None
+    };
+
+    let mat_secs = (MATERIALIZE_DURATION_MS as f32) / 1000.0;
 
     let nodes = graph
         .nodes
@@ -726,7 +983,7 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
                     index: idx as u16,
                 };
                 let val = ctrl.live_pin_value(pin_id);
-                let (color_hex, is_active_high, _) = signal_hex_for_vec(val.as_ref(), p.width);
+                let (color_hex, _, _) = signal_hex_for_vec(val.as_ref(), p.width);
                 pins.push(PinPaintItem {
                     pin_id,
                     name: p.name.clone(),
@@ -734,7 +991,6 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
                     width: p.width,
                     offset: p.offset,
                     color_hex,
-                    is_active_high,
                 });
             }
 
@@ -769,15 +1025,49 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
                 | SchematicNodeKind::InOutPort { width, .. } => *width,
                 _ => 1,
             };
-            let (live_color_hex, live_is_high, _) =
+            let (mut live_color_hex, live_is_high, _) =
                 signal_hex_for_vec(primary_val.as_ref(), primary_width);
+
+            // Apply mission-defined annunciator lamp color on active 1-bit OutputPorts
+            if let SchematicNodeKind::OutputPort { name, width: 1 } = &node.kind
+                && live_is_high
+                && let Some(lamp) = ctrl
+                    .active_mission
+                    .as_ref()
+                    .and_then(|m| m.label_for(name))
+                    .and_then(|pl| pl.lamp)
+            {
+                live_color_hex = mission_lamp_hex(lamp);
+            }
+
+            // Use mission machine port labels on board switches & annunciator lamps
+            let display_label = match &node.kind {
+                SchematicNodeKind::InputPort { name, .. }
+                | SchematicNodeKind::OutputPort { name, .. }
+                | SchematicNodeKind::InOutPort { name, .. } => ctrl.port_display_label(name),
+                _ => node.label.clone(),
+            };
+
             let live_display_val = format_compact_val(primary_val.as_ref(), primary_width);
             let is_selected =
                 ctrl.selected_node == Some(node.id) || ui.selected_nodes.contains(&node.id);
 
+            let verilog_highlighted = active_verilog_line
+                .zip(node_lines.and_then(|m| m.get(&node.id)))
+                .is_some_and(|(ln, &(s, e))| ln >= s && ln <= e);
+
+            let (mat_alpha, y_settle_px) = match ui.node_materializations.get(&node.id) {
+                Some(&started) => {
+                    let t = theme::ease_out_cubic(
+                        now.saturating_duration_since(started).as_secs_f32() / mat_secs,
+                    );
+                    (t, (1.0 - t) * -4.0)
+                }
+                None => (1.0, 0.0),
+            };
+
             NodePaintItem {
-                id: node.id,
-                label: node.label.clone(),
+                label: display_label,
                 kind: node.kind.clone(),
                 position: node.position,
                 size: node.size,
@@ -787,6 +1077,9 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
                 live_is_high,
                 selected: is_selected,
                 hovered: ui.hovered_node == Some(node.id),
+                verilog_highlighted,
+                alpha: (board_alpha * mat_alpha).clamp(0.05, 1.0),
+                y_settle_px,
             }
         })
         .collect();
@@ -820,9 +1113,30 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
         })
     });
 
+    let title_block = if let Some(mission) = &ctrl.active_mission {
+        TitleBlockInfo {
+            mission_tag: format!("MISSION {}", mission.level.0),
+            codename: mission.codename.clone(),
+            rev_tag: match ctrl.bench_mode {
+                BenchMode::Build => "REV A".into(),
+                BenchMode::VerilogHw => "RTL HW".into(),
+                BenchMode::Firmware => "FW REV".into(),
+            },
+        }
+    } else {
+        TitleBlockInfo {
+            mission_tag: format!("LEVEL {}", ctrl.active_level_id.0),
+            codename: ctrl
+                .active_level()
+                .map(|l| l.title.to_uppercase())
+                .unwrap_or_else(|| "SANDBOX".into()),
+            rev_tag: "REV A".into(),
+        }
+    };
+
     CanvasPaintSnapshot {
         viewport: ctrl.viewport,
-        pulse_phase: app.pulse_phase,
+        board_alpha,
         wires,
         nodes,
         wiring_from,
@@ -830,7 +1144,440 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
         hovered_pin: ui.hovered_pin,
         selection_box,
         dock_ghost,
+        title_block,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Solder-Mask PCB Background, Rulers, Registration Marks & Title Block
+// ---------------------------------------------------------------------------
+
+fn paint_solder_mask_board(
+    bounds: Bounds<Pixels>,
+    snap: &CanvasPaintSnapshot,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let vp = snap.viewport;
+    let origin = bounds.origin;
+    let bx = origin.x.as_f32();
+    let by = origin.y.as_f32();
+    let bw = bounds.size.width.as_f32();
+    let bh = bounds.size.height.as_f32();
+
+    // 1. Deep solder-mask base fill
+    window.paint_quad(fill(bounds, rgb(theme::MASK_DEEP)));
+
+    // 2. Full-length hairline drafting grid (zero polka-dot quads!)
+    let world_tl = screen_to_world(origin, vp, origin);
+    let world_br = screen_to_world(point(px(bx + bw), px(by + bh)), vp, origin);
+
+    // Minor hairlines (16 world units) — drawn only at zoom >= 0.9
+    if vp.zoom >= 0.9 {
+        let start_x = (world_tl.x / GRID_SIZE).floor() as i32;
+        let end_x = (world_br.x / GRID_SIZE).ceil() as i32;
+        let start_y = (world_tl.y / GRID_SIZE).floor() as i32;
+        let end_y = (world_br.y / GRID_SIZE).ceil() as i32;
+
+        if end_x - start_x <= 240 {
+            for gx in start_x..=end_x {
+                if gx.rem_euclid(5) == 0 {
+                    continue;
+                }
+                let sp = world_to_screen(Vec2::new(gx as f32 * GRID_SIZE, 0.0), vp, origin);
+                if sp.x.as_f32() >= bx + RULER_GUTTER_PX && sp.x.as_f32() <= bx + bw {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(sp.x.as_f32().round()), px(by + RULER_GUTTER_PX)),
+                            size(px(1.0), px((bh - RULER_GUTTER_PX).max(0.0))),
+                        ),
+                        rgb(theme::MASK_HAIR),
+                    ));
+                }
+            }
+        }
+        if end_y - start_y <= 200 {
+            for gy in start_y..=end_y {
+                if gy.rem_euclid(5) == 0 {
+                    continue;
+                }
+                let sp = world_to_screen(Vec2::new(0.0, gy as f32 * GRID_SIZE), vp, origin);
+                if sp.y.as_f32() >= by + RULER_GUTTER_PX && sp.y.as_f32() <= by + bh {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(bx + RULER_GUTTER_PX), px(sp.y.as_f32().round())),
+                            size(px((bw - RULER_GUTTER_PX).max(0.0)), px(1.0)),
+                        ),
+                        rgb(theme::MASK_HAIR),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Major hairlines (80 world units) + crisp copper cross-ticks at intersections
+    let maj_start_x = (world_tl.x / MAJOR_GRID_SIZE).floor() as i32;
+    let maj_end_x = (world_br.x / MAJOR_GRID_SIZE).ceil() as i32;
+    let maj_start_y = (world_tl.y / MAJOR_GRID_SIZE).floor() as i32;
+    let maj_end_y = (world_br.y / MAJOR_GRID_SIZE).ceil() as i32;
+
+    if maj_end_x - maj_start_x <= 120 && maj_end_y - maj_start_y <= 120 {
+        for mx in maj_start_x..=maj_end_x {
+            let sp = world_to_screen(Vec2::new(mx as f32 * MAJOR_GRID_SIZE, 0.0), vp, origin);
+            if sp.x.as_f32() >= bx + RULER_GUTTER_PX && sp.x.as_f32() <= bx + bw {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(sp.x.as_f32().round()), px(by + RULER_GUTTER_PX)),
+                        size(px(1.0), px((bh - RULER_GUTTER_PX).max(0.0))),
+                    ),
+                    rgb(theme::MASK_HAIR_MAJOR),
+                ));
+            }
+        }
+        for my in maj_start_y..=maj_end_y {
+            let sp = world_to_screen(Vec2::new(0.0, my as f32 * MAJOR_GRID_SIZE), vp, origin);
+            if sp.y.as_f32() >= by + RULER_GUTTER_PX && sp.y.as_f32() <= by + bh {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(bx + RULER_GUTTER_PX), px(sp.y.as_f32().round())),
+                        size(px((bw - RULER_GUTTER_PX).max(0.0)), px(1.0)),
+                    ),
+                    rgb(theme::MASK_HAIR_MAJOR),
+                ));
+            }
+        }
+
+        // Subtle copper drafting cross-ticks at major intersections
+        if MAJOR_GRID_SIZE * vp.zoom >= 28.0 && (maj_end_x - maj_start_x) * (maj_end_y - maj_start_y) <= 900 {
+            let tick_col = theme::rgba_hex(theme::COPPER, 0.24);
+            for mx in maj_start_x..=maj_end_x {
+                let sx = world_to_screen(Vec2::new(mx as f32 * MAJOR_GRID_SIZE, 0.0), vp, origin)
+                    .x
+                    .as_f32()
+                    .round();
+                if sx < bx + RULER_GUTTER_PX || sx > bx + bw {
+                    continue;
+                }
+                for my in maj_start_y..=maj_end_y {
+                    let sy = world_to_screen(Vec2::new(0.0, my as f32 * MAJOR_GRID_SIZE), vp, origin)
+                        .y
+                        .as_f32()
+                        .round();
+                    if sy < by + RULER_GUTTER_PX || sy > by + bh {
+                        continue;
+                    }
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(sx - 3.0), px(sy)), size(px(7.0), px(1.0))),
+                        tick_col,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(sx), px(sy - 3.0)), size(px(1.0), px(7.0))),
+                        tick_col,
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Four-edge directional board vignette (120px deep) + 1px inner top bevel
+    let vig = 120.0_f32.min(bw * 0.25).min(bh * 0.25);
+    let dark = theme::rgba_hex(theme::SHADOW_INK, 0.44);
+    let clear = theme::rgba_hex(theme::SHADOW_INK, 0.0);
+    // Top vignette
+    window.paint_quad(fill(
+        Bounds::new(point(px(bx), px(by + RULER_GUTTER_PX)), size(px(bw), px(vig))),
+        linear_gradient(
+            180.0,
+            linear_color_stop(dark, 0.0),
+            linear_color_stop(clear, 1.0),
+        ),
+    ));
+    // Bottom vignette
+    window.paint_quad(fill(
+        Bounds::new(point(px(bx), px(by + bh - vig)), size(px(bw), px(vig))),
+        linear_gradient(
+            0.0,
+            linear_color_stop(dark, 0.0),
+            linear_color_stop(clear, 1.0),
+        ),
+    ));
+    // Left vignette
+    window.paint_quad(fill(
+        Bounds::new(point(px(bx + RULER_GUTTER_PX), px(by)), size(px(vig), px(bh))),
+        linear_gradient(
+            90.0,
+            linear_color_stop(dark, 0.0),
+            linear_color_stop(clear, 1.0),
+        ),
+    ));
+    // Right vignette
+    window.paint_quad(fill(
+        Bounds::new(point(px(bx + bw - vig), px(by)), size(px(vig), px(bh))),
+        linear_gradient(
+            270.0,
+            linear_color_stop(dark, 0.0),
+            linear_color_stop(clear, 1.0),
+        ),
+    ));
+
+    // 4. Bottom-right PCB engineering title block (260x44, drawn under parts)
+    if bw >= 340.0 && bh >= 160.0 {
+        let tb_w = 264.0;
+        let tb_h = 44.0;
+        let tb_x = bx + bw - tb_w - 14.0;
+        let tb_y = by + bh - tb_h - 14.0;
+        let tb = Bounds::new(point(px(tb_x), px(tb_y)), size(px(tb_w), px(tb_h)));
+        let rule_col = theme::rgba_hex(theme::COPPER, 0.50);
+
+        window.paint_quad(quad(
+            tb,
+            px(0.0),
+            rgb(theme::MASK),
+            px(1.0),
+            rule_col,
+            BorderStyle::Solid,
+        ));
+        // Horizontal row divider
+        window.paint_quad(fill(
+            Bounds::new(point(px(tb_x), px(tb_y + 22.0)), size(px(tb_w), px(1.0))),
+            rule_col,
+        ));
+        // Top row vertical dividers
+        window.paint_quad(fill(
+            Bounds::new(point(px(tb_x + 76.0), px(tb_y)), size(px(1.0), px(22.0))),
+            rule_col,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(px(tb_x + 196.0), px(tb_y)), size(px(1.0), px(22.0))),
+            rule_col,
+        ));
+        // Bottom row vertical divider
+        window.paint_quad(fill(
+            Bounds::new(point(px(tb_x + 186.0), px(tb_y + 22.0)), size(px(1.0), px(22.0))),
+            rule_col,
+        ));
+
+        window.with_content_mask(Some(ContentMask { bounds: tb }), |window| {
+            paint_mono_text(
+                window,
+                cx,
+                "BITLEVEL",
+                point(px(tb_x + 7.0), px(tb_y + 4.5)),
+                theme::T11,
+                FontWeight::BOLD,
+                rgb(theme::COPPER),
+            );
+            paint_mono_text(
+                window,
+                cx,
+                snap.title_block.mission_tag.clone(),
+                point(px(tb_x + 83.0), px(tb_y + 4.5)),
+                theme::T11,
+                FontWeight::SEMIBOLD,
+                rgb(theme::SILK_DIM),
+            );
+            paint_mono_text(
+                window,
+                cx,
+                snap.title_block.rev_tag.clone(),
+                point(px(tb_x + 204.0), px(tb_y + 4.5)),
+                theme::T11,
+                FontWeight::MEDIUM,
+                rgb(theme::COPPER),
+            );
+            paint_mono_text(
+                window,
+                cx,
+                snap.title_block.codename.clone(),
+                point(px(tb_x + 7.0), px(tb_y + 26.5)),
+                theme::T11,
+                FontWeight::SEMIBOLD,
+                rgb(theme::SILK_DIM),
+            );
+            paint_mono_text(
+                window,
+                cx,
+                "SHEET 1/1",
+                point(px(tb_x + 193.0), px(tb_y + 26.5)),
+                theme::T11,
+                FontWeight::MEDIUM,
+                rgb(theme::SILK_DIM),
+            );
+        });
+    }
+
+    // 5. Four 14px copper L-bracket registration marks at inner board corners
+    if bw >= 120.0 && bh >= 120.0 {
+        let reg_bounds = Bounds::new(
+            point(px(bx + RULER_GUTTER_PX + 8.0), px(by + RULER_GUTTER_PX + 8.0)),
+            size(
+                px((bw - RULER_GUTTER_PX - 16.0).max(20.0)),
+                px((bh - RULER_GUTTER_PX - 16.0).max(20.0)),
+            ),
+        );
+        paint_corner_brackets(
+            window,
+            reg_bounds,
+            14.0,
+            1.4,
+            theme::rgba_hex(theme::COPPER, 0.60),
+        );
+    }
+
+    // 6. Copper drafting perimeter rulers (22px top & left gutters)
+    let rule_border = theme::rgba_hex(theme::COPPER, 0.50);
+    // Top gutter
+    window.paint_quad(fill(
+        Bounds::new(point(px(bx), px(by)), size(px(bw), px(RULER_GUTTER_PX))),
+        rgb(theme::MASK),
+    ));
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(bx), px(by + RULER_GUTTER_PX - 1.0)),
+            size(px(bw), px(1.0)),
+        ),
+        rule_border,
+    ));
+    // Left gutter
+    window.paint_quad(fill(
+        Bounds::new(point(px(bx), px(by)), size(px(RULER_GUTTER_PX), px(bh))),
+        rgb(theme::MASK),
+    ));
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(bx + RULER_GUTTER_PX - 1.0), px(by)),
+            size(px(1.0), px(bh)),
+        ),
+        rule_border,
+    ));
+
+    // Top ruler ticks & column labels (A, B, C, ...)
+    let show_minor_ticks = GRID_SIZE * vp.zoom >= 10.0;
+    let minor_tick_col = theme::rgba_hex(theme::COPPER, 0.45);
+    if show_minor_ticks {
+        let sx0 = (world_tl.x / GRID_SIZE).floor() as i32;
+        let sx1 = (world_br.x / GRID_SIZE).ceil() as i32;
+        if sx1 - sx0 <= 240 {
+            for gx in sx0..=sx1 {
+                if gx.rem_euclid(5) == 0 {
+                    continue;
+                }
+                let sx = world_to_screen(Vec2::new(gx as f32 * GRID_SIZE, 0.0), vp, origin)
+                    .x
+                    .as_f32()
+                    .round();
+                if sx > bx + RULER_GUTTER_PX && sx < bx + bw {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(sx), px(by + RULER_GUTTER_PX - 5.0)),
+                            size(px(1.0), px(4.0)),
+                        ),
+                        minor_tick_col,
+                    ));
+                }
+            }
+        }
+    }
+    if maj_end_x - maj_start_x <= 100 {
+        for mx in maj_start_x..=maj_end_x {
+            let sx = world_to_screen(Vec2::new(mx as f32 * MAJOR_GRID_SIZE, 0.0), vp, origin)
+                .x
+                .as_f32()
+                .round();
+            if sx > bx + RULER_GUTTER_PX + 2.0 && sx < bx + bw - 14.0 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(sx), px(by + RULER_GUTTER_PX - 9.0)),
+                        size(px(1.0), px(8.0)),
+                    ),
+                    rgb(theme::COPPER),
+                ));
+                if MAJOR_GRID_SIZE * vp.zoom >= 26.0 {
+                    paint_mono_text(
+                        window,
+                        cx,
+                        drafting_col_label(mx),
+                        point(px(sx + 4.0), px(by + 3.5)),
+                        theme::T11,
+                        FontWeight::MEDIUM,
+                        rgb(theme::COPPER),
+                    );
+                }
+            }
+        }
+    }
+
+    // Left ruler ticks & row labels (1, 2, 3, ...)
+    if show_minor_ticks {
+        let sy0 = (world_tl.y / GRID_SIZE).floor() as i32;
+        let sy1 = (world_br.y / GRID_SIZE).ceil() as i32;
+        if sy1 - sy0 <= 200 {
+            for gy in sy0..=sy1 {
+                if gy.rem_euclid(5) == 0 {
+                    continue;
+                }
+                let sy = world_to_screen(Vec2::new(0.0, gy as f32 * GRID_SIZE), vp, origin)
+                    .y
+                    .as_f32()
+                    .round();
+                if sy > by + RULER_GUTTER_PX && sy < by + bh {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(bx + RULER_GUTTER_PX - 5.0), px(sy)),
+                            size(px(4.0), px(1.0)),
+                        ),
+                        minor_tick_col,
+                    ));
+                }
+            }
+        }
+    }
+    if maj_end_y - maj_start_y <= 100 {
+        for my in maj_start_y..=maj_end_y {
+            let sy = world_to_screen(Vec2::new(0.0, my as f32 * MAJOR_GRID_SIZE), vp, origin)
+                .y
+                .as_f32()
+                .round();
+            if sy > by + RULER_GUTTER_PX + 2.0 && sy < by + bh - 14.0 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(bx + RULER_GUTTER_PX - 9.0), px(sy)),
+                        size(px(8.0), px(1.0)),
+                    ),
+                    rgb(theme::COPPER),
+                ));
+                if MAJOR_GRID_SIZE * vp.zoom >= 26.0 {
+                    paint_mono_text(
+                        window,
+                        cx,
+                        format!("{}", my + 1),
+                        point(px(bx + 3.0), px(sy + 3.0)),
+                        theme::T11,
+                        FontWeight::MEDIUM,
+                        rgb(theme::COPPER),
+                    );
+                }
+            }
+        }
+    }
+
+    // Top-left ruler corner junction plate
+    window.paint_quad(quad(
+        Bounds::new(
+            point(px(bx), px(by)),
+            size(px(RULER_GUTTER_PX), px(RULER_GUTTER_PX)),
+        ),
+        px(0.0),
+        rgb(theme::MASK),
+        px(1.0),
+        rule_border,
+        BorderStyle::Solid,
+    ));
+    // 1px inner top bevel line along board frame
+    window.paint_quad(fill(
+        Bounds::new(point(px(bx), px(by)), size(px(bw), px(1.0))),
+        theme::rgba_hex(0xFFFFFF, 0.04),
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -846,130 +1593,112 @@ fn paint_schematic_canvas(
     let vp = snap.viewport;
     let origin = bounds.origin;
 
-    // 1. Matte graphite PCB solder-mask background
-    window.paint_quad(fill(bounds, rgb(theme::BG_CANVAS)));
-
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        // 2. Dual-scale millimeter dot & major `+` crosshair fiducial grid
-        let minor_step_world = if vp.zoom < 0.55 {
-            GRID_SIZE * 2.0
-        } else {
-            GRID_SIZE
-        };
-        let major_step_world = GRID_SIZE * 5.0;
-        let minor_step_px = minor_step_world * vp.zoom;
+        // 1. Green-black solder-mask PCB, hairline grid, vignette, title block & copper rulers
+        paint_solder_mask_board(bounds, snap, window, cx);
 
-        if minor_step_px >= 6.0 {
-            let world_tl = screen_to_world(origin, vp, origin);
-            let world_br = screen_to_world(
-                point(origin.x + bounds.size.width, origin.y + bounds.size.height),
-                vp,
-                origin,
-            );
-            let start_x = (world_tl.x / minor_step_world).floor() as i32;
-            let end_x = (world_br.x / minor_step_world).ceil() as i32;
-            let start_y = (world_tl.y / minor_step_world).floor() as i32;
-            let end_y = (world_br.y / minor_step_world).ceil() as i32;
-
-            if (end_x - start_x) * (end_y - start_y) <= 14_000 {
-                for gx in start_x..=end_x {
-                    let wx = gx as f32 * minor_step_world;
-                    let is_major_x = (wx / major_step_world).round() * major_step_world == wx;
-                    for gy in start_y..=end_y {
-                        let wy = gy as f32 * minor_step_world;
-                        let is_major = is_major_x
-                            && (wy / major_step_world).round() * major_step_world == wy;
-                        let sp = world_to_screen(Vec2::new(wx, wy), vp, origin);
-                        if is_major {
-                            // Subtle PCB fiducial `+` crosshair
-                            let arm = 2.6;
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(px(sp.x.as_f32() - arm), px(sp.y.as_f32() - 0.5)),
-                                    size(px(arm * 2.0), px(1.0)),
-                                ),
-                                rgb(theme::GRID_MAJOR),
-                            ));
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(px(sp.x.as_f32() - 0.5), px(sp.y.as_f32() - arm)),
-                                    size(px(1.0), px(arm * 2.0)),
-                                ),
-                                rgb(theme::GRID_MAJOR),
-                            ));
-                        } else {
-                            let dot_r = 0.85;
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(px(sp.x.as_f32() - dot_r), px(sp.y.as_f32() - dot_r)),
-                                    size(px(dot_r * 2.0), px(dot_r * 2.0)),
-                                ),
-                                rgb(theme::GRID_MINOR),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Orthogonal Manhattan Copper Traces + Animated Signal Pulses + Bus Readout Pills
+        // 2. 45°-Chamfered Copper Traces + Event-Driven Edge-Sweep Waves + Bus Readout Plates
         for wire in &snap.wires {
             let screen_pts: Vec<Point<Pixels>> = wire
                 .points_world
                 .iter()
                 .map(|&p| world_to_screen(p, vp, origin))
                 .collect();
-            let base_w = if wire.width > 1 { 3.2 } else { 2.0 } * vp.zoom.clamp(0.65, 1.5);
-            let corner_r = 6.0 * vp.zoom;
+            let is_bus = wire.width > 1;
+            let base_w = if is_bus { 4.0 } else { 2.2 } * vp.zoom.clamp(0.65, 1.5);
+            let chamfer = 8.0 * vp.zoom;
 
             // Hover / selection highlight halo
             if wire.selected || wire.hovered {
                 let hi_col = if wire.selected {
-                    theme::ACCENT_AMBER
+                    theme::AMBER
                 } else {
-                    theme::TEXT_PRIMARY
+                    theme::SILK
                 };
                 if let Some(hi_path) =
-                    build_orthogonal_path(&screen_pts, px(base_w + 5.5), corner_r, false)
+                    build_orthogonal_path(&screen_pts, px(base_w + 5.5), chamfer, false)
                 {
-                    window.paint_path(hi_path, theme::rgba_hex(hi_col, 0.28));
+                    window.paint_path(hi_path, theme::rgba_hex(hi_col, 0.28 * snap.board_alpha));
                 }
-            } else if wire.is_active_high
-                && let Some(glow_path) =
-                    build_orthogonal_path(&screen_pts, px(base_w + 4.5), corner_r, false)
-            {
-                window.paint_path(glow_path, theme::rgba_hex(wire.color_hex, 0.20));
             }
 
-            // Core trace stroke (dashed for High-Z `Z`)
-            let stroke_col = if wire.selected {
-                theme::ACCENT_AMBER
+            let target_col = if wire.selected {
+                theme::AMBER
             } else {
                 wire.color_hex
             };
-            if let Some(path) =
-                build_orthogonal_path(&screen_pts, px(base_w), corner_r, wire.is_high_z)
-            {
-                window.paint_path(path, rgb(stroke_col));
-            }
 
-            // Luminous traveling energy pulses along active HIGH / active BUS traces
-            if wire.is_active_high {
-                gate_shapes::paint_wire_energy_pulses(
-                    &screen_pts,
-                    snap.pulse_phase,
-                    wire.width > 1,
-                    vp.zoom,
+            if let Some(sweep) = &wire.sweep {
+                // Draw full trace in the previous signal color
+                paint_trace_polyline(
                     window,
+                    &screen_pts,
+                    base_w,
+                    chamfer,
+                    sweep.old_color_hex,
+                    sweep.old_is_high,
+                    is_bus,
+                    false,
+                    snap.board_alpha,
+                );
+                // Overdraw leading prefix from driver -> sink in the new color
+                if sweep.progress > 0.0 {
+                    let chamfered = build_chamfered_points(&screen_pts, chamfer);
+                    let prefix = gate_shapes::sample_polyline_prefix(&chamfered, sweep.progress);
+                    if prefix.len() >= 2 {
+                        paint_trace_polyline(
+                            window,
+                            &prefix,
+                            base_w,
+                            0.0,
+                            target_col,
+                            wire.is_active_high,
+                            is_bus,
+                            wire.is_high_z,
+                            snap.board_alpha,
+                        );
+                        // Bright leading-edge wave crest (crisp 6px square spark at sweep head)
+                        if let Some(&tip) = prefix.last() {
+                            let tip_col = if wire.is_active_high {
+                                theme::SIG_ONE_CORE
+                            } else {
+                                theme::COPPER_HI
+                            };
+                            let s = (base_w + 2.5).clamp(4.0, 8.0);
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(px(tip.x.as_f32() - s * 0.5), px(tip.y.as_f32() - s * 0.5)),
+                                    size(px(s), px(s)),
+                                ),
+                                px(1.0),
+                                theme::rgba_hex(tip_col, 0.90 * snap.board_alpha),
+                                px(0.0),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                paint_trace_polyline(
+                    window,
+                    &screen_pts,
+                    base_w,
+                    chamfer,
+                    target_col,
+                    wire.is_active_high,
+                    is_bus,
+                    wire.is_high_z,
+                    snap.board_alpha,
                 );
             }
 
-            // Crisp inline live numeric value pill on multi-bit bus traces (`0x5A`, `0x0F`)
+            // Crisp rectangular multi-bit bus readout plate (`0x5A`)
             if let Some(label) = &wire.bus_label {
                 gate_shapes::paint_bus_value_pill(
                     &screen_pts,
                     label,
-                    stroke_col,
+                    target_col,
                     vp.zoom,
                     window,
                     cx,
@@ -977,22 +1706,25 @@ fn paint_schematic_canvas(
             }
         }
 
-        // 4. Orthogonal Rubber-Band Preview while Wiring
+        // 3. Chamfered Rubber-Band Preview while Wiring
         if let Some((src_pin, src_world)) = snap.wiring_from {
             let valid_snap = snap
                 .hovered_pin
                 .filter(|&hp| hp != src_pin && hp.node != src_pin.node);
             let target_screen = valid_snap
                 .and_then(|hp| {
-                    snap.nodes.iter().find(|n| n.id == hp.node).and_then(|n| {
-                        n.pins.get(hp.index as usize).map(|pl| {
-                            world_to_screen(
-                                Vec2::new(n.position.x + pl.offset.x, n.position.y + pl.offset.y),
-                                vp,
-                                origin,
-                            )
+                    snap.nodes
+                        .iter()
+                        .find(|n| n.pins.first().is_some_and(|p| p.pin_id.node == hp.node))
+                        .and_then(|n| {
+                            n.pins.get(hp.index as usize).map(|pl| {
+                                world_to_screen(
+                                    Vec2::new(n.position.x + pl.offset.x, n.position.y + pl.offset.y),
+                                    vp,
+                                    origin,
+                                )
+                            })
                         })
-                    })
                 })
                 .or(snap.mouse_screen);
 
@@ -1006,26 +1738,26 @@ fn paint_schematic_canvas(
                     .hovered_pin
                     .is_some_and(|hp| hp != src_pin && hp.node == src_pin.node);
                 let preview_col = if valid_snap.is_some() {
-                    theme::SIG_HIGH
+                    theme::SIG_ONE
                 } else if same_node_hover {
                     theme::SIG_X
                 } else {
-                    theme::ACCENT_AMBER
+                    theme::AMBER
                 };
                 if let Some(path) =
-                    build_orthogonal_path(&route_screen, px(2.2), 6.0 * vp.zoom, true)
+                    build_orthogonal_path(&route_screen, px(2.2), 8.0 * vp.zoom, true)
                 {
                     window.paint_path(path, rgb(preview_col));
                 }
             }
         }
 
-        // 5. Vector Hardware Nodes (ANSI Gates, Switches, Dome LEDs, DIP ICs) & Solder Pads
+        // 4. Physical Vector Hardware Nodes & Rectangular SMD Solder Pads
         for node in &snap.nodes {
             paint_node(node, snap, vp, origin, window, cx);
         }
 
-        // 6. Snapping Translucent Vector Ghost during Dock-to-Canvas Drag-and-Drop
+        // 5. Snapping Translucent Vector Ghost during Parts-Bay-to-Canvas Drag-and-Drop
         if let Some(ghost) = &snap.dock_ghost {
             let tl = world_to_screen(ghost.world_pos, vp, origin);
             let rect = Bounds::new(
@@ -1042,7 +1774,7 @@ fn paint_schematic_canvas(
             );
         }
 
-        // 7. Shift+Drag Box-Selection Marquee
+        // 6. Shift+Drag Box-Selection Marquee
         if let Some((a, b)) = snap.selection_box {
             let sa = world_to_screen(a, vp, origin);
             let sb = world_to_screen(b, vp, origin);
@@ -1052,14 +1784,73 @@ fn paint_schematic_canvas(
             let y1 = sa.y.as_f32().max(sb.y.as_f32());
             window.paint_quad(quad(
                 Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0))),
-                px(3.0),
-                theme::rgba_hex(theme::ACCENT_AMBER, 0.12),
+                px(2.0),
+                theme::rgba_hex(theme::AMBER, 0.12),
                 px(1.2),
-                rgb(theme::ACCENT_AMBER),
+                rgb(theme::AMBER),
                 BorderStyle::Solid,
             ));
         }
     });
+}
+
+/// Paint a rectangular SMD pad (input: 6×6 square; output/inout: 10×6 notched directional polygon).
+fn paint_smd_pad(
+    window: &mut Window,
+    center: Point<Pixels>,
+    dir: PortDir,
+    fill_hex: u32,
+    zoom: f32,
+    alpha: f32,
+) {
+    let z = zoom.clamp(0.70, 1.40);
+    let cx = center.x.as_f32();
+    let cy = center.y.as_f32();
+
+    match dir {
+        PortDir::Input => {
+            let s = 6.0 * z;
+            let rect = Bounds::new(
+                point(px(cx - s * 0.5), px(cy - s * 0.5)),
+                size(px(s), px(s)),
+            );
+            window.paint_quad(quad(
+                rect,
+                px(1.0),
+                theme::rgba_hex(fill_hex, alpha),
+                px(1.0),
+                theme::rgba_hex(theme::SHADOW_INK, alpha),
+                BorderStyle::Solid,
+            ));
+        }
+        PortDir::Output | PortDir::InOut => {
+            let w = 10.0 * z;
+            let h = 6.0 * z;
+            let notch = 2.0 * z;
+            let x0 = cx - w * 0.5;
+            let y0 = cy - h * 0.5;
+            let x1 = cx + w * 0.5;
+            let y1 = cy + h * 0.5;
+            // Pointed directional SMD pad (arrow-chamfer pointing right along signal flow)
+            let pts = [
+                point(px(x0), px(y0)),
+                point(px(x1 - notch), px(y0)),
+                point(px(x1), px(cy)),
+                point(px(x1 - notch), px(y1)),
+                point(px(x0), px(y1)),
+            ];
+            let mut fill_pb = PathBuilder::fill();
+            fill_pb.add_polygon(&pts, true);
+            if let Ok(path) = fill_pb.build() {
+                window.paint_path(path, theme::rgba_hex(fill_hex, alpha));
+            }
+            let mut stroke_pb = PathBuilder::stroke(px(1.0));
+            stroke_pb.add_polygon(&pts, true);
+            if let Ok(path) = stroke_pb.build() {
+                window.paint_path(path, theme::rgba_hex(theme::SHADOW_INK, alpha));
+            }
+        }
+    }
 }
 
 fn paint_node(
@@ -1070,7 +1861,8 @@ fn paint_node(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let tl = world_to_screen(node.position, vp, origin);
+    let tl_raw = world_to_screen(node.position, vp, origin);
+    let tl = point(tl_raw.x, px(tl_raw.y.as_f32() + node.y_settle_px));
     let w = node.size.x * vp.zoom;
     let h = node.size.y * vp.zoom;
     let rect = Bounds::new(tl, size(px(w), px(h)));
@@ -1092,7 +1884,7 @@ fn paint_node(
         hovered: node.hovered,
         live_color_hex: node.live_color_hex,
         live_is_high: node.live_is_high,
-        alpha: 1.0,
+        alpha: node.alpha,
     };
 
     gate_shapes::paint_hardware_node_full(
@@ -1107,7 +1899,23 @@ fn paint_node(
         cx,
     );
 
-    // Paint terminal solder pads & DIP IC inner pin labels
+    // Bidirectional Verilog source-line highlight: crisp AMBER brackets around matching gate
+    if node.verilog_highlighted {
+        let pad = 6.0 * vp.zoom.clamp(0.75, 1.3);
+        let bracket_bounds = Bounds::new(
+            point(px(tl.x.as_f32() - pad), px(tl.y.as_f32() - pad)),
+            size(px(w + pad * 2.0), px(h + pad * 2.0)),
+        );
+        paint_corner_brackets(
+            window,
+            bracket_bounds,
+            (9.0 * vp.zoom).clamp(6.0, 14.0),
+            2.0,
+            rgb(theme::AMBER),
+        );
+    }
+
+    // Paint rectangular SMD solder pads, corner hover/wiring brackets, and DIP IC pin labels
     let is_dip_ic = matches!(
         gate_shapes::classify_silhouette(&node.kind),
         gate_shapes::HardwareSilhouetteKind::DipIc
@@ -1118,7 +1926,8 @@ fn paint_node(
             node.position.x + pin.offset.x,
             node.position.y + pin.offset.y,
         );
-        let sp = world_to_screen(p_world, vp, origin);
+        let sp_raw = world_to_screen(p_world, vp, origin);
+        let sp = point(sp_raw.x, px(sp_raw.y.as_f32() + node.y_settle_px));
         let is_hovered = snap.hovered_pin == Some(pin.pin_id);
         let is_wiring_src = snap.wiring_from.is_some_and(|(src, _)| src == pin.pin_id);
         let is_invalid_target = is_hovered
@@ -1126,88 +1935,47 @@ fn paint_node(
                 .wiring_from
                 .is_some_and(|(src, _)| src != pin.pin_id && src.node == pin.pin_id.node);
 
-        // Pin highlight ring on hover or active wiring source
+        // Pin hover / wiring source: four 4px corner brackets (replaces circular rings!)
         if is_hovered || is_wiring_src {
-            let hr = 7.8 * vp.zoom.clamp(0.75, 1.3);
-            let ring_col = if is_invalid_target {
+            let half = 8.0 * vp.zoom.clamp(0.75, 1.3);
+            let bracket_col = if is_invalid_target {
                 theme::SIG_X
             } else if is_wiring_src {
-                theme::ACCENT_AMBER
+                theme::AMBER
             } else {
-                theme::SIG_HIGH
+                theme::SIG_ONE
             };
-            window.paint_quad(quad(
-                Bounds::new(
-                    point(px(sp.x.as_f32() - hr), px(sp.y.as_f32() - hr)),
-                    size(px(hr * 2.0), px(hr * 2.0)),
-                ),
-                px(hr),
-                theme::rgba_hex(ring_col, 0.25),
-                px(1.5),
-                rgb(ring_col),
-                BorderStyle::Solid,
-            ));
+            let b = Bounds::new(
+                point(px(sp.x.as_f32() - half), px(sp.y.as_f32() - half)),
+                size(px(half * 2.0), px(half * 2.0)),
+            );
+            paint_corner_brackets(window, b, 4.5, 1.6, rgb(bracket_col));
         }
 
-        // Live HIGH glow halo on energized pins
-        if pin.is_active_high && !is_hovered && !is_wiring_src {
-            let gr = 5.6 * vp.zoom.clamp(0.7, 1.3);
-            window.paint_quad(quad(
-                Bounds::new(
-                    point(px(sp.x.as_f32() - gr), px(sp.y.as_f32() - gr)),
-                    size(px(gr * 2.0), px(gr * 2.0)),
-                ),
-                px(gr),
-                theme::rgba_hex(pin.color_hex, 0.24),
-                px(0.0),
-                transparent_black(),
-                BorderStyle::Solid,
-            ));
-        }
-
-        // Metallic gold solder pad (energized pins light up in signal color; resting pins gleam gold)
-        let r = if is_hovered || is_wiring_src {
-            4.5
-        } else {
-            3.5
-        } * vp.zoom.clamp(0.7, 1.35);
-        let pad_radius = match pin.dir {
-            PortDir::Input => r * 0.45,
-            PortDir::Output | PortDir::InOut => r,
-        };
-        let pad_fill = if pin.color_hex == theme::SIG_LOW {
+        // Rectangular SMD solder pad (gold at logic 0, energized signal color when live)
+        let pad_fill = if pin.color_hex == theme::SIG_ZERO {
             theme::PIN_GOLD
         } else {
             pin.color_hex
         };
-        window.paint_quad(quad(
-            Bounds::new(
-                point(px(sp.x.as_f32() - r), px(sp.y.as_f32() - r)),
-                size(px(r * 2.0), px(r * 2.0)),
-            ),
-            px(pad_radius),
-            rgb(pad_fill),
-            px(1.0),
-            rgb(theme::BG_VOID),
-            BorderStyle::Solid,
-        ));
+        paint_smd_pad(window, sp, pin.dir, pad_fill, vp.zoom, node.alpha);
 
-        // Inner pin silkscreen labels for multi-pin DIP IC packages (keeps curved ANSI gates clean!)
-        if is_dip_ic && vp.zoom >= 0.65 {
+        // Inner pin silkscreen labels for multi-pin DIP ICs (>= 11px floor; hidden below zoom 0.78)
+        if is_dip_ic && vp.zoom >= 0.78 {
             let label = if pin.width > 1 {
                 format!("{}[{}]", pin.name, pin.width)
             } else {
                 pin.name.clone()
             };
-            let font_sz = 7.4 * vp.zoom;
-            let inset = (w * 0.11).max(7.0 * vp.zoom);
+            let font_sz = (11.0 * vp.zoom.clamp(0.95, 1.2)).max(theme::T11);
+            let inset = (w * 0.12).max(9.0 * vp.zoom);
             if pin.offset.x <= 1.0 {
                 let extra = if pin.name.eq_ignore_ascii_case("clk") {
                     7.0 * vp.zoom
                 } else {
                     0.0
                 };
-                paint_text(
+                paint_mono_text(
                     window,
                     cx,
                     label,
@@ -1217,11 +1985,11 @@ fn paint_node(
                     ),
                     font_sz,
                     FontWeight::MEDIUM,
-                    rgb(theme::TEXT_SECONDARY),
+                    theme::rgba_hex(theme::SILK_DIM, node.alpha),
                 );
             } else if (pin.offset.x - node.size.x).abs() <= 1.5 {
                 let approx_w = (label.len() as f32) * font_sz * 0.62;
-                paint_text(
+                paint_mono_text(
                     window,
                     cx,
                     label,
@@ -1231,7 +1999,7 @@ fn paint_node(
                     ),
                     font_sz,
                     FontWeight::MEDIUM,
-                    rgb(theme::TEXT_SECONDARY),
+                    theme::rgba_hex(theme::SILK_DIM, node.alpha),
                 );
             }
         }
@@ -1242,7 +2010,7 @@ fn paint_node(
 // Compact Hover Readout Model & Overlay
 // ---------------------------------------------------------------------------
 
-/// Structured live readout displayed in the compact Hover Readout Pill.
+/// Structured live readout displayed in the compact Hover Readout Plate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HoverReadout {
     pub kind_tag: &'static str,
@@ -1254,7 +2022,7 @@ pub(crate) struct HoverReadout {
     pub action_hint: &'static str,
 }
 
-/// Build the live Pin/Wire/Node hover readout pill data.
+/// Build the live Pin/Wire/Node hover readout data.
 pub(crate) fn describe_hover_target(
     ctrl: &crate::controller::GameController,
     hovered_pin: Option<PinId>,
@@ -1274,7 +2042,7 @@ pub(crate) fn describe_hover_target(
         let action_hint = match ctrl.wiring_from_pin {
             Some(src) if src == pin_id => "Click to cancel",
             Some(src) if src.node == pin_id.node => "Pick another gate",
-            Some(_) => "Release/click to wire",
+            Some(_) => "Release or click to wire",
             None => "Drag or click to wire",
         };
         return Some(HoverReadout {
@@ -1319,7 +2087,7 @@ pub(crate) fn describe_hover_target(
     let (kind_tag, title, width_bits, val, action_hint) = match &node.kind {
         SchematicNodeKind::InputPort { name, width } => (
             "INPUT",
-            name.clone(),
+            ctrl.port_display_label(name),
             *width,
             ctrl.input_port_states
                 .get(name)
@@ -1329,7 +2097,7 @@ pub(crate) fn describe_hover_target(
         ),
         SchematicNodeKind::InOutPort { name, width, .. } => (
             "INOUT",
-            name.clone(),
+            ctrl.port_display_label(name),
             *width,
             ctrl.input_port_states
                 .get(name)
@@ -1339,10 +2107,10 @@ pub(crate) fn describe_hover_target(
         ),
         SchematicNodeKind::OutputPort { name, width } => (
             "OUTPUT",
-            name.clone(),
+            ctrl.port_display_label(name),
             *width,
             ctrl.live_pin_value(PinId { node: node.id, index: 0 }),
-            "Live lamp",
+            "Annunciator output",
         ),
         SchematicNodeKind::Probe { label } => (
             "PROBE",
@@ -1375,12 +2143,17 @@ pub(crate) fn describe_hover_target(
                 CellKind::Mux { .. } | CellKind::Add | CellKind::Sub => "ARITH",
                 _ => "GATE",
             };
+            let hint = if ctrl.bench_mode == BenchMode::VerilogHw {
+                "Click to jump to Verilog source"
+            } else {
+                "Drag to move · Del/R-click delete"
+            };
             (
                 tag,
                 format!("{} {}", gate_shapes::dock_tile_label(&node.kind), node.label),
                 out_val.as_ref().map_or(1, LogicVec::width),
                 out_val,
-                "Drag to move · Del/R-click delete",
+                hint,
             )
         }
         SchematicNodeKind::CustomComponent(comp_ref) => {
@@ -1420,10 +2193,10 @@ pub(crate) fn describe_hover_target(
 fn render_hover_pill(readout: Option<HoverReadout>) -> Option<impl IntoElement> {
     let info = readout?;
     Some(
-        theme::floating_tray()
+        materials::panel(Elevation::Floating)
             .absolute()
-            .top(px(50.0))
-            .right(px(12.0))
+            .top(px(32.0))
+            .right(px(14.0))
             .h_flex()
             .items_center()
             .gap_2()
@@ -1432,17 +2205,18 @@ fn render_hover_pill(readout: Option<HoverReadout>) -> Option<impl IntoElement> 
             .border_color(rgb(info.accent_hex))
             .child(
                 div()
-                    .size(px(6.0))
-                    .rounded_full()
+                    .w(px(4.0))
+                    .h(px(14.0))
+                    .rounded(px(1.0))
                     .flex_shrink_0()
                     .bg(rgb(info.accent_hex)),
             )
             .child(
                 div()
-                    .font_family("Menlo")
-                    .text_size(px(11.0))
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(theme::T11))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .text_color(rgb(theme::INK))
                     .child(format!(
                         "{} · {}b · {} {}",
                         info.title, info.width_bits, info.value_text, info.state_label
@@ -1450,15 +2224,16 @@ fn render_hover_pill(readout: Option<HoverReadout>) -> Option<impl IntoElement> 
             )
             .child(
                 div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::INK_3))
                     .child(info.action_hint),
             ),
     )
 }
 
 // ---------------------------------------------------------------------------
-// Floating Top-Right Mini Controls Pill (32px)
+// Docked Bottom-Left Board Controls Cluster (32px Raised Steel Plates)
 // ---------------------------------------------------------------------------
 
 fn render_floating_controls(
@@ -1478,9 +2253,9 @@ fn render_floating_controls(
 
     let mini_btn = |id: &'static str, label: String, active: bool, enabled: bool| {
         let mut el = theme::top_bar_btn(id, label, active)
-            .h(px(24.0))
-            .px_1p5()
-            .min_w(px(24.0))
+            .h(px(26.0))
+            .px_2()
+            .min_w(px(28.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if !enabled {
             el = el.opacity(0.35);
@@ -1520,8 +2295,8 @@ fn render_floating_controls(
         );
         if is_running {
             btn = btn
-                .border_color(rgb(theme::SIG_HIGH))
-                .text_color(rgb(theme::SIG_HIGH));
+                .border_color(rgb(theme::SIG_ONE))
+                .text_color(rgb(theme::SIG_ONE));
         }
         btn.on_click(cx.listener(move |app, _, window, cx| {
             app.controller.sim_running = !app.controller.sim_running;
@@ -1563,15 +2338,15 @@ fn render_floating_controls(
         }))
     };
 
-    theme::floating_tray()
+    materials::panel(Elevation::Raised)
         .absolute()
-        .top(px(12.0))
-        .right(px(12.0))
-        .h(px(32.0))
+        .bottom(px(14.0))
+        .left(px(RULER_GUTTER_PX + 12.0))
+        .h(px(34.0))
         .px_1p5()
         .h_flex()
         .items_center()
-        .gap_0p5()
+        .gap_1()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(mini_btn("flt-zoom-out", "−".into(), false, true).on_click(cx.listener(
             move |app, _, _, cx| {
@@ -1587,7 +2362,7 @@ fn render_floating_controls(
         )))
         .child(
             mini_btn("flt-zoom-100", format!("{zoom_pct}%"), false, true)
-                .font_family("Menlo")
+                .font_family(theme::FONT_MONO)
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.controller.viewport.zoom = 1.0;
                     cx.notify();
@@ -1605,7 +2380,7 @@ fn render_floating_controls(
                 cx.notify();
             },
         )))
-        .child(mini_btn("flt-fit", "Fit".into(), false, true).on_click(cx.listener(
+        .child(mini_btn("flt-fit", "FIT".into(), false, true).on_click(cx.listener(
             move |app, _, _, cx| {
                 let bounds = ui_fit.read(cx).canvas_bounds.get();
                 app.controller.viewport =
@@ -1613,10 +2388,10 @@ fn render_floating_controls(
                 cx.notify();
             },
         )))
-        .child(div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(rgb(theme::BORDER_SUBTLE)))
+        .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(rgb(theme::STEEL_500)))
         .child(undo_btn)
         .child(redo_btn)
-        .child(div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(rgb(theme::BORDER_SUBTLE)))
+        .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(rgb(theme::STEEL_500)))
         .child(mini_btn("flt-step", "⏭".into(), false, true).on_click(cx.listener(
             |app, _, _, cx| {
                 app.controller.step_clock();
@@ -1636,34 +2411,35 @@ fn render_wiring_chip(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Optio
         .unwrap_or("pin");
 
     Some(
-        theme::floating_tray()
+        materials::panel(Elevation::Floating)
             .absolute()
-            .top(px(12.0))
-            .left(px(12.0))
+            .top(px(32.0))
+            .left(px(RULER_GUTTER_PX + 12.0))
             .h_flex()
             .items_center()
             .gap_2()
             .px_2p5()
             .py_1()
-            .border_color(rgb(theme::ACCENT_AMBER))
+            .border_color(rgb(theme::AMBER))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .bg(rgb(theme::ACCENT_AMBER)),
+                    .w(px(4.0))
+                    .h(px(14.0))
+                    .rounded(px(1.0))
+                    .bg(rgb(theme::AMBER)),
             )
             .child(
                 div()
-                    .font_family("Menlo")
-                    .text_size(px(11.0))
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child(format!("Wire {}.{} → target pin (Esc)", node.label, pin_name)),
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::INK))
+                    .child(format!("WIRE {}.{} → TARGET PIN (ESC)", node.label, pin_name)),
             )
             .child(
                 theme::icon_toggle_btn("sch-cancel-wire", "×", false)
-                    .h(px(20.0))
-                    .min_w(px(20.0))
+                    .h(px(22.0))
+                    .min_w(px(22.0))
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.controller.wiring_from_pin = None;
                         cx.notify();
@@ -1672,25 +2448,62 @@ fn render_wiring_chip(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Optio
     )
 }
 
+fn render_synth_hazard_overlay(app: &BitLevelApp) -> Option<impl IntoElement> {
+    if app.controller.bench_mode != BenchMode::VerilogHw {
+        return None;
+    }
+    let err = app.controller.synth_error.as_ref()?;
+    let first_line = err.lines().next().unwrap_or(err.as_str());
+    Some(
+        div()
+            .absolute()
+            .top(px(RULER_GUTTER_PX + 8.0))
+            .left(px(RULER_GUTTER_PX + 12.0))
+            .right(px(14.0))
+            .child(materials::hazard_bar(format!("SYNTH HALTED · {first_line}"))),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Public Entry Point
 // ---------------------------------------------------------------------------
 
-/// Render the 85%+ full-bleed interactive Schematic PCB Canvas, progressive floating Vector
-/// Component Dock, and compact floating canvas controls.
+/// Render the Solder-Mask Flight Bench Schematic PCB Canvas with drafting rulers, 45° chamfered
+/// copper traces, edge-sweep transition waves, bidirectional Verilog highlighting, and docked
+/// board controls.
 pub fn render(
     app: &mut BitLevelApp,
     window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
     let ui_state = ui_state(window, cx);
+    let now = Instant::now();
 
-    // Keep multi-selection pruned if nodes were deleted/reset by undo or level switch
-    {
-        let valid_ids: BTreeSet<NodeId> =
-            app.controller.board_graph().nodes.iter().map(|n| n.id).collect();
-        let valid_wires: BTreeSet<WireId> =
-            app.controller.board_graph().wires.iter().map(|w| w.id).collect();
+    // 1. Prune selections, detect wire signal transitions for edge-sweep, and detect VHW node materializations
+    let needs_anim_frame = {
+        let ctrl = &app.controller;
+        let graph = ctrl.board_graph();
+        let valid_ids: BTreeSet<NodeId> = graph.nodes.iter().map(|n| n.id).collect();
+        let valid_wires: BTreeSet<WireId> = graph.wires.iter().map(|w| w.id).collect();
+        let context_key = format!("{}::{:?}", ctrl.active_level_id.0, ctrl.bench_mode);
+        let reduce_motion = theme::reduce_motion();
+
+        let mut current_wire_states: BTreeMap<WireId, (u32, bool)> = BTreeMap::new();
+        for w in &graph.wires {
+            let val = ctrl
+                .live_pin_value(w.from)
+                .or_else(|| ctrl.live_pin_value(w.to));
+            let (col, is_high, _) = signal_hex_for_vec(val.as_ref(), w.width);
+            current_wire_states.insert(w.id, (col, is_high));
+        }
+        let wire_depths = compute_wire_depths(graph);
+
+        let vhw_keys: Option<&BTreeMap<NodeId, u64>> = if ctrl.bench_mode == BenchMode::VerilogHw {
+            ctrl.synth_layout.as_ref().map(|sl| &sl.stable_keys)
+        } else {
+            None
+        };
+
         ui_state.update(cx, |s, _| {
             s.selected_nodes.retain(|id| valid_ids.contains(id));
             if let Some(wid) = s.selected_wire
@@ -1703,10 +2516,79 @@ pub fn render(
             {
                 s.hovered_wire = None;
             }
-        });
+
+            if s.last_graph_context != context_key {
+                s.last_graph_context = context_key;
+                s.prev_wire_states = current_wire_states;
+                s.transitions.clear();
+                s.node_materializations.clear();
+                s.prev_stable_keys = vhw_keys
+                    .map(|m| m.values().copied().collect())
+                    .unwrap_or_default();
+                return false;
+            }
+
+            // Detect signal transitions on existing wires -> enqueue topological edge-sweep waves
+            if !reduce_motion {
+                for (&wid, &(new_col, new_high)) in &current_wire_states {
+                    if let Some(&(old_col, old_high)) = s.prev_wire_states.get(&wid)
+                        && (old_col != new_col || old_high != new_high)
+                    {
+                        let depth = wire_depths.get(&wid).copied().unwrap_or(0) as u64;
+                        let start = now + Duration::from_millis(depth * STAGE_SWEEP_DELAY_MS);
+                        s.transitions.insert(
+                            wid,
+                            WireTransition {
+                                old_color_hex: old_col,
+                                old_is_high: old_high,
+                                start,
+                            },
+                        );
+                    }
+                }
+            }
+            s.prev_wire_states = current_wire_states;
+
+            // Prune finished or removed wire transitions
+            s.transitions.retain(|wid, tr| {
+                valid_wires.contains(wid) && now < tr.start + theme::MOTION_SWEEP
+            });
+
+            // Detect newly synthesized nodes in VHW mode for 200ms materialize animation
+            if let Some(keys) = vhw_keys {
+                if !reduce_motion && !s.prev_stable_keys.is_empty() {
+                    for (&nid, &key) in keys {
+                        if !s.prev_stable_keys.contains(&key) {
+                            s.node_materializations.entry(nid).or_insert(now);
+                        }
+                    }
+                }
+                s.prev_stable_keys = keys.values().copied().collect();
+            } else {
+                s.prev_stable_keys.clear();
+                s.node_materializations.clear();
+            }
+            let mat_dur = Duration::from_millis(MATERIALIZE_DURATION_MS);
+            s.node_materializations
+                .retain(|nid, started| valid_ids.contains(nid) && now < *started + mat_dur);
+
+            !s.transitions.is_empty() || !s.node_materializations.is_empty()
+        })
+    };
+
+    // Event-driven animation: ONLY request a next frame while a sweep or materialize is active!
+    if needs_anim_frame {
+        window.request_animation_frame();
     }
 
-    let snapshot = build_paint_snapshot(app, ui_state.read(cx));
+    // Active Verilog editor line (1-based) for bidirectional source -> gate highlighting
+    let active_verilog_line = if app.controller.bench_mode == BenchMode::VerilogHw {
+        Some(app.verilog_editor.read(cx).cursor_position().line + 1)
+    } else {
+        None
+    };
+
+    let snapshot = build_paint_snapshot(app, ui_state.read(cx), active_verilog_line, now);
     let (
         bounds_cell,
         canvas_focus,
@@ -1771,7 +2653,7 @@ pub fn render(
         .min_h_0()
         .overflow_hidden()
         .cursor(canvas_cursor)
-        .bg(rgb(theme::BG_CANVAS))
+        .bg(rgb(theme::MASK_DEEP))
         .track_focus(&canvas_focus)
         // Left mouse down: Pin wiring, Wire select/double-click delete, Node select/drag,
         // Shift+drag box-select, Space+drag / empty-canvas pan
@@ -1783,7 +2665,6 @@ pub fn render(
                 let vp = app.controller.viewport;
                 let space_pan = ui_down.read(cx).space_held;
 
-                // Space+Left-Drag always pans cleanly from anywhere on the board
                 if space_pan {
                     ui_down.update(cx, |s, _| {
                         s.drag_mode = DragMode::Panning {
@@ -1797,8 +2678,7 @@ pub fn render(
                     return;
                 }
 
-                // 1. Pin hit has top priority (supports BOTH drag-to-wire AND click-to-wire!)
-                //    Structure is read-only when the board follows Verilog (`board_is_editable`).
+                // 1. Pin hit has top priority (drag-to-wire AND click-to-wire)
                 let editable = app.controller.board_is_editable();
                 if let Some(pin_id) = hit_test_pin(
                     app.controller.board_graph(),
@@ -1817,7 +2697,6 @@ pub fn render(
                             app.controller.wiring_from_pin = None;
                             ui_down.update(cx, |s, _| s.drag_mode = DragMode::None);
                         } else {
-                            // Same node or duplicate: restart drag-wiring from clicked pin
                             app.controller.wiring_from_pin = Some(pin_id);
                             ui_down.update(cx, |s, _| {
                                 s.drag_mode = DragMode::Wiring {
@@ -1903,7 +2782,7 @@ pub fn render(
                     return;
                 }
 
-                // 4. Wire hit: select wire, or double-click wire to delete immediately!
+                // 4. Wire hit: select wire, or double-click wire to delete immediately
                 if let Some(wire_id) = hit_test_wire(
                     app.controller.board_graph(),
                     ev.position,
@@ -1931,7 +2810,7 @@ pub fn render(
                     return;
                 }
 
-                // 5. Empty canvas: Shift+drag starts Box-Selection Marquee; plain drag pans!
+                // 5. Empty canvas: Shift+drag starts Box-Selection Marquee; plain drag pans
                 app.controller.selected_node = None;
                 ui_down.update(cx, |s, _| {
                     s.selected_wire = None;
@@ -2075,7 +2954,6 @@ pub fn render(
                         .sqrt();
                         if editable && (moved || dist > DRAG_THRESHOLD_PX) {
                             if !moved {
-                                // Capture ONE single undo snapshot for the entire drag gesture!
                                 app.controller.begin_drag_snapshot();
                             }
                             for (nid, grab_offset) in &nodes {
@@ -2176,10 +3054,10 @@ pub fn render(
                 cx.notify();
             }
         }))
-        // Mouse up (Left): finish drag-wiring, toggle INPUT switch on clean click, or finish box-select
+        // Mouse up (Left): finish drag-wiring, toggle INPUT switch, or jump to Verilog source line
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(move |app, ev: &MouseUpEvent, _window, cx| {
+            cx.listener(move |app, ev: &MouseUpEvent, window, cx| {
                 let bounds = ui_up.read(cx).canvas_bounds.get();
                 let drag = ui_up.update(cx, |s, _| {
                     std::mem::replace(&mut s.drag_mode, DragMode::None)
@@ -2199,11 +3077,9 @@ pub fn render(
                             {
                                 app.controller.connect_pins(from, target);
                             }
-                            // Releasing drag-to-wire always clears wiring cleanly (never stuck!)
                             app.controller.wiring_from_pin = None;
                             cx.notify();
                         }
-                        // If !dragged: keep `wiring_from_pin = Some(from)` active for click-to-wire!
                     }
                     DragMode::DraggingNodes {
                         primary_node,
@@ -2219,6 +3095,19 @@ pub fn render(
                         });
                         if is_input {
                             app.controller.toggle_input_pin(primary_node);
+                            cx.notify();
+                        } else if app.controller.bench_mode == BenchMode::VerilogHw
+                            && let Some(&(start_line, _)) = app
+                                .controller
+                                .synth_layout
+                                .as_ref()
+                                .and_then(|sl| sl.node_lines.get(&primary_node))
+                        {
+                            // Bidirectional link: clicking a synthesized gate jumps the Verilog editor to its source line
+                            let target_pos = Position::new(start_line.saturating_sub(1), 0);
+                            app.verilog_editor.update(cx, |ed, cx| {
+                                ed.set_cursor_position(target_pos, window, cx);
+                            });
                             cx.notify();
                         }
                     }
@@ -2236,7 +3125,7 @@ pub fn render(
                 cx.notify();
             }),
         )
-        // Pointer released outside canvas bounds: guarantee drags NEVER get stuck!
+        // Pointer released outside canvas bounds: guarantee drags NEVER get stuck
         .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(move |app, _ev: &MouseUpEvent, _window, cx| {
@@ -2326,7 +3215,6 @@ pub fn render(
                 }
                 "space" if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control => {
                     ui_key_down.update(cx, |s, _| s.space_held = true);
-                    // Suppress repeated clock ticks while holding Space to pan
                     if ev.is_held || !app.controller.is_waveform_unlocked() {
                         cx.stop_propagation();
                     }
@@ -2353,7 +3241,7 @@ pub fn render(
             .size_full(),
         );
 
-    // Outer wrapper captures Dock-to-Canvas drag move & drop seamlessly across both dock and canvas!
+    // Outer wrapper captures Parts-Bay-to-Canvas drag move & drop seamlessly
     let ui_dock_move = ui_state.clone();
     let ui_dock_up = ui_state.clone();
     let ui_dock_up_out = ui_state.clone();
@@ -2365,7 +3253,7 @@ pub fn render(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(rgb(theme::BG_CANVAS))
+        .bg(rgb(theme::MASK_DEEP))
         .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _window, cx| {
             if let Some(drag) = app.dock_drag.as_mut() {
                 if ev.pressed_button == Some(MouseButton::Left) {
@@ -2404,7 +3292,6 @@ pub fn render(
                 let (node_size, _) = default_geometry_for_kind(&drag.kind, &lib);
 
                 if drag.is_dragging {
-                    // Drop onto board if inside canvas and not dragged back onto the dock tray
                     if canvas_bounds.contains(&ev.position) && !dock_bounds.contains(&ev.position) {
                         let drop_pos = drop_world_pos_for_cursor(
                             ev.position,
@@ -2415,9 +3302,7 @@ pub fn render(
                         app.controller.place_component_at(drag.kind, drop_pos);
                     }
                 } else {
-                    // Clean quick click without dragging places neatly near canvas center
-                    let pos =
-                        next_placement_world_pos(app.controller.viewport, canvas_bounds, seq);
+                    let pos = next_placement_world_pos(app.controller.viewport, canvas_bounds, seq);
                     app.controller.place_component_at(drag.kind, pos);
                 }
                 cx.notify();
@@ -2440,6 +3325,7 @@ pub fn render(
         .child(interactive_canvas)
         .child(render_floating_controls(app, ui_state, cx))
         .children(render_wiring_chip(app, cx))
+        .children(render_synth_hazard_overlay(app))
         .when(hover_readout.is_some(), |root| {
             root.children(render_hover_pill(hover_readout))
         })
@@ -2468,7 +3354,6 @@ mod tests {
         assert!((back.x - world.x).abs() < 1e-3);
         assert!((back.y - world.y).abs() < 1e-3);
 
-        // Zooming around `screen` must keep `world` anchored at the same screen coordinate
         let zoomed = zoom_around_cursor(vp, screen, origin, 1.5);
         let after = world_to_screen(world, zoomed, origin);
         assert!((after.x.as_f32() - screen.x.as_f32()).abs() < 1e-2);
@@ -2484,7 +3369,6 @@ mod tests {
             zoom: 1.0,
         };
 
-        // 1. Plain two-finger trackpad pixel scroll pans smoothly without altering zoom
         let panned = apply_scroll_event(
             vp,
             ScrollDelta::Pixels(point(px(14.0), px(-9.0))),
@@ -2496,7 +3380,6 @@ mod tests {
         assert!((panned.pan.x - 24.0).abs() < 1e-4);
         assert!((panned.pan.y - 11.0).abs() < 1e-4);
 
-        // 2. Cmd/Ctrl + pixel scroll applies smooth clamped logarithmic zoom (never explodes!)
         let world_anchor = screen_to_world(cursor, vp, origin);
         let cmd_zoom = apply_scroll_event(
             vp,
@@ -2510,11 +3393,9 @@ mod tests {
         assert!((after_cmd.x.as_f32() - cursor.x.as_f32()).abs() < 1e-2);
         assert!((after_cmd.y.as_f32() - cursor.y.as_f32()).abs() < 1e-2);
 
-        // 3. Mouse wheel discrete lines zooms smoothly by 1.12^lines clamped to [-4, 4]
         let wheel = apply_scroll_event(vp, ScrollDelta::Lines(point(0.0, 2.0)), cursor, origin, false);
         assert!((wheel.zoom - 1.12_f32.powi(2)).abs() < 1e-4);
 
-        // 4. Native trackpad pinch clamps extreme deltas safely and anchors cursor
         let pinched = apply_pinch_zoom(vp, 0.15, cursor, origin);
         assert!((pinched.zoom - 1.15).abs() < 1e-4);
         let extreme_pinch = apply_pinch_zoom(vp, 10.0, cursor, origin);
@@ -2536,6 +3417,27 @@ mod tests {
         for seg in back.windows(2) {
             assert!((seg[0].x - seg[1].x).abs() < 1e-3 || (seg[0].y - seg[1].y).abs() < 1e-3);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn chamfered_copper_trace_inserts_45_degree_corners() {
+        let pts = vec![
+            point(px(0.0), px(0.0)),
+            point(px(100.0), px(0.0)),
+            point(px(100.0), px(100.0)),
+        ];
+        let chamfered = build_chamfered_points(&pts, 8.0);
+        assert_eq!(chamfered.len(), 4);
+        assert_eq!(chamfered[1], point(px(92.0), px(0.0)));
+        assert_eq!(chamfered[2], point(px(100.0), px(8.0)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn drafting_column_labels_cover_single_multi_and_negative_indices() {
+        assert_eq!(drafting_col_label(0), "A");
+        assert_eq!(drafting_col_label(25), "Z");
+        assert_eq!(drafting_col_label(26), "AA");
+        assert_eq!(drafting_col_label(-1), "-A");
     }
 
     #[::core::prelude::v1::test]
@@ -2591,8 +3493,6 @@ mod tests {
         assert_eq!(hit_test_node(&graph, Vec2::new(140.0, 120.0)), Some(n0));
         assert_eq!(hit_test_node(&graph, Vec2::new(10.0, 10.0)), None);
 
-        // Wire route starts at (180, 124) -> mid_x=224 -> (224, 180) -> (260, 180)
-        // Clicking near the vertical segment at (224, 152) must hit `wire_id`
         let on_wire = world_to_screen(Vec2::new(227.0, 152.0), vp, origin);
         assert_eq!(
             hit_test_wire(&graph, on_wire, vp, origin, WIRE_HIT_THRESHOLD_PX),
@@ -2604,7 +3504,6 @@ mod tests {
             None
         );
 
-        // Box selection covering both nodes selects both
         let boxed = nodes_in_world_rect(&graph, Vec2::new(90.0, 90.0), Vec2::new(340.0, 220.0));
         assert!(boxed.contains(&n0));
         assert!(boxed.contains(&n1));
@@ -2623,7 +3522,6 @@ mod tests {
             origin,
             Vec2::new(80.0, 48.0),
         );
-        // World cursor = (240, 160), centered top-left = (200, 136), snapped to 16 = (208, 144) or (192, 128)
         assert_eq!(drop_pos.x % GRID_SIZE, 0.0);
         assert_eq!(drop_pos.y % GRID_SIZE, 0.0);
         assert!((drop_pos.x - 200.0).abs() <= GRID_SIZE * 0.5 + 1e-3);
@@ -2654,7 +3552,6 @@ mod tests {
         assert_eq!(node_hud.value_text, "0");
         assert_eq!(node_hud.state_label, "LOW");
 
-        // Place a NAND via drag-and-drop API and connect a wire from `in_node` to NAND.a
         let nand = ctrl.place_component_at(
             SchematicNodeKind::Primitive(CellKind::Nand),
             Vec2::new(208.0, 112.0),
@@ -2672,7 +3569,6 @@ mod tests {
             )
             .expect("wire connected");
 
-        // Toggling input updates live pin and wire readouts to HIGH
         ctrl.toggle_input_pin(in_node);
         let pin = PinId {
             node: in_node,

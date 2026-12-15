@@ -17,13 +17,14 @@
 
 use crate::app::BitLevelApp;
 use crate::controller::EditorTab;
+use crate::materials::{self, Elevation};
 use crate::theme;
 use bitlevel_asm::{
     bitpio_firmware, disassemble_bl16_word, format_bitpio_instruction, format_bl16_instruction,
 };
 use bitlevel_core::{Bl16Instruction, CellKind, LogicBit, PortDir, ProtocolKind};
 use bitlevel_sim::{analyze_timing, BitPioMachine, Bl16Cpu, CpuMode, PioPinBus, TimingConfig};
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::RefCell;
@@ -132,41 +133,32 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
-    let mono = cx.theme().mono_font_family.clone();
+    let mono: SharedString = theme::FONT_MONO.into();
     let (active_tab, ui) =
         sync_and_read_inspector_state(app.controller.active_tab, app.controller.bl16_cpu.as_ref());
 
-    let close_btn = div()
-        .id("insp-close-btn")
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .size(px(22.0))
-        .rounded_sm()
-        .cursor(CursorStyle::Arrow)
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(theme::TEXT_MUTED))
-        .hover(|s| {
-            s.bg(rgb(theme::BG_HOVER))
-                .text_color(rgb(theme::TEXT_PRIMARY))
-        })
+    let close_btn = theme::icon_toggle_btn("insp-close-btn", "×", false)
+        .size(px(24.0))
+        .min_w(px(24.0))
         .on_click(cx.listener(|app, _, _, cx| {
             app.active_popout = None;
             app.show_inspector_dock = false;
             cx.notify();
-        }))
-        .child("×");
+        }));
 
     let header = div()
         .h_flex()
         .items_center()
         .justify_between()
-        .h(px(34.0))
+        .h(px(36.0))
         .px_3()
-        .bg(rgb(theme::BG_CHROME))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(theme::STEEL_700), 0.0),
+            linear_color_stop(rgb(theme::STEEL_800), 1.0),
+        ))
         .border_b_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
                 .h_flex()
@@ -174,15 +166,17 @@ pub fn render(
                 .gap_2()
                 .child(
                     div()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(rgb(theme::ACCENT_AMBER)),
+                        .w(px(4.0))
+                        .h(px(14.0))
+                        .rounded(px(1.0))
+                        .bg(rgb(theme::AMBER)),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .font_family(theme::FONT_DISPLAY)
+                        .text_size(px(theme::T15))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::INK))
                         .child("HARDWARE INSPECTOR"),
                 ),
         )
@@ -194,9 +188,9 @@ pub fn render(
                 .child(
                     div()
                         .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(format!("Lvl {}", app.controller.active_level_id)),
+                        .text_size(px(theme::T11))
+                        .text_color(rgb(theme::INK_3))
+                        .child(format!("LVL {}", app.controller.active_level_id)),
                 )
                 .child(close_btn),
         );
@@ -209,13 +203,12 @@ pub fn render(
         InspectorTab::NetlistMetrics => render_netlist_metrics_view(app, &mono),
     };
 
-    div()
+    materials::panel(Elevation::Raised)
         .v_flex()
         .size_full()
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(rgb(theme::BG_CHROME))
         .child(header)
         .child(mode_tabs)
         .child(
@@ -226,7 +219,7 @@ pub fn render(
                 .min_w_0()
                 .min_h_0()
                 .overflow_y_scroll()
-                .bg(rgb(theme::BG_RECESSED))
+                .bg(rgb(theme::STEEL_900))
                 .p_2()
                 .gap_2()
                 .child(body),
@@ -1606,15 +1599,17 @@ fn pio_shift_reg_row(
         .child(
             div()
                 .w_full()
-                .h(px(5.0))
-                .rounded_full()
-                .bg(rgb(theme::BG_VOID))
+                .h(px(6.0))
+                .rounded(px(2.0))
+                .bg(rgb(theme::STEEL_950))
+                .border_1()
+                .border_color(rgb(theme::STEEL_500))
                 .overflow_hidden()
                 .child(
                     div()
                         .h_full()
                         .w(relative(clamped))
-                        .rounded_full()
+                        .rounded(px(1.0))
                         .bg(rgb(accent)),
                 ),
         )
@@ -1798,19 +1793,20 @@ fn led_dot_interactive(
         }))
         .child(
             div()
-                .size(px(8.0))
-                .rounded_full()
+                .w(px(14.0))
+                .h(px(6.0))
+                .rounded(px(1.5))
                 .bg(dot_col)
-                .when(high, |d| d.border_1().border_color(rgb(theme::TEXT_PRIMARY))),
+                .when(high, |d| d.border_1().border_color(rgb(theme::SILK))),
         )
         .child(
             div()
                 .font_family(mono.clone())
-                .text_xs()
+                .text_size(px(theme::T11))
                 .text_color(if high {
-                    rgb(theme::TEXT_PRIMARY)
+                    rgb(theme::INK)
                 } else {
-                    rgb(theme::TEXT_MUTED)
+                    rgb(theme::INK_3)
                 })
                 .child(format!("{bit}")),
         )
@@ -1866,19 +1862,20 @@ fn pin_led_row(
                 })
                 .child(
                     div()
-                        .size(px(8.0))
-                        .rounded_full()
+                        .w(px(14.0))
+                        .h(px(6.0))
+                        .rounded(px(1.5))
                         .bg(dot_col)
-                        .when(high, |d| d.border_1().border_color(rgb(theme::TEXT_PRIMARY))),
+                        .when(high, |d| d.border_1().border_color(rgb(theme::SILK))),
                 )
                 .child(
                     div()
                         .font_family(mono.clone())
-                        .text_xs()
+                        .text_size(px(theme::T11))
                         .text_color(if high {
-                            rgb(theme::TEXT_PRIMARY)
+                            rgb(theme::INK)
                         } else {
-                            rgb(theme::TEXT_MUTED)
+                            rgb(theme::INK_3)
                         })
                         .child(state_char),
                 )

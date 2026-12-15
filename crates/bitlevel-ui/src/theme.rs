@@ -1,16 +1,18 @@
-//! BitLevel **"Anodized Silicon Bench"** visual identity and compact GPUI styling helpers.
+//! BitLevel **"Solder-Mask Flight Bench"** visual identity, palette tokens, and GPUI styling helpers.
 //!
-//! Original hardware-workbench aesthetic:
-//! - Warm-neutral matte graphite PCB (`#16181B`) and recessed gunmetal bench (`#111316`)
-//! - Anodized aluminum floating chrome (`#1D2025`) with subtle 1px metallic rims
-//! - Single locked primary accent: Signal Amber-Copper (`#E89B2D`)
-//! - Phosphor Lime-Mint (`#3EE67B`) strictly for active Logic `1`, passing LEDs, and Verify CTA
+//! Hardware-workbench aesthetic:
+//! - Green-black solder-mask PCB (`#0A1310` / `#0E1A15`) with etched copper traces and silkscreen ink
+//! - Gunmetal avionics test rig (`#181B1F` / `#20242A`) with directional top-left lighting & specular rims
+//! - Single locked primary action accent: Signal Amber (`#F2A33A`)
+//! - Phosphor Lime-Mint (`#3EE67B`) for active Logic `1`, passing checks, and lit green annunciators
 //! - Vermilion (`#F25C54`) for `X`/errors, Quartz Ice (`#7EB8DA`) for `Z`, Gold (`#D4A955`) for IC leads
-//! - Native desktop arrow cursors (`CursorStyle::Arrow`), crisp pressed states, zero nested card clutter.
+//! - Bundled `Barlow Condensed` display face & `JetBrains Mono` telemetry face (`>= 11px` floor).
 
+use crate::materials::{self, Elevation};
 use bitlevel_core::{LogicBit, LogicVec, Medal, Severity, TierId};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::*;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -158,6 +160,42 @@ pub fn register_fonts(cx: &mut App) {
     let _ = crate::fonts::register(cx);
 }
 
+/// True when `BITLEVEL_REDUCE_MOTION=1` is set in the environment; animations snap immediately.
+pub fn reduce_motion() -> bool {
+    static REDUCE: OnceLock<bool> = OnceLock::new();
+    *REDUCE.get_or_init(|| {
+        std::env::var("BITLEVEL_REDUCE_MOTION")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// Construct a GPUI [`Font`] using the bundled `Barlow Condensed` display face with macOS fallback.
+pub fn display_font(weight: FontWeight) -> Font {
+    Font {
+        family: FONT_DISPLAY.into(),
+        features: FontFeatures::default(),
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            FONT_DISPLAY_FALLBACK.to_string(),
+        ])),
+        weight,
+        style: FontStyle::Normal,
+    }
+}
+
+/// Construct a GPUI [`Font`] using the bundled `JetBrains Mono` face with fallback.
+pub fn mono_font(weight: FontWeight) -> Font {
+    Font {
+        family: FONT_MONO.into(),
+        features: FontFeatures::default(),
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            FONT_MONO_FALLBACK.to_string(),
+        ])),
+        weight,
+        style: FontStyle::Normal,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Domain Color Mappers
 // ---------------------------------------------------------------------------
@@ -228,39 +266,22 @@ pub fn rgba_hex(hex: u32, alpha: f32) -> Rgba {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Hardware-Bench Surface & Control Constructors
+// Flight Bench Surface & Control Constructors (delegating to `materials.rs`)
 // ---------------------------------------------------------------------------
 
-/// Translucent anodized aluminum floating tray for docks, tool pills, and pop-outs.
+/// Elevated floating gunmetal chassis for pop-outs, readouts, and tool palettes.
 pub fn floating_tray() -> Div {
-    div()
-        .bg(rgba(CHROME_GLASS_RGBA))
-        .border_1()
-        .border_color(rgb(BORDER_RIM))
-        .rounded_md()
-        .text_color(rgb(TEXT_PRIMARY))
+    materials::panel(Elevation::Floating)
 }
 
-/// Styled panel background container with single-owner hairline border.
+/// Styled steel panel background container with hairline border.
 pub fn panel_bg() -> Div {
-    div()
-        .bg(rgb(BG_PANEL))
-        .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
-        .text_color(rgb(TEXT_PRIMARY))
+    materials::panel(Elevation::Flush)
 }
 
-/// Elevated hardware container with crisp 1px anodized border.
+/// Raised steel hardware card with directional top specular rim and drop shadow.
 pub fn card() -> Div {
-    div()
-        .v_flex()
-        .gap_2()
-        .p_3()
-        .rounded_md()
-        .bg(rgb(BG_SURFACE))
-        .border_1()
-        .border_color(rgb(BORDER_DEFAULT))
-        .text_color(rgb(TEXT_PRIMARY))
+    materials::panel(Elevation::Raised).v_flex().gap_2().p_3()
 }
 
 /// Restrained status badge for short states, counts, or classifications.
@@ -272,12 +293,13 @@ pub fn badge(label: impl Into<SharedString>, accent: Rgba) -> Div {
         .whitespace_nowrap()
         .px_2()
         .py_0p5()
-        .rounded_sm()
-        .bg(rgb(BG_RECESSED))
+        .rounded(px(2.0))
+        .bg(rgb(STEEL_900))
         .border_1()
         .border_color(accent)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
+        .font_family(FONT_MONO)
+        .text_size(px(T11))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(accent)
         .child(label.into())
 }
@@ -292,11 +314,12 @@ pub fn icon_pill(label: impl Into<SharedString>, bg_hex: u32, fg_hex: u32) -> Di
         .whitespace_nowrap()
         .px_2()
         .py_0p5()
-        .rounded_sm()
+        .rounded(px(2.0))
         .bg(rgb(bg_hex))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
-        .text_xs()
+        .border_color(rgb(STEEL_500))
+        .font_family(FONT_MONO)
+        .text_size(px(T11))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(fg_hex))
         .child(label.into())
@@ -305,25 +328,25 @@ pub fn icon_pill(label: impl Into<SharedString>, bg_hex: u32, fg_hex: u32) -> Di
 /// Subtle monospace keyboard shortcut cap (e.g., `⌘⏎`, `Space`).
 pub fn kbd_cap(shortcut: impl Into<SharedString>, on_accent: bool) -> Div {
     let (bg_col, border_col, fg_col) = if on_accent {
-        (rgba_hex(BG_VOID, 0.25), rgba_hex(BG_VOID, 0.35), rgb(TEXT_INVERSE))
+        (rgba_hex(STEEL_950, 0.24), rgba_hex(STEEL_950, 0.38), rgb(STEEL_950))
     } else {
-        (rgb(BG_RECESSED), rgb(BORDER_SUBTLE), rgb(TEXT_MUTED))
+        (rgb(STEEL_900), rgb(STEEL_500), rgb(INK_3))
     };
 
     div()
         .px_1()
         .py(px(1.0))
-        .rounded(px(3.0))
+        .rounded(px(2.0))
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
         .font_family(FONT_MONO)
-        .text_size(px(10.0))
+        .text_size(px(T11))
         .text_color(fg_col)
         .child(shortcut.into())
 }
 
-/// Tactile minimal 28px top-bar / workbench button (native arrow cursor, crisp active press).
+/// Tactile gunmetal 28px top-bar / workbench plate button.
 pub fn top_bar_btn(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -331,16 +354,20 @@ pub fn top_bar_btn(
 ) -> Stateful<Div> {
     let (bg_col, border_col, text_col, weight) = if active {
         (
-            rgb(BG_ACTIVE),
-            rgb(ACCENT_AMBER),
-            rgb(TEXT_PRIMARY),
+            rgb(STEEL_900).into(),
+            rgb(AMBER),
+            rgb(INK),
             FontWeight::SEMIBOLD,
         )
     } else {
         (
-            rgba(0x00000000),
-            rgba(0x00000000),
-            rgb(TEXT_SECONDARY),
+            linear_gradient(
+                180.0,
+                linear_color_stop(rgb(STEEL_700), 0.0),
+                linear_color_stop(rgb(STEEL_800), 1.0),
+            ),
+            rgb(STEEL_500),
+            rgb(INK_2),
             FontWeight::MEDIUM,
         )
     };
@@ -353,39 +380,53 @@ pub fn top_bar_btn(
         .gap_1()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .h(px(26.0))
+        .h(px(28.0))
         .px_2()
-        .rounded_sm()
+        .rounded(px(3.0))
         .cursor(CursorStyle::Arrow)
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
-        .text_xs()
+        .font_family(FONT_MONO)
+        .text_size(px(T11))
         .font_weight(weight)
         .text_color(text_col)
+        .shadow(if active {
+            materials::elevation_shadows(Elevation::Recessed)
+        } else {
+            materials::elevation_shadows(Elevation::Flush)
+        })
         .hover(move |s| {
             if active {
-                s.bg(rgb(BG_ACTIVE))
+                s.bg(rgb(STEEL_900))
             } else {
-                s.bg(rgb(BG_HOVER))
-                    .border_color(rgb(BORDER_DEFAULT))
-                    .text_color(rgb(TEXT_PRIMARY))
+                s.bg(rgb(STEEL_600))
+                    .border_color(rgb(STEEL_RIM_HI))
+                    .text_color(rgb(INK))
             }
         })
-        .active(|s| s.bg(rgb(BG_ACTIVE)).border_color(rgb(BORDER_STRONG)))
+        .active(|s| s.bg(rgb(STEEL_900)).border_color(rgb(STEEL_500)))
         .child(label.into())
 }
 
-/// Compact square/pill icon toggle button (`26px` height) for pop-out triggers and transport icons.
+/// Compact square/plate icon toggle button (`28px` height) for pop-out triggers and transport icons.
 pub fn icon_toggle_btn(
     id: impl Into<ElementId>,
     glyph: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
     let (bg_col, border_col, text_col) = if selected {
-        (rgb(BG_ACTIVE), rgb(ACCENT_AMBER), rgb(ACCENT_AMBER))
+        (rgb(STEEL_900).into(), rgb(AMBER), rgb(AMBER))
     } else {
-        (rgb(BG_SURFACE), rgb(BORDER_SUBTLE), rgb(TEXT_SECONDARY))
+        (
+            linear_gradient(
+                180.0,
+                linear_color_stop(rgb(STEEL_700), 0.0),
+                linear_color_stop(rgb(STEEL_800), 1.0),
+            ),
+            rgb(STEEL_500),
+            rgb(INK_2),
+        )
     };
 
     div()
@@ -395,39 +436,61 @@ pub fn icon_toggle_btn(
         .justify_center()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .min_w(px(26.0))
-        .h(px(26.0))
+        .min_w(px(28.0))
+        .h(px(28.0))
         .px_1p5()
-        .rounded_sm()
+        .rounded(px(3.0))
         .cursor(CursorStyle::Arrow)
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
-        .text_xs()
+        .font_family(FONT_MONO)
+        .text_size(px(T11))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(text_col)
+        .shadow(if selected {
+            materials::elevation_shadows(Elevation::Recessed)
+        } else {
+            materials::elevation_shadows(Elevation::Flush)
+        })
         .hover(move |s| {
             if selected {
-                s.bg(rgb(BG_ACTIVE))
+                s.bg(rgb(STEEL_900))
             } else {
-                s.bg(rgb(BG_HOVER))
-                    .border_color(rgb(BORDER_RIM))
-                    .text_color(rgb(TEXT_PRIMARY))
+                s.bg(rgb(STEEL_600))
+                    .border_color(rgb(STEEL_RIM_HI))
+                    .text_color(rgb(INK))
             }
         })
-        .active(|s| s.bg(rgb(BG_ACTIVE)).border_color(rgb(BORDER_STRONG)))
+        .active(|s| s.bg(rgb(STEEL_900)).border_color(rgb(STEEL_500)))
         .child(glyph.into())
 }
 
-/// Interactive native-desktop action button (primary accent fill or restrained anodized fill).
+/// Interactive native-desktop action button (primary accent gradient or beveled gunmetal steel).
 pub fn action_btn(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     accent: Option<u32>,
 ) -> Stateful<Div> {
     let (bg_col, border_col, text_col) = match accent {
-        Some(col) => (rgb(col), rgb(col), rgb(TEXT_INVERSE)),
-        None => (rgb(BG_ELEVATED), rgb(BORDER_DEFAULT), rgb(TEXT_PRIMARY)),
+        Some(col) => (
+            linear_gradient(
+                180.0,
+                linear_color_stop(rgb(col), 0.0),
+                linear_color_stop(rgba_hex(col, 0.84), 1.0),
+            ),
+            rgb(col),
+            rgb(STEEL_950),
+        ),
+        None => (
+            linear_gradient(
+                180.0,
+                linear_color_stop(rgb(STEEL_700), 0.0),
+                linear_color_stop(rgb(STEEL_800), 1.0),
+            ),
+            rgb(STEEL_500),
+            rgb(INK),
+        ),
     };
 
     div()
@@ -438,28 +501,30 @@ pub fn action_btn(
         .gap_1p5()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .h(px(26.0))
+        .h(px(28.0))
         .px_2p5()
-        .rounded_sm()
+        .rounded(px(3.0))
         .cursor(CursorStyle::Arrow)
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
+        .font_family(FONT_MONO)
+        .text_size(px(T11))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(text_col)
+        .shadow(materials::elevation_shadows(Elevation::Flush))
         .hover(move |s| {
             if accent.is_some() {
                 s.opacity(0.92)
             } else {
-                s.bg(rgb(BG_HOVER)).border_color(rgb(BORDER_STRONG))
+                s.bg(rgb(STEEL_600)).border_color(rgb(STEEL_RIM_HI))
             }
         })
         .active(move |s| {
             if accent.is_some() {
                 s.opacity(0.80)
             } else {
-                s.bg(rgb(BG_ACTIVE)).border_color(rgb(BORDER_STRONG))
+                s.bg(rgb(STEEL_900)).border_color(rgb(STEEL_500))
             }
         })
         .child(label.into())
@@ -474,20 +539,25 @@ pub fn ghost_btn(
     top_bar_btn(id, label, selected)
 }
 
-/// Consistent hairline section header bar for drawers and pop-out sheets.
+/// Consistent engraved steel section header bar for drawers and pop-out sheets.
 pub fn section_header(title: impl Into<SharedString>) -> Div {
     div()
         .h_flex()
         .items_center()
         .justify_between()
-        .h(px(32.0))
+        .h(px(34.0))
         .px_3()
-        .bg(rgb(BG_TOOLBAR))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(STEEL_700), 0.0),
+            linear_color_stop(rgb(STEEL_800), 1.0),
+        ))
         .border_b_1()
-        .border_color(rgb(BORDER_SUBTLE))
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT_SECONDARY))
+        .border_color(rgb(STEEL_500))
+        .font_family(FONT_DISPLAY)
+        .text_size(px(T15))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(INK_2))
         .child(title.into())
 }
 

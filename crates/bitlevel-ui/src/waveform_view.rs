@@ -6,6 +6,7 @@
 //! `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
 
 use crate::app::BitLevelApp;
+use crate::materials::{self, Elevation};
 use crate::theme;
 use bitlevel_core::{
     LogicBit, LogicVec, ProtocolFrame, ProtocolKind, SignalRadix, WaveformSignal, WaveformTrace,
@@ -16,25 +17,25 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
-// Oscilloscope Visual Constants & Layout Metrics ("Anodized Silicon Bench")
+// Oscilloscope Visual Constants & Layout Metrics ("Solder-Mask Flight Bench")
 // ---------------------------------------------------------------------------
 
-const SCOPE_BG: u32 = theme::BG_RECESSED;
-const SCOPE_ROW_ALT: u32 = theme::BG_CANVAS;
-const RULER_BG: u32 = theme::BG_VOID;
-const GRID_MINOR: u32 = theme::GRID_MINOR;
-const GRID_MAJOR: u32 = theme::GRID_MAJOR;
-const PROTO_LANE_BG: u32 = 0x13161A;
-const ROW_DIVIDER: u32 = 0x20242B;
-const GUTTER_ROW_ALT: u32 = 0x1E2127;
+const SCOPE_BG: u32 = theme::MASK_DEEP;
+const SCOPE_ROW_ALT: u32 = theme::MASK;
+const RULER_BG: u32 = theme::STEEL_950;
+const GRID_MINOR: u32 = theme::MASK_HAIR;
+const GRID_MAJOR: u32 = theme::MASK_HAIR_MAJOR;
+const PROTO_LANE_BG: u32 = 0x101C17;
+const ROW_DIVIDER: u32 = theme::STEEL_500;
+const GUTTER_ROW_ALT: u32 = theme::STEEL_900;
 
-const SIG_ZERO_HEX: u32 = theme::SIG_LOW;
-const SIG_ONE_HEX: u32 = theme::SIG_HIGH;
+const SIG_ZERO_HEX: u32 = theme::SIG_ZERO;
+const SIG_ONE_HEX: u32 = theme::SIG_ONE;
 const SIG_X_HEX: u32 = theme::SIG_X;
 const SIG_Z_HEX: u32 = theme::SIG_Z;
-const SIG_BUS_HEX: u32 = theme::ACCENT_AMBER;
-const SCRUB_CURSOR_HEX: u32 = theme::ACCENT_AMBER;
-const PROTO_COPPER_HEX: u32 = 0xE07A5F;
+const SIG_BUS_HEX: u32 = theme::SIG_BUS;
+const SCRUB_CURSOR_HEX: u32 = theme::AMBER;
+const PROTO_COPPER_HEX: u32 = theme::COPPER;
 const PROTO_MINT_HEX: u32 = 0x52D1B8;
 
 const TOOLBAR_H: f32 = 30.0;
@@ -214,13 +215,7 @@ fn rgba_with_alpha(hex: u32, alpha: f32) -> Rgba {
 }
 
 fn mono_font(weight: FontWeight) -> Font {
-    Font {
-        family: "Menlo".into(),
-        features: FontFeatures::default(),
-        fallbacks: None,
-        weight,
-        style: FontStyle::Normal,
-    }
+    theme::mono_font(weight)
 }
 
 fn paint_text(
@@ -236,6 +231,7 @@ fn paint_text(
     if s.is_empty() {
         return;
     }
+    let clamped = font_size.max(theme::T11);
     let run = TextRun {
         len: s.len(),
         font: mono_font(weight),
@@ -246,8 +242,8 @@ fn paint_text(
     };
     let line = window
         .text_system()
-        .shape_line(s, px(font_size), &[run], None);
-    let _ = line.paint(origin, px(font_size * 1.25), TextAlign::Left, None, window, cx);
+        .shape_line(s, px(clamped), &[run], None);
+    let _ = line.paint(origin, px(clamped * 1.25), TextAlign::Left, None, window, cx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,6 +261,7 @@ fn paint_centered_clipped_text(
     if raw.is_empty() || max_width < 14.0 {
         return;
     }
+    let font_size = font_size.max(theme::T11);
     // Truncate neatly if text exceeds segment width
     let char_w = font_size * 0.62;
     let max_chars = ((max_width - 6.0) / char_w).floor().max(0.0) as usize;
@@ -780,13 +777,17 @@ fn render_oscilloscope_toolbar(
         .items_center()
         .justify_between()
         .gap_2()
-        .h(px(TOOLBAR_H))
+        .h(px(TOOLBAR_H + 4.0))
         .px_2p5()
         .min_w_0()
         .overflow_hidden()
-        .bg(rgb(theme::BG_CHROME))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgb(theme::STEEL_700), 0.0),
+            linear_color_stop(rgb(theme::STEEL_800), 1.0),
+        ))
         .border_b_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             // Left: Title + Cycle Counter + Scrub / Hover indicator
             div()
@@ -796,10 +797,10 @@ fn render_oscilloscope_toolbar(
                 .min_w_0()
                 .child(
                     div()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .font_family(theme::FONT_DISPLAY)
+                        .text_size(px(theme::T15))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::INK))
                         .whitespace_nowrap()
                         .child("WAVEFORM"),
                 )
@@ -807,22 +808,22 @@ fn render_oscilloscope_toolbar(
                     div()
                         .px_1p5()
                         .py(px(1.5))
-                        .rounded_sm()
-                        .bg(rgb(theme::BG_RECESSED))
+                        .rounded(px(2.0))
+                        .bg(rgb(theme::STEEL_900))
                         .border_1()
                         .border_color(rgb(if scrub_cycle.is_some() {
                             SCRUB_CURSOR_HEX
                         } else {
-                            theme::BORDER_DEFAULT
+                            theme::STEEL_500
                         }))
-                        .text_size(px(10.5))
-                        .font_family("Menlo")
+                        .text_size(px(theme::T11))
+                        .font_family(theme::FONT_MONO)
                         .font_weight(FontWeight::SEMIBOLD)
                         .whitespace_nowrap()
                         .text_color(rgb(if scrub_cycle.is_some() {
                             SCRUB_CURSOR_HEX
                         } else {
-                            theme::TEXT_PRIMARY
+                            theme::INK
                         }))
                         .child(format!("@{display_cycle}/{total_cycles}")),
                 )
@@ -841,21 +842,21 @@ fn render_oscilloscope_toolbar(
                             div()
                                 .px(px(5.0))
                                 .py(px(1.0))
-                                .rounded_sm()
-                                .bg(rgb(theme::BG_RECESSED))
-                                .text_size(px(10.0))
-                                .font_family("Menlo")
+                                .rounded(px(2.0))
+                                .bg(rgb(theme::STEEL_900))
+                                .text_size(px(theme::T11))
+                                .font_family(theme::FONT_MONO)
                                 .whitespace_nowrap()
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::INK_3))
                                 .child(format!("@{hc}"))
                         }),
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .font_family("Menlo")
+                        .text_size(px(theme::T11))
+                        .font_family(theme::FONT_MONO)
                         .whitespace_nowrap()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::INK_3))
                         .child(format!("{sig_count} ch")),
                 )
                 .children((frame_count > 0).then(|| {
@@ -998,9 +999,9 @@ fn render_signal_gutter(
         .v_flex()
         .w(px(GUTTER_W))
         .flex_shrink_0()
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::STEEL_800))
         .border_r_1()
-        .border_color(rgb(theme::BORDER_DEFAULT))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             // Ruler header cell
             div()
@@ -1011,10 +1012,11 @@ fn render_signal_gutter(
                 .px_2()
                 .bg(rgb(RULER_BG))
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .text_size(px(10.0))
+                .border_color(rgb(theme::STEEL_500))
+                .font_family(theme::FONT_MONO)
+                .text_size(px(theme::T11))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::COPPER))
                 .child("SIGNAL")
                 .child(format!("@{active_cycle}")),
         );
@@ -1029,7 +1031,7 @@ fn render_signal_gutter(
                 .px_2()
                 .bg(rgb(PROTO_LANE_BG))
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(theme::STEEL_500))
                 .child(
                     div()
                         .h_flex()
@@ -1037,15 +1039,15 @@ fn render_signal_gutter(
                         .gap(px(5.0))
                         .child(
                             div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
+                                .w(px(4.0))
+                                .h(px(12.0))
+                                .rounded(px(1.0))
                                 .bg(rgb(PROTO_MINT_HEX)),
                         )
                         .child(
                             div()
-                                .font_family("Menlo")
-                                .text_xs()
+                                .font_family(theme::FONT_DISPLAY)
+                                .text_size(px(theme::T13))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(PROTO_MINT_HEX))
                                 .child("PROTOCOL"),
@@ -1053,9 +1055,9 @@ fn render_signal_gutter(
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .font_family("Menlo")
-                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .text_size(px(theme::T11))
+                        .font_family(theme::FONT_MONO)
+                        .text_color(rgb(theme::INK_2))
                         .child(format!("{frame_count}f")),
                 ),
         );
@@ -1065,12 +1067,12 @@ fn render_signal_gutter(
         let val_opt = sig.value_at(active_cycle);
         let (val_text, val_col) = match val_opt {
             Some(v) => (format_signal_value(v, sig.radix), value_color_hex(v)),
-            None => ("—".into(), theme::TEXT_MUTED),
+            None => ("-".into(), theme::INK_3),
         };
         let row_bg = if idx % 2 == 1 {
             GUTTER_ROW_ALT
         } else {
-            theme::BG_SURFACE
+            theme::STEEL_800
         };
 
         gutter = gutter.child(
@@ -1098,21 +1100,21 @@ fn render_signal_gutter(
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_xs()
-                                .font_family("Menlo")
+                                .text_size(px(theme::T11))
+                                .font_family(theme::FONT_MONO)
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .text_color(rgb(theme::INK))
                                 .child(sig.name.clone()),
                         )
                         .children((sig.width > 1).then(|| {
                             div()
                                 .flex_shrink_0()
                                 .px_1()
-                                .rounded_sm()
-                                .bg(rgb(theme::BG_RECESSED))
-                                .text_size(px(9.0))
-                                .font_family("Menlo")
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .rounded(px(2.0))
+                                .bg(rgb(theme::STEEL_950))
+                                .text_size(px(theme::T11))
+                                .font_family(theme::FONT_MONO)
+                                .text_color(rgb(theme::INK_3))
                                 .child(format!("[{}]", sig.width))
                         })),
                 )
@@ -1121,12 +1123,12 @@ fn render_signal_gutter(
                         .flex_shrink_0()
                         .px(px(5.0))
                         .py(px(1.0))
-                        .rounded_sm()
-                        .bg(rgb(theme::BG_VOID))
+                        .rounded(px(2.0))
+                        .bg(rgb(theme::STEEL_950))
                         .border_1()
                         .border_color(rgb(val_col))
-                        .text_size(px(10.0))
-                        .font_family("Menlo")
+                        .text_size(px(theme::T11))
+                        .font_family(theme::FONT_MONO)
                         .font_weight(FontWeight::BOLD)
                         .whitespace_nowrap()
                         .text_color(rgb(val_col))
@@ -1387,14 +1389,12 @@ pub fn render(
             .into_any_element()
     };
 
-    div()
+    materials::panel(Elevation::Raised)
         .v_flex()
         .size_full()
         .min_w_0()
         .min_h_0()
-        .bg(rgb(SCOPE_BG))
-        .border_t_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .overflow_hidden()
         .child(toolbar)
         .child(body)
         .into_any_element()
