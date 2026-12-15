@@ -10,6 +10,7 @@ pub mod controller;
 pub mod external_editor;
 pub mod fonts;
 pub mod gate_shapes;
+pub mod guide_steps;
 pub mod hardware_displays;
 pub mod inspector_panel;
 pub mod lesson_panel;
@@ -50,7 +51,7 @@ fn main() -> anyhow::Result<()> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1080.0), px(700.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("BitLevel — Digital Logic, Verilog & ASIC Studio".into()),
+                    title: Some("BitLevel".into()),
                     ..Default::default()
                 }),
                 focus: true,

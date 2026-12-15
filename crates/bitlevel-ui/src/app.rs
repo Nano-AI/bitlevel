@@ -7,6 +7,7 @@
 use crate::asic_floorplan;
 use crate::campaign_map;
 use crate::coachmarks;
+use crate::guide_steps;
 use crate::code_editor;
 use crate::contraptions;
 use crate::controller::{AppScreen, BenchMode, EditorTab, GameController};
@@ -1036,6 +1037,7 @@ impl BitLevelApp {
             .overflow_hidden()
             .bg(rgb(theme::MASK_DEEP))
             .child(main_stage)
+            .children(guide_steps::render(self, window, cx))
             .children(status_toast);
 
         let board_column = div()
@@ -1049,6 +1051,7 @@ impl BitLevelApp {
         let middle_row = div()
             .relative()
             .h_flex()
+            .items_stretch() // h_flex defaults to items_center, which collapses the board column
             .flex_1()
             .min_w_0()
             .min_h_0()
