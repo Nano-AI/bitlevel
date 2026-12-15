@@ -2,6 +2,7 @@
 //! verified Reference Library ICs, Sandbox presets, and atomic player progress persistence.
 
 pub mod catalog;
+pub mod debriefs;
 pub mod fast_track;
 pub mod guides;
 pub mod missions;
@@ -23,6 +24,7 @@ pub use fast_track::{
     apply_fast_track_pass, next_tier_gate_levels, placement_trial_for_tier, sandbox_presets,
     unlocked_reference_ics, FastTrackOutcome, SandboxPreset,
 };
+pub use debriefs::objective as mission_objective;
 pub use guides::{concept_for, guided_steps, Concept, ConceptTable, GuideStep, StepCheck};
 pub use missions::{
     mission_for, ContraptionKind, LampColor, MissionBrief, PayoffStep, PortLabel, PortRole,
