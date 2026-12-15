@@ -6,7 +6,6 @@
 //! `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
 
 use crate::app::BitLevelApp;
-use crate::materials::{self, Elevation};
 use crate::theme;
 use bitlevel_core::{
     LogicBit, LogicVec, ProtocolFrame, ProtocolKind, SignalRadix, WaveformSignal, WaveformTrace,
@@ -781,13 +780,7 @@ fn render_oscilloscope_toolbar(
         .px_2p5()
         .min_w_0()
         .overflow_hidden()
-        .bg(linear_gradient(
-            180.0,
-            linear_color_stop(rgb(theme::STEEL_700), 0.0),
-            linear_color_stop(rgb(theme::STEEL_800), 1.0),
-        ))
-        .border_b_1()
-        .border_color(rgb(theme::STEEL_500))
+        .bg(rgb(theme::STEEL_800))
         .child(
             // Left: Title + Cycle Counter + Scrub / Hover indicator
             div()
@@ -797,12 +790,11 @@ fn render_oscilloscope_toolbar(
                 .min_w_0()
                 .child(
                     div()
-                        .font_family(theme::FONT_DISPLAY)
-                        .text_size(px(theme::T15))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(theme::T13))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::INK))
                         .whitespace_nowrap()
-                        .child("WAVEFORM"),
+                        .child("Waveform"),
                 )
                 .child(
                     div()
@@ -810,12 +802,6 @@ fn render_oscilloscope_toolbar(
                         .py(px(1.5))
                         .rounded(px(2.0))
                         .bg(rgb(theme::STEEL_900))
-                        .border_1()
-                        .border_color(rgb(if scrub_cycle.is_some() {
-                            SCRUB_CURSOR_HEX
-                        } else {
-                            theme::STEEL_500
-                        }))
                         .text_size(px(theme::T11))
                         .font_family(theme::FONT_MONO)
                         .font_weight(FontWeight::SEMIBOLD)
@@ -825,7 +811,7 @@ fn render_oscilloscope_toolbar(
                         } else {
                             theme::INK
                         }))
-                        .child(format!("@{display_cycle}/{total_cycles}")),
+                        .child(format!("Cycle {display_cycle} of {total_cycles}")),
                 )
                 .children(scrub_cycle.map(|_| {
                     theme::action_btn("wf-live-head", "Live", Some(SCRUB_CURSOR_HEX))
@@ -857,7 +843,10 @@ fn render_oscilloscope_toolbar(
                         .font_family(theme::FONT_MONO)
                         .whitespace_nowrap()
                         .text_color(rgb(theme::INK_3))
-                        .child(format!("{sig_count} ch")),
+                        .child(format!(
+                            "{sig_count} {}",
+                            if sig_count == 1 { "signal" } else { "signals" }
+                        )),
                 )
                 .children((frame_count > 0).then(|| {
                     theme::badge(
@@ -1016,8 +1005,8 @@ fn render_signal_gutter(
                 .font_family(theme::FONT_MONO)
                 .text_size(px(theme::T11))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme::COPPER))
-                .child("SIGNAL")
+                .text_color(rgb(theme::INK_3))
+                .child(div().font_family(".SystemUIFont").font_weight(FontWeight::MEDIUM).child("Signal"))
                 .child(format!("@{active_cycle}")),
         );
 
@@ -1046,11 +1035,10 @@ fn render_signal_gutter(
                         )
                         .child(
                             div()
-                                .font_family(theme::FONT_DISPLAY)
                                 .text_size(px(theme::T13))
-                                .font_weight(FontWeight::BOLD)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(PROTO_MINT_HEX))
-                                .child("PROTOCOL"),
+                                .child("Protocol"),
                         ),
                 )
                 .child(
@@ -1058,7 +1046,7 @@ fn render_signal_gutter(
                         .text_size(px(theme::T11))
                         .font_family(theme::FONT_MONO)
                         .text_color(rgb(theme::INK_2))
-                        .child(format!("{frame_count}f")),
+                        .child(format!("{frame_count} frames")),
                 ),
         );
     }
@@ -1084,8 +1072,6 @@ fn render_signal_gutter(
                 .gap_1()
                 .px_2()
                 .bg(rgb(row_bg))
-                .border_b_1()
-                .border_color(rgb(ROW_DIVIDER))
                 .child(
                     div()
                         .h_flex()
@@ -1124,9 +1110,7 @@ fn render_signal_gutter(
                         .px(px(5.0))
                         .py(px(1.0))
                         .rounded(px(2.0))
-                        .bg(rgb(theme::STEEL_950))
-                        .border_1()
-                        .border_color(rgb(val_col))
+                        .bg(theme::rgba_hex(val_col, 0.16))
                         .text_size(px(theme::T11))
                         .font_family(theme::FONT_MONO)
                         .font_weight(FontWeight::BOLD)
@@ -1152,16 +1136,16 @@ fn render_empty_state(cx: &mut Context<BitLevelApp>) -> impl IntoElement {
         .px_4()
         .child(
             div()
-                .text_xs()
+                .text_size(px(theme::T13))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme::TEXT_PRIMARY))
-                .child("No waveform cycles captured"),
+                .child("No cycles recorded yet"),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(theme::T13))
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Step the clock or run a 16-cycle burst to record live 4-state digital waveforms and decode UART, SPI, or I2C frames."),
+                .child("Step the clock to record how each signal changes over time."),
         )
         .child(
             div()
@@ -1389,7 +1373,8 @@ pub fn render(
             .into_any_element()
     };
 
-    materials::panel(Elevation::Raised)
+    div()
+        .bg(rgb(theme::STEEL_800))
         .v_flex()
         .size_full()
         .min_w_0()
