@@ -1,0 +1,23 @@
+[package]
+name = "bitlevel-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bitlevel"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bitlevel-asm.workspace = true
+bitlevel-core.workspace = true
+bitlevel-curriculum.workspace = true
+bitlevel-hdl.workspace = true
+bitlevel-sim.workspace = true
+gpui-kit.workspace = true
+notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tree-sitter-asm.workspace = true
+tree-sitter-verilog.workspace = true

@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bitlevel-core",
+    "crates/bitlevel-sim",
+    "crates/bitlevel-hdl",
+    "crates/bitlevel-asm",
+    "crates/bitlevel-curriculum",
+    "crates/bitlevel-ui",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+bitlevel-core = { path = "crates/bitlevel-core" }
+bitlevel-sim = { path = "crates/bitlevel-sim" }
+bitlevel-hdl = { path = "crates/bitlevel-hdl" }
+bitlevel-asm = { path = "crates/bitlevel-asm" }
+bitlevel-curriculum = { path = "crates/bitlevel-curriculum" }
+
+# Core pure-Rust dependencies
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+dirs = "6"
+
+# Native GPUI desktop & editor dependencies (verified on rustc 1.98.0 / macOS arm64)
+gpui-kit = { version = "=0.8.1", features = ["tree-sitter", "tree-sitter-c"] }
+tree-sitter-verilog = "1.0.3"
+tree-sitter-asm = "0.24.0"
+notify = "8"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package.gpui-pre]
+opt-level = 2
+
+[profile.dev.package.gpui-component]
+opt-level = 2
+
+[profile.dev.package.tree-sitter]
+opt-level = 2
+
+[profile.dev.package.bitlevel-sim]
+opt-level = 2
