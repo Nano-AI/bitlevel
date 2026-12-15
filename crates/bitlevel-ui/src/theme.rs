@@ -1,72 +1,94 @@
-//! BitLevel Precision-Hardware dark theme palette (Zed + Silicon EDA inspired) and compact
-//! GPUI styling helpers aligned with the GPUI Kit Design Guides:
-//! - Flat surfaces separated by 1px hairlines (no competing nested shadows)
-//! - Native desktop arrow cursors on controls (no web `cursor-pointer` on buttons)
-//! - Distinct rest, hover, pressed, selected, and disabled visual states
-//! - Accessible ≥ 4.5:1 text contrast on dark obsidian surfaces.
+//! BitLevel **"Anodized Silicon Bench"** visual identity and compact GPUI styling helpers.
+//!
+//! Original hardware-workbench aesthetic:
+//! - Warm-neutral matte graphite PCB (`#16181B`) and recessed gunmetal bench (`#111316`)
+//! - Anodized aluminum floating chrome (`#1D2025`) with subtle 1px metallic rims
+//! - Single locked primary accent: Signal Amber-Copper (`#E89B2D`)
+//! - Phosphor Lime-Mint (`#3EE67B`) strictly for active Logic `1`, passing LEDs, and Verify CTA
+//! - Vermilion (`#F25C54`) for `X`/errors, Quartz Ice (`#7EB8DA`) for `Z`, Gold (`#D4A955`) for IC leads
+//! - Native desktop arrow cursors (`CursorStyle::Arrow`), crisp pressed states, zero nested card clutter.
 
 use bitlevel_core::{LogicBit, LogicVec, Medal, Severity, TierId};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::*;
 
 // ---------------------------------------------------------------------------
-// Surface & Border Palette (Obsidian / Slate Precision EDA)
+// Surface & Border Palette ("Anodized Silicon Bench")
 // ---------------------------------------------------------------------------
 
-pub const BG_VOID: u32 = 0x090B10;
-pub const BG_CANVAS: u32 = 0x0D1017;
-pub const BG_SURFACE: u32 = 0x11151E;
-pub const BG_PANEL: u32 = 0x141923;
-pub const BG_ELEVATED: u32 = 0x1A2130;
-pub const BG_TOOLBAR: u32 = 0x121721;
-pub const BG_HOVER: u32 = 0x212A3B;
-pub const BG_ACTIVE: u32 = 0x2A364B;
+pub const BG_VOID: u32 = 0x0F1012;
+pub const BG_RECESSED: u32 = 0x111316;
+pub const BG_CANVAS: u32 = 0x16181B;
+pub const BG_SURFACE: u32 = 0x1A1D22;
+pub const BG_CHROME: u32 = 0x1D2025;
+pub const BG_PANEL: u32 = 0x1D2025;
+pub const BG_CERAMIC: u32 = 0x242830;
+pub const BG_ELEVATED: u32 = 0x262A32;
+pub const BG_TOOLBAR: u32 = 0x1A1D22;
+pub const BG_HOVER: u32 = 0x2B303A;
+pub const BG_ACTIVE: u32 = 0x343A46;
 
-pub const BORDER_SUBTLE: u32 = 0x1E2534;
-pub const BORDER_DEFAULT: u32 = 0x2B3548;
-pub const BORDER_STRONG: u32 = 0x3D4C66;
-pub const BORDER_ACCENT: u32 = 0x38BDF8;
+pub const GRID_MINOR: u32 = 0x23262C;
+pub const GRID_MAJOR: u32 = 0x333842;
 
-// ---------------------------------------------------------------------------
-// Typography Palette (WCAG AA ≥ 4.5:1 against BG_SURFACE / BG_PANEL)
-// ---------------------------------------------------------------------------
+pub const BORDER_SUBTLE: u32 = 0x282C34;
+pub const BORDER_DEFAULT: u32 = 0x343944;
+pub const BORDER_RIM: u32 = 0x3C424F;
+pub const BORDER_STRONG: u32 = 0x4C5363;
+pub const BORDER_ACCENT: u32 = 0xE89B2D;
 
-pub const TEXT_PRIMARY: u32 = 0xE8EEF7;
-pub const TEXT_SECONDARY: u32 = 0xA6B4C8;
-pub const TEXT_MUTED: u32 = 0x7D8EA7;
-pub const TEXT_INVERSE: u32 = 0x090B10;
-
-// ---------------------------------------------------------------------------
-// Four-State Digital Signal Palette (IEEE 1364)
-// ---------------------------------------------------------------------------
-
-pub const SIG_ZERO: u32 = 0x475569; // Slate (logic 0)
-pub const SIG_ONE: u32 = 0x22C55E;  // Vivid Emerald (logic 1)
-pub const SIG_X: u32 = 0xF59E0B;    // Amber (unknown / contention X)
-pub const SIG_Z: u32 = 0xA855F7;    // Violet (high-impedance Z)
-pub const SIG_BUS: u32 = 0x38BDF8;  // Cyan (multi-bit known bus)
+/// Translucent anodized chrome surface (`#1D2025` @ ~92% alpha) for floating workbench overlays.
+pub const CHROME_GLASS_RGBA: u32 = 0x1D2025EB;
+/// Translucent modal backdrop scrim (`#0B0C0E` @ ~72% alpha).
+pub const MODAL_SCRIM_RGBA: u32 = 0x0B0C0EB8;
 
 // ---------------------------------------------------------------------------
-// Semantic & Medal Accents
+// Typography Palette (WCAG AA ≥ 4.5:1 on graphite / anodized surfaces)
 // ---------------------------------------------------------------------------
 
-pub const ACCENT_PRIMARY: u32 = 0x38BDF8;
-pub const ACCENT_SECONDARY: u32 = 0x818CF8;
-pub const SUCCESS: u32 = 0x22C55E;
-pub const WARNING: u32 = 0xF59E0B;
-pub const DANGER: u32 = 0xEF4444;
-pub const INFO: u32 = 0x60A5FA;
+pub const TEXT_PRIMARY: u32 = 0xECEAE4; // Warm off-white silkscreen ink
+pub const TEXT_SECONDARY: u32 = 0xB0B5BF; // Brushed aluminum secondary
+pub const TEXT_MUTED: u32 = 0x8C939E; // Etched steel metadata
+pub const TEXT_INVERSE: u32 = 0x0F1012; // Dark ink on amber/phosphor pills
 
-pub const MEDAL_BRONZE: u32 = 0xCD7F32;
-pub const MEDAL_SILVER: u32 = 0xCBD5E1;
-pub const MEDAL_GOLD: u32 = 0xFACC15;
-pub const MEDAL_SILICON: u32 = 0x38BDF8;
+// ---------------------------------------------------------------------------
+// Hardware Signal & Metallic Palette
+// ---------------------------------------------------------------------------
+
+pub const SIG_ZERO: u32 = 0x4C515C; // Quiet oxidized copper trace (logic 0)
+pub const SIG_LOW: u32 = SIG_ZERO;
+pub const SIG_ONE: u32 = 0x3EE67B; // Luminous Phosphor Lime-Mint (logic 1)
+pub const SIG_HIGH: u32 = SIG_ONE;
+pub const SIG_HIGH_CORE: u32 = 0xC2FFD8; // Specular core of animated pulse beads
+pub const SIG_X: u32 = 0xF25C54; // Signal Vermilion (unknown / contention X)
+pub const SIG_Z: u32 = 0x7EB8DA; // Cool Quartz Ice (high-impedance Z)
+pub const SIG_BUS: u32 = 0xE89B2D; // Electroplated Copper-Amber (multi-bit bus)
+pub const PIN_GOLD: u32 = 0xD4A955; // Gold-plated IC legs & solder pads
+pub const LED_OFF_BG: u32 = 0x342429; // Matte unlit LED bezel tint
+pub const LED_OFF_RIM: u32 = 0x6A3F47; // Subtle unlit LED rim
+
+// ---------------------------------------------------------------------------
+// Semantic, Accent & Medal Tokens (Single Locked Amber Accent)
+// ---------------------------------------------------------------------------
+
+pub const ACCENT_AMBER: u32 = 0xE89B2D;
+pub const ACCENT_PRIMARY: u32 = ACCENT_AMBER;
+pub const ACCENT_SECONDARY: u32 = 0xD4A955; // Warm brass secondary
+pub const SUCCESS: u32 = 0x3EE67B; // Phosphor pass / logic HIGH
+pub const WARNING: u32 = 0xE89B2D; // Signal amber caution
+pub const DANGER: u32 = 0xF25C54; // Signal vermilion error
+pub const INFO: u32 = 0x7EB8DA; // Quartz telemetry info
+
+pub const MEDAL_BRONZE: u32 = 0xC97A40;
+pub const MEDAL_SILVER: u32 = 0xC8CDD6;
+pub const MEDAL_GOLD: u32 = 0xF0B840;
+pub const MEDAL_SILICON: u32 = 0x3EE67B;
 
 // ---------------------------------------------------------------------------
 // Domain Color Mappers
 // ---------------------------------------------------------------------------
 
-/// Map a 4-state [`LogicBit`] to its precision EDA signal color.
+/// Map a 4-state [`LogicBit`] to its hardware signal color.
 pub fn signal_color(bit: LogicBit) -> Rgba {
     match bit {
         LogicBit::Zero => rgb(SIG_ZERO),
@@ -76,7 +98,7 @@ pub fn signal_color(bit: LogicBit) -> Rgba {
     }
 }
 
-/// Map a multi-bit [`LogicVec`] to its signal color (1-bit uses bit color; buses use cyan/amber/violet).
+/// Map a multi-bit [`LogicVec`] to its signal color (1-bit uses bit color; buses use amber-copper).
 pub fn logic_vec_color(vec: &LogicVec) -> Rgba {
     if vec.width() == 1 {
         return signal_color(vec.get(0));
@@ -92,15 +114,15 @@ pub fn logic_vec_color(vec: &LogicVec) -> Rgba {
     }
 }
 
-/// Map a campaign [`TierId`] to its distinct silicon accent color.
+/// Map a campaign [`TierId`] to its restrained hardware-bench accent color.
 pub fn tier_color(tier: TierId) -> Rgba {
     match tier {
-        TierId::Tier1Logic => rgb(0x38BDF8),        // Sky Cyan
-        TierId::Tier2Sequential => rgb(0x34D399),   // Emerald
-        TierId::Tier3HdlBridge => rgb(0xA78BFA),    // Violet
-        TierId::Tier4CpuArch => rgb(0xF59E0B),      // Amber
-        TierId::Tier5AssemblyC => rgb(0xFB7185),    // Rose
-        TierId::Tier6ProtocolAsic => rgb(0x2DD4BF), // Silicon Teal
+        TierId::Tier1Logic => rgb(0x3EE67B), // Phosphor Emerald
+        TierId::Tier2Sequential => rgb(0xE89B2D), // Signal Amber
+        TierId::Tier3HdlBridge => rgb(0x7EB8DA), // Quartz Ice
+        TierId::Tier4CpuArch => rgb(0xD4A955), // Anodized Brass
+        TierId::Tier5AssemblyC => rgb(0xE07A5F), // Copper Oxide
+        TierId::Tier6ProtocolAsic => rgb(0x52D1B8), // Silicon Mint
     }
 }
 
@@ -124,11 +146,28 @@ pub fn severity_color(sev: Severity) -> Rgba {
     }
 }
 
+/// Build an [`Rgba`] color from a 24-bit RGB hex value and explicit alpha (`0.0..=1.0`).
+pub fn rgba_hex(hex: u32, alpha: f32) -> Rgba {
+    let mut c = rgb(hex);
+    c.a = alpha;
+    c
+}
+
 // ---------------------------------------------------------------------------
-// Compact GPUI Surface & Control Constructors
+// Minimal Hardware-Bench Surface & Control Constructors
 // ---------------------------------------------------------------------------
 
-/// Styled panel background container with hairline border.
+/// Translucent anodized aluminum floating tray for docks, tool pills, and pop-outs.
+pub fn floating_tray() -> Div {
+    div()
+        .bg(rgba(CHROME_GLASS_RGBA))
+        .border_1()
+        .border_color(rgb(BORDER_RIM))
+        .rounded_md()
+        .text_color(rgb(TEXT_PRIMARY))
+}
+
+/// Styled panel background container with single-owner hairline border.
 pub fn panel_bg() -> Div {
     div()
         .bg(rgb(BG_PANEL))
@@ -137,7 +176,7 @@ pub fn panel_bg() -> Div {
         .text_color(rgb(TEXT_PRIMARY))
 }
 
-/// Elevated hardware card container with crisp 1px hairline border and concentric radius.
+/// Elevated hardware container with crisp 1px anodized border.
 pub fn card() -> Div {
     div()
         .v_flex()
@@ -160,7 +199,7 @@ pub fn badge(label: impl Into<SharedString>, accent: Rgba) -> Div {
         .px_2()
         .py_0p5()
         .rounded_sm()
-        .bg(rgb(BG_SURFACE))
+        .bg(rgb(BG_RECESSED))
         .border_1()
         .border_color(accent)
         .text_xs()
@@ -169,7 +208,7 @@ pub fn badge(label: impl Into<SharedString>, accent: Rgba) -> Div {
         .child(label.into())
 }
 
-/// Compact pill with explicit background & foreground hex colors.
+/// Compact telemetry pill with explicit background & foreground hex colors.
 pub fn icon_pill(label: impl Into<SharedString>, bg_hex: u32, fg_hex: u32) -> Div {
     div()
         .h_flex()
@@ -182,19 +221,19 @@ pub fn icon_pill(label: impl Into<SharedString>, bg_hex: u32, fg_hex: u32) -> Di
         .rounded_sm()
         .bg(rgb(bg_hex))
         .border_1()
-        .border_color(rgb(BORDER_DEFAULT))
+        .border_color(rgb(BORDER_SUBTLE))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(fg_hex))
         .child(label.into())
 }
 
-/// Subtle monospace keyboard shortcut cap (e.g., `⌘⏎`, `Space`) rendered inside controls or hints.
+/// Subtle monospace keyboard shortcut cap (e.g., `⌘⏎`, `Space`).
 pub fn kbd_cap(shortcut: impl Into<SharedString>, on_accent: bool) -> Div {
     let (bg_col, border_col, fg_col) = if on_accent {
-        (rgb(0x0B1018), rgb(0x1E293B), rgb(TEXT_PRIMARY))
+        (rgba_hex(BG_VOID, 0.25), rgba_hex(BG_VOID, 0.35), rgb(TEXT_INVERSE))
     } else {
-        (rgb(BG_VOID), rgb(BORDER_SUBTLE), rgb(TEXT_MUTED))
+        (rgb(BG_RECESSED), rgb(BORDER_SUBTLE), rgb(TEXT_MUTED))
     };
 
     div()
@@ -210,10 +249,103 @@ pub fn kbd_cap(shortcut: impl Into<SharedString>, on_accent: bool) -> Div {
         .child(shortcut.into())
 }
 
-/// Interactive native-desktop toolbar / workbench button.
-///
-/// Uses the native macOS arrow cursor (not web `cursor-pointer`), subtle hover lift,
-/// and distinct pressed (`active`) feedback per GPUI Kit Design Guides.
+/// Tactile minimal 28px top-bar / workbench button (native arrow cursor, crisp active press).
+pub fn top_bar_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    let (bg_col, border_col, text_col, weight) = if active {
+        (
+            rgb(BG_ACTIVE),
+            rgb(ACCENT_AMBER),
+            rgb(TEXT_PRIMARY),
+            FontWeight::SEMIBOLD,
+        )
+    } else {
+        (
+            rgba(0x00000000),
+            rgba(0x00000000),
+            rgb(TEXT_SECONDARY),
+            FontWeight::MEDIUM,
+        )
+    };
+
+    div()
+        .id(id)
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h(px(26.0))
+        .px_2()
+        .rounded_sm()
+        .cursor(CursorStyle::Arrow)
+        .bg(bg_col)
+        .border_1()
+        .border_color(border_col)
+        .text_xs()
+        .font_weight(weight)
+        .text_color(text_col)
+        .hover(move |s| {
+            if active {
+                s.bg(rgb(BG_ACTIVE))
+            } else {
+                s.bg(rgb(BG_HOVER))
+                    .border_color(rgb(BORDER_DEFAULT))
+                    .text_color(rgb(TEXT_PRIMARY))
+            }
+        })
+        .active(|s| s.bg(rgb(BG_ACTIVE)).border_color(rgb(BORDER_STRONG)))
+        .child(label.into())
+}
+
+/// Compact square/pill icon toggle button (`26px` height) for pop-out triggers and transport icons.
+pub fn icon_toggle_btn(
+    id: impl Into<ElementId>,
+    glyph: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    let (bg_col, border_col, text_col) = if selected {
+        (rgb(BG_ACTIVE), rgb(ACCENT_AMBER), rgb(ACCENT_AMBER))
+    } else {
+        (rgb(BG_SURFACE), rgb(BORDER_SUBTLE), rgb(TEXT_SECONDARY))
+    };
+
+    div()
+        .id(id)
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .min_w(px(26.0))
+        .h(px(26.0))
+        .px_1p5()
+        .rounded_sm()
+        .cursor(CursorStyle::Arrow)
+        .bg(bg_col)
+        .border_1()
+        .border_color(border_col)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(text_col)
+        .hover(move |s| {
+            if selected {
+                s.bg(rgb(BG_ACTIVE))
+            } else {
+                s.bg(rgb(BG_HOVER))
+                    .border_color(rgb(BORDER_RIM))
+                    .text_color(rgb(TEXT_PRIMARY))
+            }
+        })
+        .active(|s| s.bg(rgb(BG_ACTIVE)).border_color(rgb(BORDER_STRONG)))
+        .child(glyph.into())
+}
+
+/// Interactive native-desktop action button (primary accent fill or restrained anodized fill).
 pub fn action_btn(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -232,9 +364,10 @@ pub fn action_btn(
         .gap_1p5()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .h_7()
+        .h(px(26.0))
         .px_2p5()
         .rounded_sm()
+        .cursor(CursorStyle::Arrow)
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
@@ -250,7 +383,7 @@ pub fn action_btn(
         })
         .active(move |s| {
             if accent.is_some() {
-                s.opacity(0.82)
+                s.opacity(0.80)
             } else {
                 s.bg(rgb(BG_ACTIVE)).border_color(rgb(BORDER_STRONG))
             }
@@ -264,55 +397,16 @@ pub fn ghost_btn(
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
-    let (bg_col, border_col, text_col, weight) = if selected {
-        (
-            rgb(BG_ACTIVE),
-            rgb(BORDER_STRONG),
-            rgb(TEXT_PRIMARY),
-            FontWeight::SEMIBOLD,
-        )
-    } else {
-        (
-            rgb(BG_TOOLBAR),
-            rgb(BG_TOOLBAR),
-            rgb(TEXT_SECONDARY),
-            FontWeight::MEDIUM,
-        )
-    };
-
-    div()
-        .id(id)
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .gap_1p5()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .h_7()
-        .px_2()
-        .rounded_sm()
-        .bg(bg_col)
-        .border_1()
-        .border_color(border_col)
-        .text_xs()
-        .font_weight(weight)
-        .text_color(text_col)
-        .hover(|s| {
-            s.bg(rgb(BG_HOVER))
-                .border_color(rgb(BORDER_DEFAULT))
-                .text_color(rgb(TEXT_PRIMARY))
-        })
-        .active(|s| s.bg(rgb(BG_ACTIVE)).border_color(rgb(BORDER_STRONG)))
-        .child(label.into())
+    top_bar_btn(id, label, selected)
 }
 
-/// Consistent hairline section header bar for sidebars and docks.
+/// Consistent hairline section header bar for drawers and pop-out sheets.
 pub fn section_header(title: impl Into<SharedString>) -> Div {
     div()
         .h_flex()
         .items_center()
         .justify_between()
-        .h_8()
+        .h(px(32.0))
         .px_3()
         .bg(rgb(BG_TOOLBAR))
         .border_b_1()

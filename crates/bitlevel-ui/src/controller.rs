@@ -70,6 +70,59 @@ impl EditorTab {
     }
 }
 
+/// Live state for tangible on-board hardware output peripherals (7-Segment LED, 16×16 RGB
+/// Pixel Screen, Phosphor Serial CRT Terminal, and interactive Truth Table selection).
+#[derive(Debug, Clone)]
+pub struct HardwareDisplayState {
+    /// Live numeric value (`0..=255`) driving the on-board 7-Segment LED display when an
+    /// arithmetic / counter / multi-bit output bus is active.
+    pub seven_seg_value: Option<u8>,
+    /// 16×16 live RGB pixel framebuffer (`0xRRGGBB` per pixel) driven by BL-16 MMIO
+    /// (`0xFF10..=0xFF8F`, `0xFF04` plot command) or Tier 6 SPI OLED streams.
+    pub pixel_fb: [u32; 256],
+    /// `true` once any non-zero pixel has been written to `pixel_fb` during the active session.
+    pub pixel_fb_dirty: bool,
+    /// Live ASCII stream for the miniature Phosphor Serial CRT Terminal (UART TX/RX decoded
+    /// frames + BL-16 MMIO stdout `0xFF00`).
+    pub serial_crt: String,
+    /// Currently previewed/selected column index in the bottom interactive LED Truth Table strip.
+    pub truth_table_preview_row: Option<usize>,
+}
+
+impl Default for HardwareDisplayState {
+    fn default() -> Self {
+        Self {
+            seven_seg_value: None,
+            pixel_fb: [0x111316; 256],
+            pixel_fb_dirty: false,
+            serial_crt: String::new(),
+            truth_table_preview_row: None,
+        }
+    }
+}
+
+impl HardwareDisplayState {
+    /// Reset transient peripheral outputs while preserving static defaults.
+    pub fn clear(&mut self) {
+        self.seven_seg_value = None;
+        self.pixel_fb.fill(0x111316);
+        self.pixel_fb_dirty = false;
+        self.serial_crt.clear();
+        self.truth_table_preview_row = None;
+    }
+}
+
+/// Evaluated single column for the bottom interactive Live Visual Truth Table strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruthTableRowEval {
+    pub index: usize,
+    pub label: String,
+    pub inputs: Vec<(String, LogicVec)>,
+    pub expected: Vec<(String, LogicVec)>,
+    pub actual: Vec<(String, Option<LogicVec>)>,
+    pub matched: bool,
+}
+
 /// Complete game state & orchestration controller shared by all GPUI views.
 pub struct GameController {
     // Campaign, reference library & persistence
@@ -123,6 +176,10 @@ pub struct GameController {
     pub scrub_cycle: Option<u64>,
     pub sim_running: bool,
     pub active_protocol_hint: ProtocolKind,
+    /// Tangible on-board hardware peripheral state (7-seg, 16×16 RGB framebuffer, CRT, truth table).
+    pub hardware_displays: HardwareDisplayState,
+    /// Monotonic phase counter for subtle animated signal-flow pulses on active HIGH wires.
+    pub pulse_tick: u64,
 }
 
 impl GameController {
@@ -138,16 +195,36 @@ impl GameController {
         let reference_library = reference_library_entries();
         let presets = sandbox_presets();
 
+        // Canvas-first startup: launch straight into the first uncompleted core level (defaults to 1.01).
+        let startup_level_id = catalog
+            .iter()
+            .find(|lvl| {
+                lvl.track == LevelTrack::CoreSpine
+                    && is_level_unlocked(&save_bundle.progress, &lvl.id)
+                    && !save_bundle
+                        .progress
+                        .completions
+                        .get(&lvl.id)
+                        .is_some_and(|c| c.cleared)
+            })
+            .map(|lvl| lvl.id.clone())
+            .unwrap_or_else(|| LevelId::new("1.01"));
+        let startup_tab = catalog
+            .iter()
+            .find(|l| l.id == startup_level_id)
+            .map(|l| default_tab_for_mode(l.mode))
+            .unwrap_or(EditorTab::Schematic);
+
         let mut controller = Self {
             catalog,
             reference_library,
             sandbox_presets: presets,
             progress_store,
             save_bundle,
-            screen: AppScreen::TechTree,
-            active_level_id: LevelId::new("1.01"),
+            screen: AppScreen::Workbench,
+            active_level_id: startup_level_id,
             active_sandbox_idx: None,
-            active_tab: EditorTab::Schematic,
+            active_tab: startup_tab,
             schematic: SchematicGraph::new("first_spark"),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -181,6 +258,8 @@ impl GameController {
             scrub_cycle: None,
             sim_running: false,
             active_protocol_hint: ProtocolKind::Uart,
+            hardware_displays: HardwareDisplayState::default(),
+            pulse_tick: 0,
         };
 
         controller.load_starter_for_level();
@@ -242,6 +321,7 @@ impl GameController {
         self.redo_stack.clear();
         self.selected_node = None;
         self.wiring_from_pin = None;
+        self.hardware_displays.clear();
 
         if let Some(level) = self.active_level().cloned() {
             self.active_tab = default_tab_for_mode(level.mode);
@@ -272,6 +352,7 @@ impl GameController {
         self.redo_stack.clear();
         self.selected_node = None;
         self.wiring_from_pin = None;
+        self.hardware_displays.clear();
 
         if let Some(preset) = self.sandbox_presets.get(idx).cloned() {
             self.active_tab = default_tab_for_mode(preset.mode);
@@ -414,7 +495,7 @@ impl GameController {
         id
     }
 
-    /// Move an existing node to a new snapped world coordinate.
+    /// Move an existing node to a new snapped world coordinate (pushes one undo step).
     pub fn move_node(&mut self, id: NodeId, pos: Vec2) {
         let snapped = pos.snap(16.0);
         if self
@@ -428,6 +509,469 @@ impl GameController {
                 node_mut.position = snapped;
             }
         }
+    }
+
+    /// Capture a single undo snapshot at the start of an interactive drag gesture so dragging
+    /// across many grid cells collapses cleanly into one `Cmd+Z` undo entry.
+    pub fn begin_drag_snapshot(&mut self) {
+        self.push_undo();
+    }
+
+    /// Update a node's snapped position live during a drag without pushing extra undo frames.
+    pub fn move_node_live(&mut self, id: NodeId, pos: Vec2) {
+        let snapped = pos.snap(16.0);
+        if let Some(node_mut) = self.schematic.nodes.iter_mut().find(|n| n.id == id) {
+            node_mut.position = snapped;
+        }
+    }
+
+    /// Place a component at an exact world coordinate (ideal for Dock-to-Canvas drag-and-drop),
+    /// generating a unique readable silkscreen tag automatically.
+    pub fn place_component_at(&mut self, kind: SchematicNodeKind, world_pos: Vec2) -> NodeId {
+        let prefix = match &kind {
+            SchematicNodeKind::InputPort { .. } => "in",
+            SchematicNodeKind::OutputPort { .. } => "out",
+            SchematicNodeKind::InOutPort { .. } => "io",
+            SchematicNodeKind::ClockSource { .. } => "CLK",
+            SchematicNodeKind::Probe { .. } => "P",
+            SchematicNodeKind::CustomComponent(_) => "IC",
+            SchematicNodeKind::Primitive(CellKind::Dff { .. } | CellKind::Dlatch) => "FF",
+            SchematicNodeKind::Primitive(CellKind::Sram { .. } | CellKind::Rom { .. }) => "MEM",
+            SchematicNodeKind::Primitive(_) => "U",
+        };
+        let label = next_unique_node_label(&self.schematic, prefix);
+        let kind = match kind {
+            SchematicNodeKind::InputPort { width, .. } => SchematicNodeKind::InputPort {
+                name: label.clone(),
+                width,
+            },
+            SchematicNodeKind::OutputPort { width, .. } => SchematicNodeKind::OutputPort {
+                name: label.clone(),
+                width,
+            },
+            SchematicNodeKind::InOutPort { width, pullup, .. } => SchematicNodeKind::InOutPort {
+                name: label.clone(),
+                width,
+                pullup,
+            },
+            SchematicNodeKind::Probe { .. } => SchematicNodeKind::Probe {
+                label: label.clone(),
+            },
+            other => other,
+        };
+        self.place_component(kind, label, world_pos)
+    }
+
+    /// Delete a single wire by its [`WireId`] with one undo snapshot and immediate re-simulation.
+    pub fn delete_wire(&mut self, wire_id: WireId) -> bool {
+        let before = self.schematic.wires.len();
+        if !self.schematic.wires.iter().any(|w| w.id == wire_id) {
+            return false;
+        }
+        self.push_undo();
+        self.schematic.wires.retain(|w| w.id != wire_id);
+        let removed = self.schematic.wires.len() < before;
+        if removed {
+            self.sync_and_simulate();
+        }
+        removed
+    }
+
+    /// Delete multiple deletable nodes (never fixed level I/O ports) and their incident wires
+    /// in a single undo step. Returns the number of nodes removed.
+    pub fn delete_nodes(&mut self, node_ids: &[NodeId]) -> usize {
+        if node_ids.is_empty() {
+            return 0;
+        }
+        let removable: Vec<NodeId> = node_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.schematic.node(*id).is_some_and(|n| {
+                    !matches!(
+                        n.kind,
+                        SchematicNodeKind::InputPort { .. }
+                            | SchematicNodeKind::OutputPort { .. }
+                            | SchematicNodeKind::InOutPort { .. }
+                    )
+                })
+            })
+            .collect();
+        if removable.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        let before = self.schematic.nodes.len();
+        self.schematic.nodes.retain(|n| !removable.contains(&n.id));
+        self.schematic
+            .wires
+            .retain(|w| !removable.contains(&w.from.node) && !removable.contains(&w.to.node));
+        if self
+            .selected_node
+            .is_some_and(|sel| removable.contains(&sel))
+        {
+            self.selected_node = None;
+        }
+        if self
+            .wiring_from_pin
+            .is_some_and(|pin| removable.contains(&pin.node))
+        {
+            self.wiring_from_pin = None;
+        }
+        let removed = before.saturating_sub(self.schematic.nodes.len());
+        if removed > 0 {
+            self.sync_and_simulate();
+        }
+        removed
+    }
+
+    // -----------------------------------------------------------------------
+    // Progressive Disclosure, Dock Filtering, Signal Pulse & Hardware Displays
+    // -----------------------------------------------------------------------
+
+    /// Return ONLY the component kinds unlocked for the active level so beginners start with
+    /// 1–2 focused gates (e.g. `NAND` on `1.01`/`1.02`) and expand naturally by tier.
+    /// In Sandbox / Free Explore (`PlayMode::Sandbox`), returns the full interactive kit.
+    pub fn unlocked_dock_kinds(&self) -> Vec<SchematicNodeKind> {
+        let free_mode = self.screen == AppScreen::Sandbox
+            || self.save_bundle.progress.play_mode == PlayMode::Sandbox;
+        if free_mode {
+            return full_dock_kit();
+        }
+
+        let Some(spec) = self.active_level() else {
+            return full_dock_kit();
+        };
+
+        let tier_num = spec.tier as u8;
+        let sub_num: u32 = spec
+            .id
+            .0
+            .split('.')
+            .nth(1)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+        let unlocked_set = &self.save_bundle.progress.unlocked_components;
+
+        // Every schematic puzzle always has the universal NAND gate available.
+        let mut kinds = vec![SchematicNodeKind::Primitive(CellKind::Nand)];
+
+        // Progressive Tier 1 unlocks (based on prior cleared levels or current level step).
+        let has = |tag: &str, min_tier: u8, min_sub: u32| -> bool {
+            unlocked_set.contains(tag) || tier_num > min_tier || (tier_num == min_tier && sub_num >= min_sub)
+        };
+
+        if has("NOT", 1, 3) {
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Not));
+        }
+        if has("AND", 1, 4) {
+            kinds.push(SchematicNodeKind::Primitive(CellKind::And));
+        }
+        if has("OR", 1, 4) {
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Or));
+        }
+        if has("NOR", 1, 5) {
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Nor));
+        }
+        if has("XOR", 1, 5) {
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Xor));
+        }
+        if has("XNOR", 1, 5) {
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Xnor));
+        }
+        if has("MUX2", 1, 7) {
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Mux {
+                select_bits: 1,
+            }));
+        }
+        if has("ADD8", 1, 10) {
+            kinds.push(SchematicNodeKind::CustomComponent(ComponentRef::new(
+                "ADD8", 1,
+            )));
+        }
+        if has("ALU8", 2, 1) {
+            kinds.push(SchematicNodeKind::CustomComponent(ComponentRef::new(
+                "ALU8", 1,
+            )));
+        }
+
+        // Tier 2+: Sequential & Clock hardware
+        if tier_num >= 2 {
+            kinds.push(SchematicNodeKind::ClockSource { period_ticks: 2 });
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Dff {
+                async_reset: true,
+                reset_value: LogicVec::zeros(1),
+            }));
+        }
+        if has("REG8", 2, 5) {
+            kinds.push(SchematicNodeKind::CustomComponent(ComponentRef::new(
+                "REG8", 1,
+            )));
+        }
+        if tier_num >= 2 && sub_num >= 7 || tier_num >= 3 {
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Sram {
+                depth: 16,
+                width: 8,
+            }));
+        }
+
+        // Constants & signal tap probes once past the initial 2-gate onboarding
+        if tier_num > 1 || sub_num >= 5 {
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Const(
+                LogicVec::ones(1),
+            )));
+            kinds.push(SchematicNodeKind::Primitive(CellKind::Const(
+                LogicVec::zeros(1),
+            )));
+            kinds.push(SchematicNodeKind::Probe { label: "P".into() });
+        }
+
+        kinds
+    }
+
+    /// Returns `true` when the Code Editor toggle should be surfaced in the minimal top bar.
+    pub fn is_code_unlocked(&self) -> bool {
+        if self.screen == AppScreen::Sandbox
+            || self.save_bundle.progress.play_mode == PlayMode::Sandbox
+        {
+            return true;
+        }
+        self.active_level().is_some_and(|l| {
+            (l.tier as u8) >= 3
+                || !matches!(l.mode, LevelMode::Schematic)
+                || l.allowed_modes.iter().any(|m| *m != LevelMode::Schematic)
+        })
+    }
+
+    /// Returns `true` when the Waveform Oscilloscope toggle should be surfaced (Tier 2+ or Sandbox).
+    pub fn is_waveform_unlocked(&self) -> bool {
+        if self.screen == AppScreen::Sandbox
+            || self.save_bundle.progress.play_mode == PlayMode::Sandbox
+        {
+            return true;
+        }
+        self.active_level().is_some_and(|l| (l.tier as u8) >= 2)
+    }
+
+    /// Returns `true` when the Tiny Tapeout ASIC Die toggle should be surfaced (Tier 6 or Sandbox).
+    pub fn is_asic_unlocked(&self) -> bool {
+        if self.screen == AppScreen::Sandbox
+            || self.save_bundle.progress.play_mode == PlayMode::Sandbox
+        {
+            return true;
+        }
+        self.active_level().is_some_and(|l| (l.tier as u8) >= 6)
+    }
+
+    /// Returns `true` when the Hardware Inspector pop-out is relevant (Tier 4+ CPU/BitPIO or Sandbox).
+    pub fn is_inspector_unlocked(&self) -> bool {
+        if self.screen == AppScreen::Sandbox
+            || self.save_bundle.progress.play_mode == PlayMode::Sandbox
+        {
+            return true;
+        }
+        self.active_level().is_some_and(|l| (l.tier as u8) >= 4)
+    }
+
+    /// Advance the animated signal-flow pulse counter by one frame step.
+    pub fn advance_pulse(&mut self) {
+        self.pulse_tick = self.pulse_tick.wrapping_add(1);
+    }
+
+    /// Returns `true` if any active schematic pin is currently driven HIGH or carrying a non-zero bus.
+    pub fn has_active_signals(&self) -> bool {
+        self.pin_to_net.keys().any(|&pin| {
+            self.live_pin_value(pin).is_some_and(|v| {
+                if v.width() == 1 {
+                    v.get(0) == LogicBit::One
+                } else {
+                    !v.has_unknown() && !v.has_high_z() && v.to_u128() != Some(0)
+                }
+            })
+        })
+    }
+
+    /// Return the active level's combinational / short sequential test vectors (if any).
+    pub fn active_truth_table_vectors(&self) -> &[bitlevel_core::TestVector] {
+        let Some(spec) = self.active_level() else {
+            return &[];
+        };
+        match &spec.verification_spec {
+            VerificationSpec::TruthTable { vectors, .. } => vectors.as_slice(),
+            VerificationSpec::VerilogRtl { vectors, .. }
+                if vectors.iter().all(|v| v.cycle == 0) =>
+            {
+                vectors.as_slice()
+            }
+            _ => &[],
+        }
+    }
+
+    /// Inject the input values from truth-table vector `row_idx` directly onto the live board so
+    /// the player can see every wire and gate respond immediately for that test case.
+    pub fn apply_truth_table_row(&mut self, row_idx: usize) {
+        let Some(vec) = self.active_truth_table_vectors().get(row_idx).cloned() else {
+            return;
+        };
+        for (port_name, val) in vec.inputs {
+            self.input_port_states.insert(port_name, val);
+        }
+        self.hardware_displays.truth_table_preview_row = Some(row_idx);
+
+        if let Some(engine) = &mut self.sim_engine {
+            engine.set_inputs(&self.input_port_states);
+            engine.eval_comb();
+            self.waveform = engine.trace().clone();
+        } else {
+            self.sync_and_simulate();
+        }
+        self.refresh_hardware_displays();
+    }
+
+    /// Evaluate every combinational truth-table vector against the player's current compiled
+    /// netlist so the bottom LED strip shows live `Input` / `Target` / `Yours` status per column.
+    pub fn evaluate_truth_table_live(&self) -> Vec<TruthTableRowEval> {
+        let vectors = self.active_truth_table_vectors();
+        if vectors.is_empty() {
+            return Vec::new();
+        }
+        let lib = self.build_component_library();
+        let mut out = Vec::with_capacity(vectors.len());
+
+        for (index, tv) in vectors.iter().enumerate() {
+            let mut actual_pairs = Vec::with_capacity(tv.expected_outputs.len());
+            let mut all_ok = self.netlist.is_some();
+
+            if let Some(nl) = &self.netlist {
+                let mut probe_engine = SimEngine::with_library(
+                    nl.clone(),
+                    &lib,
+                    SimConfig {
+                        record_internal_nets: false,
+                        ..SimConfig::default()
+                    },
+                );
+                probe_engine.set_inputs(&tv.inputs);
+                probe_engine.eval_comb();
+
+                for (name, exp_val) in &tv.expected_outputs {
+                    let act = probe_engine.get_output(name).cloned();
+                    let ok = act.as_ref().is_some_and(|v| v == exp_val);
+                    if !ok {
+                        all_ok = false;
+                    }
+                    actual_pairs.push((name.clone(), act));
+                }
+            } else {
+                for name in tv.expected_outputs.keys() {
+                    actual_pairs.push((name.clone(), None));
+                }
+            }
+
+            out.push(TruthTableRowEval {
+                index,
+                label: tv.label.clone(),
+                inputs: tv
+                    .inputs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                expected: tv
+                    .expected_outputs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                actual: actual_pairs,
+                matched: all_ok,
+            });
+        }
+        out
+    }
+
+    /// Refresh 7-Segment LED, 16×16 RGB Pixel Framebuffer, and Phosphor Serial CRT Terminal
+    /// from the live schematic simulator, BL-16 CPU MMIO bus, and decoded BitPIO protocol frames.
+    pub fn refresh_hardware_displays(&mut self) {
+        // 1. 7-Segment LED: read primary multi-bit numeric output port (width >= 4) or BL-16 R1
+        let mut seven_seg: Option<u8> = None;
+        if let Some(engine) = &self.sim_engine {
+            for node in &self.schematic.nodes {
+                if let SchematicNodeKind::OutputPort { name, width } = &node.kind
+                    && *width >= 4
+                    && let Some(val) = engine.get_output(name)
+                    && let Some(n) = val.to_u64()
+                {
+                    seven_seg = Some((n & 0xFF) as u8);
+                    break;
+                }
+            }
+        }
+        if seven_seg.is_none()
+            && let Some(cpu) = &self.bl16_cpu
+        {
+            seven_seg = Some((cpu.reg(1) & 0xFF) as u8);
+        }
+        self.hardware_displays.seven_seg_value = seven_seg;
+
+        // 2. 16×16 Live RGB Pixel Framebuffer + Serial CRT from BL-16 MMIO
+        let mut crt = String::new();
+        if let Some(cpu) = &self.bl16_cpu {
+            // Read framebuffer registers 0xFF10..=0xFF8F (each 16-bit word packs two 4-bit color pixels)
+            for word_idx in 0u16..128 {
+                let addr = 0xFF10u16 + word_idx;
+                if let Some(&word) = cpu.mmio.registers.get(&addr) {
+                    let lo = palette_color_4bit((word & 0x0F) as u8);
+                    let hi = palette_color_4bit(((word >> 4) & 0x0F) as u8);
+                    let px_idx = (word_idx as usize) * 2;
+                    self.hardware_displays.pixel_fb[px_idx] = lo;
+                    self.hardware_displays.pixel_fb[px_idx + 1] = hi;
+                    if word != 0 {
+                        self.hardware_displays.pixel_fb_dirty = true;
+                    }
+                }
+            }
+
+            // Replay chronological MMIO write log for 1-instruction pixel plot (0xFF04) & stdout (0xFF00)
+            for &(_cycle, addr, val) in &cpu.mmio.write_log {
+                if addr == 0xFF00 {
+                    let ch = (val & 0xFF) as u8;
+                    append_crt_byte(&mut crt, ch);
+                } else if addr == 0xFF04 {
+                    let y = ((val >> 8) & 0x0F) as usize;
+                    let x = ((val >> 4) & 0x0F) as usize;
+                    let col = palette_color_4bit((val & 0x0F) as u8);
+                    self.hardware_displays.pixel_fb[y * 16 + x] = col;
+                    self.hardware_displays.pixel_fb_dirty = true;
+                }
+            }
+        }
+
+        // 3. BitPIO Decoded Protocol Frames -> Serial CRT (UART) & 16×16 OLED (SPI)
+        let mut spi_cursor = 0usize;
+        for frame in &self.protocol_frames {
+            if frame.is_error {
+                continue;
+            }
+            match frame.protocol {
+                ProtocolKind::Uart => {
+                    for &b in &frame.payload_bytes {
+                        append_crt_byte(&mut crt, b);
+                    }
+                }
+                ProtocolKind::Spi => {
+                    for &b in &frame.payload_bytes {
+                        let lo = palette_color_4bit(b & 0x0F);
+                        let hi = palette_color_4bit((b >> 4) & 0x0F);
+                        self.hardware_displays.pixel_fb[spi_cursor % 256] = lo;
+                        self.hardware_displays.pixel_fb[(spi_cursor + 1) % 256] = hi;
+                        spi_cursor += 2;
+                        self.hardware_displays.pixel_fb_dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.hardware_displays.serial_crt = crt;
     }
 
     /// Connect two schematic pins with a Manhattan-routed orthogonal wire.
@@ -555,6 +1099,7 @@ impl GameController {
         } else {
             self.sync_and_simulate();
         }
+        self.refresh_hardware_displays();
     }
 
     /// Query the live 4-state signal value on any schematic pin (respecting active `scrub_cycle`).
@@ -660,6 +1205,7 @@ impl GameController {
                 self.compile_tiny_c_buffer();
             }
         }
+        self.refresh_hardware_displays();
     }
 
     /// Compile the currently active code buffer (`Verilog`, `BL-16 ASM`, `BitPIO ASM`, or `Tiny-C`).
@@ -821,6 +1367,7 @@ impl GameController {
                 }
             }
         }
+        self.refresh_hardware_displays();
     }
 
     /// Advance the active simulation target by `n` clock cycles.
@@ -867,6 +1414,7 @@ impl GameController {
                 }
             }
         }
+        self.refresh_hardware_displays();
     }
 
     /// Reset the active simulator back to cycle `0`.
@@ -1291,6 +1839,7 @@ impl GameController {
         }
 
         self.last_verification = Some(report.clone());
+        self.refresh_hardware_displays();
         report
     }
 
@@ -1412,6 +1961,101 @@ fn default_tab_for_mode(mode: LevelMode) -> EditorTab {
         LevelMode::TinyC => EditorTab::TinyC,
         LevelMode::AsicProtocol => EditorTab::BitPioAsm,
         LevelMode::Sandbox => EditorTab::Schematic,
+    }
+}
+
+fn next_unique_node_label(graph: &SchematicGraph, prefix: &str) -> String {
+    let used: std::collections::BTreeSet<&str> = graph
+        .nodes
+        .iter()
+        .flat_map(|n| {
+            let port_name = match &n.kind {
+                SchematicNodeKind::InputPort { name, .. }
+                | SchematicNodeKind::OutputPort { name, .. }
+                | SchematicNodeKind::InOutPort { name, .. } => Some(name.as_str()),
+                _ => None,
+            };
+            [Some(n.label.as_str()), port_name].into_iter().flatten()
+        })
+        .collect();
+    for idx in 1..1000 {
+        let candidate = format!("{prefix}{idx}");
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    format!("{prefix}X")
+}
+
+fn full_dock_kit() -> Vec<SchematicNodeKind> {
+    vec![
+        SchematicNodeKind::Primitive(CellKind::Nand),
+        SchematicNodeKind::Primitive(CellKind::Not),
+        SchematicNodeKind::Primitive(CellKind::And),
+        SchematicNodeKind::Primitive(CellKind::Or),
+        SchematicNodeKind::Primitive(CellKind::Nor),
+        SchematicNodeKind::Primitive(CellKind::Xor),
+        SchematicNodeKind::Primitive(CellKind::Xnor),
+        SchematicNodeKind::Primitive(CellKind::Mux { select_bits: 1 }),
+        SchematicNodeKind::ClockSource { period_ticks: 2 },
+        SchematicNodeKind::Primitive(CellKind::Dff {
+            async_reset: true,
+            reset_value: LogicVec::zeros(1),
+        }),
+        SchematicNodeKind::CustomComponent(ComponentRef::new("ADD8", 1)),
+        SchematicNodeKind::CustomComponent(ComponentRef::new("ALU8", 1)),
+        SchematicNodeKind::CustomComponent(ComponentRef::new("REG8", 1)),
+        SchematicNodeKind::Primitive(CellKind::Sram {
+            depth: 16,
+            width: 8,
+        }),
+        SchematicNodeKind::InputPort {
+            name: "in".into(),
+            width: 1,
+        },
+        SchematicNodeKind::OutputPort {
+            name: "out".into(),
+            width: 1,
+        },
+        SchematicNodeKind::Primitive(CellKind::Const(LogicVec::ones(1))),
+        SchematicNodeKind::Primitive(CellKind::Const(LogicVec::zeros(1))),
+        SchematicNodeKind::Probe { label: "P".into() },
+    ]
+}
+
+/// 16-color hardware OLED palette for the live 16×16 RGB Pixel Screen.
+pub fn palette_color_4bit(nibble: u8) -> u32 {
+    const PALETTE: [u32; 16] = [
+        0x111316, // 0: Off / Recessed Matte
+        0x3EE67B, // 1: Phosphor Emerald
+        0xE89B2D, // 2: Signal Amber
+        0xF25C54, // 3: Signal Vermilion
+        0x7EB8DA, // 4: Quartz Ice
+        0xECEAE4, // 5: Silkscreen White
+        0xD4A955, // 6: Burnished Gold
+        0x52D1B8, // 7: Silicon Mint
+        0xE07A5F, // 8: Copper Oxide
+        0xF0C95C, // 9: Warm Yellow LED
+        0x2B9E5A, // A: Deep Emerald
+        0xB8443E, // B: Crimson LED
+        0x4A7FA3, // C: Cobalt Steel
+        0x8C939E, // D: Brushed Steel
+        0x4C515C, // E: Gunmetal
+        0xFFFFFF, // F: Pure Specular White
+    ];
+    PALETTE[(nibble & 0x0F) as usize]
+}
+
+fn append_crt_byte(crt: &mut String, byte: u8) {
+    match byte {
+        b'\n' => crt.push('\n'),
+        b'\r' => {}
+        0x20..=0x7E => crt.push(byte as char),
+        _ => crt.push('.'),
+    }
+    if crt.len() > 1024 {
+        let trim_at = crt.len() - 1024;
+        crt.drain(..trim_at);
     }
 }
 
@@ -2025,6 +2669,80 @@ endmodule
 
         let vcd_path = ctrl.export_vcd(Some(&dir)).expect("VCD export must succeed");
         assert!(vcd_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase5a_startup_progressive_disclosure_drag_undo_and_hardware_displays() {
+        let (mut ctrl, dir) = temp_controller("phase5a_foundation");
+
+        // 1. Canvas-first startup: launches directly into playable Level 1.01 Workbench
+        assert_eq!(ctrl.screen, AppScreen::Workbench);
+        assert_eq!(ctrl.active_level_id, LevelId::new("1.01"));
+
+        // 2. Progressive disclosure on Level 1.01: ONLY NAND in dock, no Code/Wave/ASIC clutter
+        let dock = ctrl.unlocked_dock_kinds();
+        assert_eq!(dock, vec![SchematicNodeKind::Primitive(CellKind::Nand)]);
+        assert!(!ctrl.is_code_unlocked());
+        assert!(!ctrl.is_waveform_unlocked());
+        assert!(!ctrl.is_asic_unlocked());
+
+        // 3. place_component_at, single-snapshot drag undo, delete_wire, delete_nodes
+        let n1 = ctrl.place_component_at(
+            SchematicNodeKind::Primitive(CellKind::Nand),
+            Vec2::new(192.0, 96.0),
+        );
+        let n2 = ctrl.place_component_at(
+            SchematicNodeKind::Primitive(CellKind::Nand),
+            Vec2::new(320.0, 96.0),
+        );
+        let wid = ctrl
+            .connect_pins(PinId { node: n1, index: 2 }, PinId { node: n2, index: 0 })
+            .expect("wire connected");
+
+        let undo_before_drag = ctrl.undo_stack.len();
+        ctrl.begin_drag_snapshot();
+        ctrl.move_node_live(n1, Vec2::new(208.0, 96.0));
+        ctrl.move_node_live(n1, Vec2::new(224.0, 112.0));
+        ctrl.move_node_live(n1, Vec2::new(240.0, 128.0));
+        assert_eq!(
+            ctrl.undo_stack.len(),
+            undo_before_drag + 1,
+            "Multi-step drag must collapse into a single undo snapshot"
+        );
+        assert_eq!(
+            ctrl.schematic.node(n1).unwrap().position,
+            Vec2::new(240.0, 128.0)
+        );
+        ctrl.undo();
+        assert_eq!(
+            ctrl.schematic.node(n1).unwrap().position,
+            Vec2::new(192.0, 96.0)
+        );
+
+        assert!(ctrl.delete_wire(wid));
+        assert!(!ctrl.schematic.wires.iter().any(|w| w.id == wid));
+        assert_eq!(ctrl.delete_nodes(&[n1, n2]), 2);
+
+        // 4. Interactive truth-table preview row & live evaluation
+        let evals = ctrl.evaluate_truth_table_live();
+        assert!(!evals.is_empty(), "Level 1.01 must expose live truth table rows");
+        ctrl.apply_truth_table_row(0);
+        assert_eq!(ctrl.hardware_displays.truth_table_preview_row, Some(0));
+
+        // 5. Tier 6 UART CRT & progressive unlock verification
+        ctrl.select_level(LevelId::new("6.07"));
+        assert!(ctrl.is_code_unlocked());
+        assert!(ctrl.is_waveform_unlocked());
+        assert!(ctrl.is_asic_unlocked());
+        ctrl.active_tab = EditorTab::BitPioAsm;
+        ctrl.active_protocol_hint = ProtocolKind::Uart;
+        ctrl.pio_tx_bytes = vec![0x48, 0x69]; // "Hi"
+        ctrl.pio_source = bitpio_firmware::UART_TX.to_string();
+        ctrl.compile_code();
+        ctrl.run_cycles(300);
+        assert_eq!(ctrl.hardware_displays.serial_crt, "Hi");
 
         let _ = fs::remove_dir_all(&dir);
     }

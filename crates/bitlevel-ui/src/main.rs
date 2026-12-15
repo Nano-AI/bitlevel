@@ -2,15 +2,21 @@
 
 pub mod app;
 pub mod asic_floorplan;
+pub mod campaign_map;
+pub mod coachmarks;
 pub mod code_editor;
 pub mod controller;
 pub mod external_editor;
+pub mod gate_shapes;
+pub mod hardware_displays;
 pub mod inspector_panel;
 pub mod lesson_panel;
 pub mod schematic_canvas;
 pub mod syntax;
 pub mod tech_tree;
 pub mod theme;
+pub mod truth_table_strip;
+pub mod vim_editor;
 pub mod waveform_view;
 
 use app::{BitLevelApp, LaunchConfig};
