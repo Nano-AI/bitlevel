@@ -12,12 +12,16 @@
   - **25 Verified Reference Library ICs** (from `NOT` and `ALU8` to `FIFO_8x8`, `BL16_CPU`, `BITPIO_CORE`, and `PROTOCOL_ASIC_TOP`), plus **3 Sandbox Labs** (*Logic & RTL*, *BL-16 Computer*, *Tiny Tapeout ASIC*) and a *Free Explore (Unlock All)* toggle.
   - **Medals, XP & Crash-Safe Persistence**: Bronze, Silver, Gold, and Silicon efficiency medals scored on gate count, critical-path delay, cycles, and standard-cell budget, saved atomically to local storage.
 
-- **Interactive 2D GPU Schematic Canvas & Live Verilog Mirror**
-  - Hardware-accelerated GPUI vector canvas with zoom-scaled dot grid, tactile clickable `INPUT` switches, glowing `OUTPUT`/`PROBE` LEDs, DIP-styled gates/ICs, orthogonal Manhattan wire routing, and live **4-state signal glow** (`0` slate, `1` emerald, `X` amber, `Z` violet, multi-bit cyan buses).
-  - Package custom circuits into immutable versioned ICs (`IC@v1`, `IC@v2`), undo/redo edits, and inspect a live **Schematic ↔ Verilog RTL Mirror** side by side.
+- **Anodized Silicon Bench UI & Vector Hardware Canvas**
+  - Full-bleed matte graphite PCB board (85%+ viewport) with a minimal 38px top bar, progressive disclosure, and an interactive **Constellation Map** campaign view (`Cmd+M`).
+  - Pure GPUI vector **ANSI curved logic gates** (`AND`/`NAND`, `OR`/`NOR`, `XOR`/`XNOR`, `NOT`/`BUF`/`TRIBUF`, `MUX2`), tactile clickable rocker `INPUT` switches, 3-layer glowing dome LED `OUTPUT`/`PROBE` lamps, crystal `CLK` oscillators, and Pin-1 notched DIP IC chips with gold lead pins.
+  - Progressive floating **drag-and-drop vector component dock** (only unlocked gates shown), live snapping placement ghost, smooth trackpad pan / pinch-to-zoom, dual drag-or-click Manhattan wiring, animated active signal pulses, and live **Schematic ↔ Verilog RTL Mirror**.
+  - **Tactile Hardware Toys & Live LED Truth Table**: clickable compact LED truth table strip (click any row to drive live inputs) plus progressive hardware output displays — dual-digit **7-Segment LEDs**, **16×16 RGB Pixel Screen**, and **Phosphor Serial CRT** terminal.
+  - Package custom circuits into immutable versioned ICs (`IC@v1`, `IC@v2`) with single-step drag undo/redo.
 
-- **Built-In Tree-Sitter Code Editor & Seamless External Editor Sync**
-  - Syntax-highlighted embedded editor powered by `gpui-kit` and Tree-sitter for **Verilog RTL (`.v`)**, **BL-16 Assembly (`.asm`)**, **BitPIO Assembly (`.pio`)**, and **Tiny-C (`.c`)**.
+- **Built-In VIM Modal Code Editor (Split / Float / Full) & External Sync**
+  - Toggle the syntax-highlighted Tree-sitter code editor (`Cmd+B`) in **Split**, **Float**, or **Full** layout modes for **Verilog RTL (`.v`)**, **BL-16 Assembly (`.asm`)**, **BitPIO Assembly (`.pio`)**, and **Tiny-C (`.c`)**.
+  - Optional built-in **VIM modal engine** (`Normal`, `Insert`, `Visual`, and `:w`/`:q`/`:wq` `Command` modes with `hjkl`, `w`/`b`/`e`, `gg`/`G`, `dd`/`yy`/`p`/`x`, `u`/`Ctrl+r`).
   - **3-Pane Transparent Compiler View**: edit Tiny-C and watch live Three-Address IR and PC-annotated BL-16 Assembly update side by side with source-line mapping.
   - **One-Click "Open in Zed"** (also supports VS Code and `$EDITOR`): mirrors active level source files to disk and hot-reloads + recompiles immediately on save via `notify` with hash-based echo suppression.
 
@@ -61,7 +65,7 @@ BitLevel is organized as a 6-crate Rust 2024 workspace separating pure simulatio
 | `crates/bitlevel-hdl` | Verilog Frontend & Synthesizer | Self-contained Verilog-2005/SV-subset lexer, parser, hardware linter, gate-level synthesizer, bidirectional `Schematic`/`Netlist` → Verilog emitter, mutation fault injector, Tiny Tapeout bundle exporter |
 | `crates/bitlevel-asm` | Assembler & Tiny-C Compiler | Two-pass BL-16 RISC assembler/disassembler with custom ISA remapping, BitPIO timing ISA assembler + reference protocol firmware, transparent Tiny-C → Three-Address IR → BL-16 compiler with line-span maps |
 | `crates/bitlevel-curriculum` | Campaign & Progress Store | 86-level declarative 6-tier campaign catalog, 4-tier progressive hints, 25 Reference Library ICs, Fast-Track placement trials, 3 sandbox presets, crash-safe atomic JSON `ProgressStore` |
-| `crates/bitlevel-ui` | Native GPUI Desktop App | `bitlevel` binary built on `gpui-kit`, Tree-sitter syntax registry, `GameController`, `ExternalEditorBridge` (Zed/VS Code/`$EDITOR` hot-reload), Tech-Tree, Guided Lesson Drawer, 2D Schematic Canvas, Waveform Oscilloscope, Code Editor, CPU/PIO/Netlist Inspector, and ASIC Floorplan |
+| `crates/bitlevel-ui` | Native GPUI Desktop App | `bitlevel` binary built on `gpui-kit`, Anodized Silicon Bench UI, vector ANSI `gate_shapes` & drag-and-drop `schematic_canvas`, built-in `vim_editor` + Split/Float Tree-sitter `code_editor`, live LED `truth_table_strip`, `hardware_displays` (7-Seg, 16×16 RGB, Serial CRT), `campaign_map` Constellation Map, `waveform_view` oscilloscope, `inspector_panel`, and `asic_floorplan` |
 
 ---
 
@@ -108,11 +112,15 @@ cargo run -p bitlevel-ui -- --sandbox 0
 | Shortcut | Action |
 | :--- | :--- |
 | `Cmd+Enter` | Verify & Submit current level |
-| `Cmd+1` / `Cmd+2` / `Cmd+3` | Switch between Campaign Tree, Workbench, and ASIC Die |
+| `Cmd+B` / `Cmd+K` | Toggle Split / Float Code Editor (with optional VIM mode) |
+| `Cmd+M` / `Cmd+1` | Open Constellation Campaign Map |
+| `Cmd+2` / `Cmd+3` | Switch to Workbench / ASIC Die pop-out |
+| `Cmd+W` | Toggle Logic Analyzer Waveform Oscilloscope |
+| `?` / `Cmd+/` | Toggle Guide & 4-tier Hints pop-out |
 | `Cmd+E` | Open active source file in Zed (or configured external editor) |
 | `Cmd+Z` / `Cmd+Shift+Z` | Undo / Redo schematic edits (when not typing in a code editor) |
 | `Space` | Step simulation clock by 1 cycle (when not typing in a code editor) |
-| `Esc` | Dismiss status banner / cancel active wiring |
+| `Esc` | Dismiss active pop-out, float editor, banner, or wiring drag |
 
 ### Lint Check
 
