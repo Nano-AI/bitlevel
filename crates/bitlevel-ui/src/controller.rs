@@ -12,6 +12,7 @@ use bitlevel_core::{
     ProtocolKind, SchematicGraph, SchematicNodeKind, SourceKind, TestResult, Vec2,
     VerificationReport, Viewport, WaveformTrace, WireId, TINY_TAPEOUT_CELL_BUDGET,
 };
+use crate::project_file::{self, ProjectCode, ProjectFile, ProjectOrigin};
 use crate::verilog_layout::{netlist_to_schematic_with_spans, LayoutOptions, SynthLayout};
 use bitlevel_curriculum::{
     available_components_for_level, compute_campaign_summary, default_campaign_levels,
@@ -32,7 +33,8 @@ use bitlevel_sim::{
     PinMapping, PioProtocolDecoder, PioProtocolSpec, PioSmConfig, PwmConfig, ShiftDir, SimConfig,
     SimEngine, SpiConfig, UartConfig, Ws2812bConfig,
 };
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -49,7 +51,8 @@ pub enum AppScreen {
 }
 
 /// Which of the three bench positions the player is working in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BenchMode {
     /// Drag parts and wire them on the board.
     #[default]
@@ -61,7 +64,8 @@ pub enum BenchMode {
 }
 
 /// Active primary editor tab inside the Workbench / Sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EditorTab {
     Schematic,
     Verilog,
@@ -218,6 +222,11 @@ pub struct GameController {
     pub highlighted_verilog_line: Option<usize>,
     /// Synthesized schematic nodes produced by `highlighted_verilog_line`.
     pub highlighted_synth_nodes: Vec<NodeId>,
+
+    /// Title of the project file this bench was opened from or last saved as.
+    pub project_title: Option<String>,
+    /// Board + code fingerprint at the last load/save; differs once the player edits.
+    project_baseline: String,
 }
 
 impl GameController {
@@ -309,11 +318,14 @@ impl GameController {
             last_synth_ms: 0,
             highlighted_verilog_line: None,
             highlighted_synth_nodes: Vec::new(),
+            project_title: None,
+            project_baseline: String::new(),
         };
 
         controller.active_mission = mission_for(&controller.active_level_id);
         controller.load_starter_for_level();
         controller.sync_and_simulate();
+        controller.mark_project_clean();
         controller
     }
 
@@ -395,6 +407,8 @@ impl GameController {
 
         self.load_starter_for_level();
         self.sync_and_simulate();
+        self.project_title = None;
+        self.mark_project_clean();
     }
 
     /// Open one of the three built-in open-ended Sandbox presets (`0` Logic, `1` BL-16, `2` ASIC).
@@ -440,6 +454,177 @@ impl GameController {
         }
 
         self.sync_and_simulate();
+        self.project_title = None;
+        self.mark_project_clean();
+    }
+
+    // -----------------------------------------------------------------------
+    // Project files & share codes
+    // -----------------------------------------------------------------------
+
+    /// Snapshot the bench as a shareable project: board, every code buffer, inputs, bench mode,
+    /// and the player-packaged ICs the board uses (reference ICs ship with every copy).
+    pub fn export_project(&self, title: &str) -> ProjectFile {
+        let preset = self
+            .active_sandbox_idx
+            .and_then(|i| self.sandbox_presets.get(i))
+            .filter(|_| self.screen == AppScreen::Sandbox);
+        let origin = match preset {
+            Some(p) => ProjectOrigin::Sandbox(p.id.clone()),
+            None => ProjectOrigin::Level(self.active_level_id.0.clone()),
+        };
+        let mut board = self.schematic.clone();
+        board.viewport = self.viewport;
+        ProjectFile {
+            format: project_file::FORMAT.into(),
+            version: project_file::VERSION,
+            title: title.trim().to_string(),
+            description: None,
+            origin,
+            bench_mode: self.bench_mode,
+            editor_tab: self.active_tab,
+            custom_ics: self.user_ics_used_by(&board),
+            board,
+            code: ProjectCode {
+                verilog: self.verilog_source.clone(),
+                bl16_asm: self.asm_source.clone(),
+                bitpio_asm: self.pio_source.clone(),
+                tiny_c: self.tiny_c_source.clone(),
+            },
+            inputs: self.input_port_states.clone(),
+        }
+    }
+
+    /// Open a validated project on the sandbox bench (replacing the board without asking:
+    /// the caller confirms first when [`Self::has_unsaved_changes`]).
+    pub fn import_project(&mut self, project: ProjectFile) {
+        let preset_idx = self.sandbox_index_for(&project.origin);
+        self.select_sandbox(preset_idx);
+
+        self.schematic = self.adopt_custom_ics(project.custom_ics, project.board);
+        self.viewport = self.schematic.viewport;
+        self.verilog_source = project.code.verilog;
+        self.asm_source = project.code.bl16_asm;
+        self.pio_source = project.code.bitpio_asm;
+        self.tiny_c_source = project.code.tiny_c;
+        self.input_port_states = project.inputs;
+        self.init_input_port_states_from_schematic();
+
+        self.set_bench_mode(project.bench_mode);
+        if project.bench_mode == BenchMode::Firmware
+            && matches!(
+                project.editor_tab,
+                EditorTab::Bl16Asm | EditorTab::BitPioAsm | EditorTab::TinyC
+            )
+        {
+            self.active_tab = project.editor_tab;
+            self.sync_and_simulate();
+        }
+        self.project_title = Some(project.title);
+        self.mark_project_clean();
+    }
+
+    /// Whether the board or any code buffer changed since the last load or save.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.project_fingerprint() != self.project_baseline
+    }
+
+    /// Record the current board + code as saved.
+    pub fn mark_project_clean(&mut self) {
+        self.project_baseline = self.project_fingerprint();
+    }
+
+    fn project_fingerprint(&self) -> String {
+        serde_json::to_string(&(
+            &self.schematic,
+            &self.verilog_source,
+            &self.asm_source,
+            &self.pio_source,
+            &self.tiny_c_source,
+        ))
+        .unwrap_or_default()
+    }
+
+    /// Sandbox preset a project opens on: its own preset, or the one matching its mission's mode.
+    pub fn sandbox_index_for(&self, origin: &ProjectOrigin) -> usize {
+        let preset_id = match origin {
+            ProjectOrigin::Sandbox(id) => id.as_str(),
+            ProjectOrigin::Level(id) => match self.level(&LevelId::new(id.as_str())).map(|l| l.mode)
+            {
+                Some(LevelMode::Assembly | LevelMode::TinyC) => "sandbox_bl16",
+                Some(LevelMode::AsicProtocol) => "sandbox_asic_protocol",
+                Some(LevelMode::Verilog) => "sandbox_verilog_studio",
+                _ => "sandbox_logic",
+            },
+        };
+        self.sandbox_presets
+            .iter()
+            .position(|p| p.id == preset_id)
+            .unwrap_or(0)
+    }
+
+    /// Player-packaged ICs `graph` uses, including ICs nested inside them.
+    fn user_ics_used_by(&self, graph: &SchematicGraph) -> Vec<CustomComponentDef> {
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<ComponentRef> = project_file::ic_refs_in(graph).collect();
+        let mut out = Vec::new();
+        while let Some(comp_ref) = pending.pop() {
+            if !seen.insert(comp_ref.clone()) {
+                continue;
+            }
+            if let Some(def) = self.save_bundle.user_components.get(&comp_ref) {
+                pending.extend(project_file::ic_refs_in_def(def));
+                out.push(def.clone());
+            }
+        }
+        out
+    }
+
+    /// Add a project's ICs to the player's library. An IC whose `id@vN` already exists with
+    /// different hardware is published as a new version and the board is pointed at it.
+    // ponytail: only the board is remapped; a clashing IC nested inside another IC keeps the
+    // local version. Remap nested netlists too if shared IC hierarchies become common.
+    fn adopt_custom_ics(
+        &mut self,
+        defs: Vec<CustomComponentDef>,
+        mut board: SchematicGraph,
+    ) -> SchematicGraph {
+        if defs.is_empty() {
+            return board;
+        }
+        let library = self.build_component_library();
+        let mut remap = BTreeMap::new();
+        for def in defs {
+            let shared_ref = def.component_ref.clone();
+            let id = shared_ref.id.0.clone();
+            match library.get(&shared_ref) {
+                Some(local) if local.netlist == def.netlist => {}
+                Some(_) => {
+                    let local_ref = self.save_bundle.user_components.publish_version(def);
+                    remap.insert(shared_ref, local_ref);
+                }
+                None => {
+                    let versions = self
+                        .save_bundle
+                        .user_components
+                        .versions
+                        .entry(id.clone())
+                        .or_default();
+                    versions.push(def);
+                    versions.sort_by_key(|d| d.component_ref.version);
+                }
+            }
+            self.save_bundle.progress.unlocked_components.insert(id);
+        }
+        for node in &mut board.nodes {
+            if let SchematicNodeKind::CustomComponent(comp_ref) = &mut node.kind
+                && let Some(local) = remap.get(comp_ref)
+            {
+                *comp_ref = local.clone();
+            }
+        }
+        let _ = self.progress_store.save_atomic(&self.save_bundle);
+        board
     }
 
     /// Open the dedicated **Verilog Studio** sandbox directly in `BenchMode::VerilogHw`.
@@ -3503,5 +3688,53 @@ endmodule
         assert!(ctrl.hardware_displays.pixel_fb_dirty);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_round_trips_between_players_with_custom_ic_and_code() {
+        let (mut src, src_dir) = temp_controller("project_src");
+        src.select_sandbox(0);
+        src.set_bench_mode(BenchMode::Build);
+        let a = src.place_component_at(
+            SchematicNodeKind::InputPort { name: "a".into(), width: 1 },
+            Vec2::new(40.0, 80.0),
+        );
+        let nand = src.place_component(
+            SchematicNodeKind::Primitive(CellKind::Nand),
+            "U1",
+            Vec2::new(200.0, 80.0),
+        );
+        let y = src.place_component_at(
+            SchematicNodeKind::OutputPort { name: "y".into(), width: 1 },
+            Vec2::new(360.0, 80.0),
+        );
+        src.connect_pins(PinId { node: a, index: 0 }, PinId { node: nand, index: 0 });
+        src.connect_pins(PinId { node: a, index: 0 }, PinId { node: nand, index: 1 });
+        src.connect_pins(PinId { node: nand, index: 2 }, PinId { node: y, index: 0 });
+        let ic = src.package_custom_ic("My not").expect("package IC");
+        src.place_component_at(SchematicNodeKind::CustomComponent(ic.clone()), Vec2::new(400.0, 240.0));
+        src.set_code_for_tab(EditorTab::Bl16Asm, "HALT\n".into());
+        src.set_code_for_tab(EditorTab::TinyC, "int main() { return 0; }\n".into());
+        assert!(src.has_unsaved_changes());
+
+        let project = src.export_project("My board");
+        assert_eq!(project.custom_ics.len(), 1);
+        let json = project.to_json();
+
+        let (mut dst, dst_dir) = temp_controller("project_dst");
+        dst.select_level(LevelId::new("1.02"));
+        dst.import_project(ProjectFile::from_json(&json).expect("valid project"));
+        assert_eq!(dst.screen, AppScreen::Sandbox);
+        assert_eq!(dst.schematic.nodes.len(), src.schematic.nodes.len());
+        assert_eq!(dst.schematic.wires.len(), src.schematic.wires.len());
+        assert_eq!(dst.asm_source, "HALT\n");
+        assert_eq!(dst.tiny_c_source, src.tiny_c_source);
+        assert_eq!(dst.verilog_source, src.verilog_source);
+        assert!(dst.save_bundle.user_components.get(&ic).is_some());
+        assert_eq!(dst.project_title.as_deref(), Some("My board"));
+        assert!(!dst.has_unsaved_changes());
+
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
     }
 }

@@ -640,12 +640,14 @@ name = "bitlevel-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bitlevel-asm",
  "bitlevel-core",
  "bitlevel-curriculum",
  "bitlevel-hdl",
  "bitlevel-sim",
  "dirs 6.0.0",
+ "flate2",
  "gpui-kit",
  "notify",
  "serde",

@@ -2,11 +2,16 @@
 //! switch (only when the mission allows more than one mode), icon buttons for unlocked tools,
 //! the brief button, and the amber primary `Test` button.
 
-use crate::app::{BitLevelApp, CodeSplitMode, PopoutPanel};
+use crate::app::{
+    BitLevelApp, CodeSplitMode, CopyShareCode, OpenProject, PasteShareCode, PopoutPanel,
+    SaveProject,
+};
 use crate::controller::{AppScreen, BenchMode};
 use crate::payoff;
 use crate::theme::{self, FocusRing as _};
+use gpui_kit::component::Selectable;
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -90,12 +95,13 @@ pub(crate) fn mission_header_copy(
             }
         }
         _ => {
-            let title = app
-                .controller
+            let title = app.controller.project_title.clone().unwrap_or_else(|| {
+                app.controller
                 .active_sandbox_idx
                 .and_then(|i| app.controller.sandbox_presets.get(i))
                 .map(|p| p.title.clone())
-                .unwrap_or_else(|| "Sandbox".into());
+                .unwrap_or_else(|| "Sandbox".into())
+            });
             let goal = mission
                 .map(|m| m.goal.clone())
                 .filter(|g| !g.trim().is_empty())
@@ -164,6 +170,7 @@ enum Glyph {
     Die,
     Inspect,
     Map,
+    Share,
 }
 
 fn glyph(kind: Glyph, color_hex: u32) -> AnyElement {
@@ -249,6 +256,17 @@ fn glyph(kind: Glyph, color_hex: u32) -> AnyElement {
                     s.move_to(p(10.5, 3.5));
                     s.line_to(p(10.5, 14.0));
                 }
+                Glyph::Share => {
+                    s.move_to(p(8.0, 10.0));
+                    s.line_to(p(8.0, 1.5));
+                    s.move_to(p(5.0, 4.5));
+                    s.line_to(p(8.0, 1.5));
+                    s.line_to(p(11.0, 4.5));
+                    s.move_to(p(3.0, 7.5));
+                    s.line_to(p(3.0, 14.0));
+                    s.line_to(p(13.0, 14.0));
+                    s.line_to(p(13.0, 7.5));
+                }
             }
             if let Ok(path) = s.build() {
                 window.paint_path(path, rgb(color_hex));
@@ -283,6 +301,63 @@ fn icon_button(id: &'static str, active: bool, enabled: bool) -> Stateful<Div> {
                 .focus_ring()
         })
         .when(!enabled, |el| el.opacity(0.35))
+}
+
+/// An [`icon_button`] that opens a gpui-kit dropdown menu (menus need a `Selectable` trigger).
+#[derive(IntoElement)]
+struct MenuTrigger {
+    base: Stateful<Div>,
+    open: bool,
+}
+
+impl Selectable for MenuTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl Styled for MenuTrigger {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl InteractiveElement for MenuTrigger {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.base.interactivity()
+    }
+}
+
+impl RenderOnce for MenuTrigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.base.when(self.open, |el| el.bg(rgb(theme::STEEL_950)))
+    }
+}
+
+impl DropdownMenu for MenuTrigger {}
+
+/// Save / open / share menu. On a mission, saving writes a copy that opens as a sandbox project.
+fn render_project_menu(in_sandbox: bool, action_focus: FocusHandle) -> impl IntoElement {
+    let save_label = if in_sandbox { "Save as…" } else { "Save a copy…" };
+    MenuTrigger {
+        base: icon_button("hud-project", false, true)
+            .tooltip(|w, cx| tooltip("Save and share", None, w, cx))
+            .child(glyph(Glyph::Share, theme::INK_2)),
+        open: false,
+    }
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+        menu.action_context(action_focus.clone())
+            .menu(save_label, Box::new(SaveProject))
+            .menu("Open…", Box::new(OpenProject))
+            .separator()
+            .menu("Copy share code", Box::new(CopyShareCode))
+            .menu("Paste share code", Box::new(PasteShareCode))
+    })
 }
 
 /// Icon colour for a tool button.
@@ -406,6 +481,7 @@ pub fn render(
     let show_die = app.controller.is_asic_unlocked() || die_open;
     let show_insp = app.controller.is_inspector_unlocked() || insp_open;
     let brief_open = app.brief_open;
+    let in_sandbox = app.controller.screen == AppScreen::Sandbox;
 
     // Left: ‹ 1.02 › + title
     let nav = div()
@@ -539,6 +615,7 @@ pub fn render(
                 ),
             )
         })
+        .child(render_project_menu(in_sandbox, app.focus_handle.clone()))
         .child(
             tool("hud-map", Glyph::Map, map_open, "Mission map", Some("⌘M"))
                 .on_click(cx.listener(|app, _, _, cx| app.toggle_popout(PopoutPanel::Map, cx))),

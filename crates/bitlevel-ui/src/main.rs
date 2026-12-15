@@ -19,6 +19,7 @@ pub mod materials;
 pub mod mission_bar;
 pub mod parts_bay;
 pub mod payoff;
+pub mod project_file;
 pub mod schematic_canvas;
 pub mod syntax;
 pub mod tech_tree;

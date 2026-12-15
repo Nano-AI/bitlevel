@@ -15,6 +15,7 @@ use crate::materials::{self, Elevation, PlateKind};
 use crate::mission_bar;
 use crate::parts_bay::{self, PartCategory};
 use crate::payoff;
+use crate::project_file::{self, ProjectFile};
 use crate::tech_tree;
 use crate::theme;
 use crate::truth_table_strip;
@@ -25,6 +26,7 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::input::EditorState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 gpui_kit::actions!(
@@ -43,6 +45,10 @@ gpui_kit::actions!(
         ToggleInspector,
         OpenExternalEditor,
         QuitApp,
+        SaveProject,
+        OpenProject,
+        CopyShareCode,
+        PasteShareCode,
     ]
 );
 
@@ -63,6 +69,10 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-i", ToggleInspector, Some("BitLevelApp")),
         KeyBinding::new("cmd-e", OpenExternalEditor, Some("BitLevelApp")),
         KeyBinding::new("cmd-q", QuitApp, Some("BitLevelApp")),
+        KeyBinding::new("cmd-s", SaveProject, Some("BitLevelApp")),
+        KeyBinding::new("cmd-o", OpenProject, Some("BitLevelApp")),
+        KeyBinding::new("cmd-shift-c", CopyShareCode, Some("BitLevelApp")),
+        KeyBinding::new("cmd-shift-v", PasteShareCode, Some("BitLevelApp")),
     ]);
 }
 
@@ -460,7 +470,13 @@ impl BitLevelApp {
         self.pull_active_editor_into_controller(cx);
         self.controller.set_bench_mode(mode);
         self.checks_cache = None;
+        self.apply_bench_layout(mode);
+        self.sync_editors_from_controller(window, cx);
+        cx.notify();
+    }
 
+    /// Code-editor placement and parts tray for a bench position.
+    fn apply_bench_layout(&mut self, mode: BenchMode) {
         match mode {
             BenchMode::Build => {
                 self.code_layout = CodeSplitMode::Hidden;
@@ -482,9 +498,6 @@ impl BitLevelApp {
                 self.parts_bay_open = false;
             }
         }
-
-        self.sync_editors_from_controller(window, cx);
-        cx.notify();
     }
 
     /// Toggle Split-Screen Code Editor (`Hidden <-> Split`, or close from `Float`/`Full`).
@@ -712,6 +725,176 @@ impl BitLevelApp {
                 cx,
             );
         }
+    }
+
+    /// Pull every embedded editor (not only the active tab) into the controller.
+    fn pull_all_editors_into_controller(&mut self, cx: &mut Context<Self>) {
+        for tab in [
+            EditorTab::Verilog,
+            EditorTab::Bl16Asm,
+            EditorTab::BitPioAsm,
+            EditorTab::TinyC,
+        ] {
+            let text = self.editor_for_tab(tab).read(cx).value().to_string();
+            self.controller.set_code_for_tab(tab, text);
+        }
+    }
+
+    /// Title for a new project: the opened project's, else the mission or preset title.
+    fn default_project_title(&self) -> String {
+        self.controller
+            .project_title
+            .clone()
+            .unwrap_or_else(|| mission_bar::mission_header_copy(self).1)
+    }
+
+    /// `Save as…` (⌘S): native save dialog, then write a `.bitlevel` file. On a mission this
+    /// saves a copy that opens as a sandbox project.
+    pub fn save_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pull_all_editors_into_controller(cx);
+        let suggested = self
+            .controller
+            .export_project(&self.default_project_title())
+            .suggested_file_name();
+        let dir = dirs::document_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let picked = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| app.write_project(path, cx));
+        })
+        .detach();
+    }
+
+    fn write_project(&mut self, mut path: PathBuf, cx: &mut Context<Self>) {
+        if path.extension().is_none() {
+            path.set_extension(project_file::EXTENSION);
+        }
+        // The file name the player typed becomes the project title.
+        let title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.default_project_title());
+        let project = self.controller.export_project(&title);
+        match std::fs::write(&path, project.to_json()) {
+            Ok(()) => {
+                if self.controller.screen == AppScreen::Sandbox {
+                    self.controller.project_title = Some(title);
+                }
+                self.controller.mark_project_clean();
+                self.set_status(format!("Saved {}.", file_label(&path)), false, cx);
+            }
+            Err(err) => self.set_status(format!("Couldn't save the project: {err}."), true, cx),
+        }
+    }
+
+    /// `Open…` (⌘O): native open dialog, then load the file onto the sandbox bench.
+    pub fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |app, window, cx| app.open_project_path(&path, window, cx));
+        })
+        .detach();
+    }
+
+    /// Read, validate and open a `.bitlevel` file (from the dialog or a window drop).
+    pub fn open_project_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let too_big = std::fs::metadata(path)
+            .is_ok_and(|m| m.len() > project_file::MAX_JSON_BYTES as u64);
+        let parsed = if too_big {
+            Err(project_file::ProjectError::TooLarge.to_string())
+        } else {
+            std::fs::read_to_string(path)
+                .map_err(|_| format!("Couldn't read {}.", file_label(path)))
+                .and_then(|json| ProjectFile::from_json(&json).map_err(|e| e.to_string()))
+        };
+        match parsed {
+            Ok(project) => self.confirm_and_load_project(project, window, cx),
+            Err(msg) => self.set_status(msg, true, cx),
+        }
+    }
+
+    /// Copy a `bitlevel1:` share code of the bench to the clipboard (⇧⌘C).
+    pub fn copy_share_code(&mut self, cx: &mut Context<Self>) {
+        self.pull_all_editors_into_controller(cx);
+        let project = self.controller.export_project(&self.default_project_title());
+        match project.to_share_code() {
+            Ok(code) => {
+                let kb = code.len().div_ceil(1024);
+                cx.write_to_clipboard(ClipboardItem::new_string(code));
+                self.set_status(
+                    format!("Share code copied ({kb} KB). Paste it with ⇧⌘V to open it."),
+                    false,
+                    cx,
+                );
+            }
+            Err(err) => self.set_status(err.to_string(), true, cx),
+        }
+    }
+
+    /// Open a share code from the clipboard (⇧⌘V).
+    pub fn paste_share_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        match ProjectFile::from_share_code(&text) {
+            Ok(project) => self.confirm_and_load_project(project, window, cx),
+            Err(err) => self.set_status(err.to_string(), true, cx),
+        }
+    }
+
+    /// Load `project`, asking "Replace the current board?" first if there are unsaved edits.
+    fn confirm_and_load_project(
+        &mut self,
+        project: ProjectFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pull_all_editors_into_controller(cx);
+        if !self.controller.has_unsaved_changes() {
+            self.load_project(project, window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Replace the current board?",
+            Some("Your changes to this board haven't been saved."),
+            &["Replace", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |app, window, cx| app.load_project(project, window, cx));
+        })
+        .detach();
+    }
+
+    fn load_project(&mut self, project: ProjectFile, window: &mut Window, cx: &mut Context<Self>) {
+        let title = project.title.clone();
+        let preset_idx = self.controller.sandbox_index_for(&project.origin);
+        self.select_sandbox(preset_idx, window, cx);
+        self.controller.import_project(project);
+        self.apply_bench_layout(self.controller.bench_mode);
+        self.sync_editors_from_controller(window, cx);
+        self.checks_cache = None;
+        self.set_status(format!("Opened \"{title}\"."), false, cx);
     }
 
     /// Display a transient status message in the bottom status strip.
@@ -1100,6 +1283,27 @@ impl Render for BitLevelApp {
             .on_action(cx.listener(|_app, _: &QuitApp, _, cx| {
                 cx.quit();
             }))
+            .on_action(cx.listener(|app, _: &SaveProject, window, cx| {
+                app.save_project(window, cx);
+            }))
+            .on_action(cx.listener(|app, _: &OpenProject, window, cx| {
+                app.open_project(window, cx);
+            }))
+            .on_action(cx.listener(|app, _: &CopyShareCode, _, cx| {
+                app.copy_share_code(cx);
+            }))
+            .on_action(cx.listener(|app, _: &PasteShareCode, window, cx| {
+                app.paste_share_code(window, cx);
+            }))
+            .on_drop(cx.listener(|app, paths: &ExternalPaths, window, cx| {
+                let project = paths.paths().iter().find(|p| {
+                    p.extension().is_some_and(|e| e == project_file::EXTENSION)
+                });
+                match project {
+                    Some(path) => app.open_project_path(path, window, cx),
+                    None => app.set_status("Drop a .bitlevel file to open it.", true, cx),
+                }
+            }))
             .capture_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 app.capture_escape(ev, window, cx);
             }))
@@ -1116,6 +1320,13 @@ impl Render for BitLevelApp {
                     .child(body),
             )
     }
+}
+
+/// File name only: status messages never show the folder (it may contain the user's name).
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "the file".into())
 }
 
 fn default_code_layout_for_mode(mode: LevelMode) -> CodeSplitMode {
