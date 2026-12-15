@@ -460,6 +460,27 @@ impl GameController {
         }
     }
 
+    /// Should the board offer the ghost blueprint? True once the "ghost blueprint" hint tier is
+    /// revealed on the active level, while building on the board, until the level's test passes.
+    pub fn ghost_blueprint_active(&self) -> bool {
+        let Some(spec) = self.active_level() else {
+            return false;
+        };
+        let revealed = spec
+            .hints
+            .iter()
+            .take(self.revealed_hints)
+            .any(|h| h.tier == bitlevel_core::HintTier::GhostBlueprint);
+        let passed = self
+            .last_verification
+            .as_ref()
+            .is_some_and(|r| r.passed && r.level_id == self.active_level_id);
+        revealed
+            && !passed
+            && self.screen != AppScreen::Sandbox
+            && self.bench_mode == BenchMode::Build
+    }
+
     /// Read the active code buffer for a given code [`EditorTab`].
     pub fn code_for_tab(&self, tab: EditorTab) -> &str {
         match tab {

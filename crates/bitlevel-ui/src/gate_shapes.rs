@@ -1135,6 +1135,38 @@ pub fn paint_dock_drag_ghost(
     );
 }
 
+/// Paint one part of the hint's ghost blueprint: a faint flat body with its part name in amber,
+/// so it reads as "build this here", never as a real part.
+pub fn paint_blueprint_ghost(
+    kind: &SchematicNodeKind,
+    label: &str,
+    bounds: Bounds<Pixels>,
+    zoom: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let style = HardwareNodeStyle {
+        zoom,
+        selected: false,
+        hovered: false,
+        live_color_hex: theme::SIG_ZERO,
+        live_is_high: false,
+        alpha: 0.3,
+    };
+    paint_hardware_node_body(kind, bounds, style, window);
+    paint_silk_text(
+        window,
+        cx,
+        label.to_string(),
+        uv(bounds, 0.46, 0.50),
+        12.0,
+        zoom.max(0.75),
+        theme::display_font(FontWeight::SEMIBOLD),
+        scaled_rgba(theme::AMBER, 0.75),
+        Some(bounds),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Edge-Sweep Polyline Prefix Sampler & Inline Multi-Bit Bus Readout Plate
 // ---------------------------------------------------------------------------

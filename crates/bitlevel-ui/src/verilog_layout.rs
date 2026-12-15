@@ -1757,6 +1757,213 @@ fn route_wires(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Ghost blueprint: a level's reference solution laid out on the player's board
+// ---------------------------------------------------------------------------
+
+/// Gate-level references written from the hint text of the first missions, so their ghost only
+/// uses parts the player already has (the stored skeletons use `&`/`|`, which synthesize to AND
+/// and OR before those parts unlock).
+const ALLOWED_PART_REFERENCES: &[(&str, &str)] = &[
+    ("1.01", "nand u1(y, a, b);"),
+    ("1.02", "nand u1(y, a, a);"),
+    // The stored `{cout, sum} = a + b + cin` loses the carry (the sum is sized to `a`), so
+    // these widen the operands first.
+    (
+        "1.09",
+        "wire [8:0] s = {1'b0, a} + {1'b0, b} + {8'b0, cin};\nassign sum = s[7:0];\nassign cout = s[8];",
+    ),
+    (
+        "1.S1",
+        "wire [4:0] s = {1'b0, a} + {1'b0, b} + {4'b0, cin};\nassign sum = s[3:0];\nassign cout = s[4];",
+    ),
+    (
+        "1.03",
+        "wire n, na, nb;\nnand u1(n, a, b);\nnot u2(and_out, n);\n\
+         not u3(na, a);\nnot u4(nb, b);\nnand u5(or_out, na, nb);",
+    ),
+    (
+        "1.04",
+        "wire n, t1, t2, o;\nnand u1(n, a, b);\nnand u2(t1, a, n);\nnand u3(t2, b, n);\n\
+         nand u4(xor_out, t1, t2);\nnot u5(xnor_out, xor_out);\nor u6(o, a, b);\nnot u7(nor_out, o);",
+    ),
+];
+
+/// Room kept between the ghost parts and the board's switches / lamps, in world units.
+const GHOST_MARGIN: f32 = 24.0;
+/// Narrowest gap between two ghost columns, in world units (room for a wire bend).
+const GHOST_MIN_GAP: f32 = 24.0;
+
+/// Verilog for the ghost of `spec`: the allowed-parts version when there is one, else the hint
+/// skeleton wrapped in a module built from the level's ports. `None` when no hint has a circuit.
+fn ghost_reference_source(spec: &bitlevel_curriculum::LevelSpec) -> Option<String> {
+    let body = match ALLOWED_PART_REFERENCES.iter().find(|(id, _)| *id == spec.id.0) {
+        Some((_, body)) => *body,
+        None => {
+            let code = spec.hints.iter().rev().find_map(|h| h.skeleton_code.as_deref())?;
+            if code.contains("module ") {
+                return Some(code.to_string());
+            }
+            // Comment-only skeletons ("// Lookup table ...") carry no circuit.
+            if !code.contains("assign") {
+                return None;
+            }
+            code
+        }
+    };
+    let ports: Vec<String> = spec
+        .ports
+        .iter()
+        .map(|p| {
+            let dir = match p.dir {
+                PortDir::Input => "input",
+                PortDir::Output => "output",
+                PortDir::InOut => "inout",
+            };
+            let range = if p.width > 1 { format!(" [{}:0]", p.width - 1) } else { String::new() };
+            format!("{dir}{range} {}", p.name)
+        })
+        .collect();
+    Some(format!("module ghost({});\n{body}\nendmodule\n", ports.join(", ")))
+}
+
+fn port_name(kind: &SchematicNodeKind) -> Option<&str> {
+    match kind {
+        SchematicNodeKind::InputPort { name, .. }
+        | SchematicNodeKind::OutputPort { name, .. }
+        | SchematicNodeKind::InOutPort { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+/// World bounds `(min, max)` of every non-port node in `g`.
+fn parts_bounds(g: &SchematicGraph) -> Option<(Vec2, Vec2)> {
+    g.nodes
+        .iter()
+        .filter(|n| port_name(&n.kind).is_none())
+        .map(|n| (n.position, Vec2::new(n.position.x + n.size.x, n.position.y + n.size.y)))
+        .reduce(|(lo, hi), (a, b)| {
+            (Vec2::new(lo.x.min(a.x), lo.y.min(a.y)), Vec2::new(hi.x.max(b.x), hi.y.max(b.y)))
+        })
+}
+
+/// Lay out a working solution for `spec` around the port nodes already on `board`.
+///
+/// The result is `board`'s port nodes (same ids, so it could replace the board as-is) plus the
+/// reference circuit's parts, placed between the input switches and the outputs, and its wires
+/// (no waypoints: they route to wherever the ports are). `None` when the level has no usable
+/// reference or the reference's ports don't match the board's.
+pub fn ghost_blueprint(
+    spec: &bitlevel_curriculum::LevelSpec,
+    board: &SchematicGraph,
+    lib: &ComponentLibrary,
+) -> Option<SchematicGraph> {
+    let src = ghost_reference_source(spec)?;
+    let nl = bitlevel_hdl::synthesize_verilog_with_options(
+        "",
+        &src,
+        bitlevel_hdl::SynthOptions {
+            lower_arithmetic_to_gates: false,
+            run_linter: false,
+        },
+    )
+    .netlist?;
+
+    let ports = || board.nodes.iter().filter(|n| port_name(&n.kind).is_some());
+    let in_right = ports()
+        .filter(|n| !matches!(n.kind, SchematicNodeKind::OutputPort { .. }))
+        .map(|n| n.position.x + n.size.x)
+        .fold(f32::MIN, f32::max);
+    let out_left = ports()
+        .filter(|n| matches!(n.kind, SchematicNodeKind::OutputPort { .. }))
+        .map(|n| n.position.x)
+        .fold(f32::MAX, f32::min);
+    let (sum_y, count) = ports().fold((0.0, 0.0), |(s, c), n| (s + n.position.y + n.size.y * 0.5, c + 1.0));
+    if count == 0.0 || out_left <= in_right {
+        return None;
+    }
+    let room = out_left - in_right - 2.0 * GHOST_MARGIN;
+
+    let layout = netlist_to_schematic(&nl, lib, None, &LayoutOptions::default()).ok()?;
+    let (lo, hi) = parts_bounds(&layout.graph)?;
+
+    // The layout leaves wide routing channels between its columns; the ghost drops those routes,
+    // so re-space the columns to fit the gap between the switches and the outputs.
+    let mut columns: Vec<(f32, f32)> = Vec::new(); // (layout x, column width)
+    for n in layout.graph.nodes.iter().filter(|n| port_name(&n.kind).is_none()) {
+        match columns.iter_mut().find(|(x, _)| *x == n.position.x) {
+            Some(col) => col.1 = col.1.max(n.size.x),
+            None => columns.push((n.position.x, n.size.x)),
+        }
+    }
+    columns.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let parts_w: f32 = columns.iter().map(|c| c.1).sum();
+    let gaps = columns.len().saturating_sub(1) as f32;
+    let gap = if gaps > 0.0 {
+        ((room - parts_w) / gaps).clamp(GHOST_MIN_GAP, 112.0)
+    } else {
+        0.0
+    };
+    let block_w = parts_w + gap * gaps;
+    // Shrink a circuit wider than the gap rather than cover the outputs; past half size it no
+    // longer reads as a blueprint, so that level gets no ghost.
+    let scale = (room / block_w).min(1.0);
+    if scale < 0.5 {
+        return None;
+    }
+    let place = |v: f32| if scale < 1.0 { v } else { snap16(v) };
+    let mut cursor = (in_right + out_left - block_w * scale) * 0.5;
+    let mut column_x: Vec<(f32, f32)> = Vec::with_capacity(columns.len()); // (layout x, board x)
+    for (x, w) in columns {
+        column_x.push((x, place(cursor)));
+        cursor += (w + gap) * scale;
+    }
+    let (layout_cy, board_cy) = ((lo.y + hi.y) * 0.5, sum_y / count);
+
+    let mut ghost = board.clone();
+    ghost.nodes.retain(|n| port_name(&n.kind).is_some());
+    ghost.wires.clear();
+    ghost.tunnels.clear();
+
+    let mut to_ghost: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+    for n in &layout.graph.nodes {
+        let id = match port_name(&n.kind) {
+            Some(name) => {
+                ghost
+                    .nodes
+                    .iter()
+                    .find(|b| {
+                        port_name(&b.kind) == Some(name)
+                            && std::mem::discriminant(&b.kind) == std::mem::discriminant(&n.kind)
+                    })?
+                    .id
+            }
+            None => ghost.add_node(
+                n.label.clone(),
+                n.kind.clone(),
+                Vec2::new(
+                    column_x.iter().find(|(x, _)| *x == n.position.x)?.1,
+                    place(board_cy + (n.position.y - layout_cy) * scale),
+                ),
+                Vec2::new(n.size.x * scale, n.size.y * scale),
+                n.pins
+                    .iter()
+                    .map(|p| PinLayout {
+                        offset: Vec2::new(p.offset.x * scale, p.offset.y * scale),
+                        ..p.clone()
+                    })
+                    .collect(),
+            ),
+        };
+        to_ghost.insert(n.id, id);
+    }
+    for w in &layout.graph.wires {
+        let pin = |p: PinId| Some(PinId { node: *to_ghost.get(&p.node)?, index: p.index });
+        ghost.add_wire(pin(w.from)?, pin(w.to)?, w.width, Vec::new());
+    }
+    Some(ghost)
+}
+
 fn snap16(v: f32) -> f32 {
     (v / 16.0).round() * 16.0
 }
@@ -2204,5 +2411,105 @@ endmodule
             canonical_pin_name(&CellKind::TriBuf, "oe", false),
             "en"
         );
+    }
+
+    /// Every Tier 1 level with a reference gets a ghost that sits between the board's switches
+    /// and outputs, wires up the board's own ports, and passes the level's tests when built.
+    #[::core::prelude::v1::test]
+    fn tier1_ghost_blueprints_fit_the_board_and_pass_verification() {
+        use crate::controller::GameController;
+        use bitlevel_core::{LevelId, SchematicNodeKind};
+
+        let dir = std::env::temp_dir().join(format!("bitlevel_ghost_test_{}", std::process::id()));
+        let store = bitlevel_curriculum::ProgressStore::at_path(dir.join("progress.json"));
+        let mut ctrl = GameController::with_progress_store(store);
+        let ids: Vec<LevelId> = ctrl
+            .catalog
+            .iter()
+            .filter(|l| l.tier as u8 == 1)
+            .map(|l| l.id.clone())
+            .collect();
+
+        let mut with_ghost = Vec::new();
+        for id in ids {
+            ctrl.select_level(id.clone());
+            let spec = ctrl.active_level().cloned().expect("level");
+            let board = ctrl.schematic.clone();
+            let Some(ghost) = ghost_blueprint(&spec, &board, &ctrl.build_component_library()) else {
+                continue;
+            };
+
+            // Same port nodes, same ids, same names as the board.
+            let ports = |g: &SchematicGraph| -> Vec<(NodeId, String)> {
+                g.nodes
+                    .iter()
+                    .filter_map(|n| port_name(&n.kind).map(|s| (n.id, s.to_string())))
+                    .collect()
+            };
+            assert_eq!(ports(&ghost), ports(&board), "{}: ghost ports", id.0);
+
+            // Every output is driven, and the parts sit between inputs and outputs.
+            for n in ghost.nodes.iter().filter(|n| matches!(n.kind, SchematicNodeKind::OutputPort { .. })) {
+                assert!(ghost.wires.iter().any(|w| w.to.node == n.id), "{}: {} undriven", id.0, n.label);
+            }
+            let in_right = board
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.kind, SchematicNodeKind::InputPort { .. }))
+                .map(|n| n.position.x + n.size.x)
+                .fold(f32::MIN, f32::max);
+            let out_left = board
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.kind, SchematicNodeKind::OutputPort { .. }))
+                .map(|n| n.position.x)
+                .fold(f32::MAX, f32::min);
+            let (lo, hi) = parts_bounds(&ghost).expect("ghost parts");
+            assert!(lo.x > in_right && hi.x < out_left, "{}: parts {lo:?}..{hi:?} outside {in_right}..{out_left}", id.0);
+
+            // The first missions' ghosts use only parts already in the tray.
+            if ["1.01", "1.02", "1.03", "1.04"].contains(&id.0.as_str()) {
+                let tray = ctrl.unlocked_dock_kinds();
+                for n in ghost.nodes.iter().filter(|n| port_name(&n.kind).is_none()) {
+                    assert!(tray.contains(&n.kind), "{}: {:?} not in the tray yet", id.0, n.kind);
+                }
+            }
+
+            // Wire it up for real: the level's own tests must pass.
+            ctrl.schematic = ghost;
+            let report = ctrl.verify_current_level();
+            assert!(report.passed, "{}: ghost fails verification: {:?}", id.0, report.results);
+            with_ghost.push(id.0);
+        }
+        // 1.12 and 1.S3 hints carry only a comment; the placement trial's ALU is too big to fit.
+        assert_eq!(
+            with_ghost,
+            ["1.01", "1.02", "1.03", "1.04", "1.05", "1.06", "1.07", "1.08", "1.09", "1.10", "1.11", "1.S1", "1.S2"]
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn ghost_blueprint_shows_from_the_third_hint_until_the_level_passes() {
+        use crate::controller::GameController;
+        use bitlevel_core::LevelId;
+
+        let dir = std::env::temp_dir().join(format!("bitlevel_ghost_gate_{}", std::process::id()));
+        let store = bitlevel_curriculum::ProgressStore::at_path(dir.join("progress.json"));
+        let mut ctrl = GameController::with_progress_store(store);
+        ctrl.select_level(LevelId::new("1.02"));
+
+        ctrl.reveal_next_hint();
+        ctrl.reveal_next_hint();
+        assert!(!ctrl.ghost_blueprint_active(), "two hints: no ghost yet");
+        ctrl.reveal_next_hint();
+        assert!(ctrl.ghost_blueprint_active(), "third hint reveals the ghost");
+
+        let spec = ctrl.active_level().cloned().expect("level");
+        ctrl.schematic = ghost_blueprint(&spec, &ctrl.schematic, &ctrl.build_component_library()).expect("ghost");
+        assert!(ctrl.verify_current_level().passed);
+        assert!(!ctrl.ghost_blueprint_active(), "passing clears the ghost");
+
+        ctrl.select_level(LevelId::new("1.03"));
+        assert!(!ctrl.ghost_blueprint_active(), "a new level starts without a ghost");
     }
 }
