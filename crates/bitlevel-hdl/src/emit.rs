@@ -68,13 +68,13 @@ pub fn schematic_to_netlist(schematic: &SchematicGraph) -> (Netlist, Vec<Diagnos
     // Union pins sharing named net tunnels
     let mut tunnel_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for tunnel in &schematic.tunnels {
-        if let Some(pin) = tunnel.attached_pin {
-            if let Some(&uf_idx) = pin_to_uf.get(&pin) {
-                tunnel_groups
-                    .entry(tunnel.net_name.clone())
-                    .or_default()
-                    .push(uf_idx);
-            }
+        if let Some(pin) = tunnel.attached_pin
+            && let Some(&uf_idx) = pin_to_uf.get(&pin)
+        {
+            tunnel_groups
+                .entry(tunnel.net_name.clone())
+                .or_default()
+                .push(uf_idx);
         }
     }
     for indices in tunnel_groups.values() {
@@ -114,10 +114,10 @@ pub fn schematic_to_netlist(schematic: &SchematicGraph) -> (Netlist, Vec<Diagnos
         if let Some(mut pdef) = port_def_opt {
             pdef.name = make_unique_name(&pdef.name, &mut used_names);
             let net_id = netlist.add_port(pdef);
-            if matches!(node.kind, SchematicNodeKind::ClockSource { .. }) {
-                if let Some(n) = netlist.nets.get_mut(net_id.0 as usize) {
-                    n.is_clock = true;
-                }
+            if matches!(node.kind, SchematicNodeKind::ClockSource { .. })
+                && let Some(n) = netlist.nets.get_mut(net_id.0 as usize)
+            {
+                n.is_clock = true;
             }
             // Bind node's pin 0 to this port net (and its connected component)
             if let Some(&uf_idx) = pin_to_uf.get(&PinId {
@@ -153,23 +153,23 @@ pub fn schematic_to_netlist(schematic: &SchematicGraph) -> (Netlist, Vec<Diagnos
     // Preferred names for internal nets from tunnels and labeled wires
     let mut root_preferred_name: HashMap<usize, (String, usize)> = HashMap::new();
     for tunnel in &schematic.tunnels {
-        if let Some(pin) = tunnel.attached_pin {
-            if let Some(&uf_idx) = pin_to_uf.get(&pin) {
-                let root = find(&mut parent, uf_idx);
-                root_preferred_name
-                    .entry(root)
-                    .or_insert_with(|| (sanitize_ident(&tunnel.net_name), tunnel.width.max(1)));
-            }
+        if let Some(pin) = tunnel.attached_pin
+            && let Some(&uf_idx) = pin_to_uf.get(&pin)
+        {
+            let root = find(&mut parent, uf_idx);
+            root_preferred_name
+                .entry(root)
+                .or_insert_with(|| (sanitize_ident(&tunnel.net_name), tunnel.width.max(1)));
         }
     }
     for wire in &schematic.wires {
-        if let Some(wname) = &wire.net_name {
-            if let Some(&uf_idx) = pin_to_uf.get(&wire.from) {
-                let root = find(&mut parent, uf_idx);
-                root_preferred_name
-                    .entry(root)
-                    .or_insert_with(|| (sanitize_ident(wname), wire.width.max(1)));
-            }
+        if let Some(wname) = &wire.net_name
+            && let Some(&uf_idx) = pin_to_uf.get(&wire.from)
+        {
+            let root = find(&mut parent, uf_idx);
+            root_preferred_name
+                .entry(root)
+                .or_insert_with(|| (sanitize_ident(wname), wire.width.max(1)));
         }
     }
 
@@ -383,10 +383,10 @@ pub fn emit_verilog_from_netlist(netlist: &Netlist) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "    // Constant drivers");
         for cell in const_cells {
-            if let CellKind::Const(vec) = &cell.kind {
-                if let Some(y) = first_output(cell, &net_names) {
-                    let _ = writeln!(out, "    assign {y} = {};", format_verilog_literal(vec));
-                }
+            if let CellKind::Const(vec) = &cell.kind
+                && let Some(y) = first_output(cell, &net_names)
+            {
+                let _ = writeln!(out, "    assign {y} = {};", format_verilog_literal(vec));
             }
         }
     }
@@ -566,15 +566,15 @@ fn emit_comb_cell(
                 .unwrap_or(cell.width);
             for (idx, &(msb, lsb)) in ranges.iter().enumerate() {
                 let out_key = format!("y{idx}");
-                if let Some(out_net_id) = cell.outputs.get(&out_key) {
-                    if let Some(out_name) = net_names.get(out_net_id) {
-                        if src_w == 1 && msb == 0 && lsb == 0 {
-                            let _ = writeln!(out, "    assign {out_name} = {a};");
-                        } else if msb == lsb {
-                            let _ = writeln!(out, "    assign {out_name} = {a}[{msb}];");
-                        } else {
-                            let _ = writeln!(out, "    assign {out_name} = {a}[{msb}:{lsb}];");
-                        }
+                if let Some(out_net_id) = cell.outputs.get(&out_key)
+                    && let Some(out_name) = net_names.get(out_net_id)
+                {
+                    if src_w == 1 && msb == 0 && lsb == 0 {
+                        let _ = writeln!(out, "    assign {out_name} = {a};");
+                    } else if msb == lsb {
+                        let _ = writeln!(out, "    assign {out_name} = {a}[{msb}];");
+                    } else {
+                        let _ = writeln!(out, "    assign {out_name} = {a}[{msb}:{lsb}];");
                     }
                 }
             }
@@ -622,20 +622,20 @@ fn emit_seq_cell(out: &mut String, cell: &Cell, net_names: &HashMap<NetId, Strin
                 .map(String::as_str)
                 .unwrap_or("clk");
             let rst = cell.inputs.get("rst").and_then(|id| net_names.get(id));
-            if *async_reset {
-                if let Some(rst_name) = rst {
-                    let _ = writeln!(out, "    always @(posedge {clk} or posedge {rst_name}) begin");
-                    let _ = writeln!(out, "        if ({rst_name})");
-                    let _ = writeln!(
-                        out,
-                        "            {q} <= {};",
-                        format_verilog_literal(reset_value)
-                    );
-                    let _ = writeln!(out, "        else");
-                    let _ = writeln!(out, "            {q} <= {d};");
-                    let _ = writeln!(out, "    end");
-                    return;
-                }
+            if *async_reset
+                && let Some(rst_name) = rst
+            {
+                let _ = writeln!(out, "    always @(posedge {clk} or posedge {rst_name}) begin");
+                let _ = writeln!(out, "        if ({rst_name})");
+                let _ = writeln!(
+                    out,
+                    "            {q} <= {};",
+                    format_verilog_literal(reset_value)
+                );
+                let _ = writeln!(out, "        else");
+                let _ = writeln!(out, "            {q} <= {d};");
+                let _ = writeln!(out, "    end");
+                return;
             }
             if let Some(rst_name) = rst {
                 let _ = writeln!(out, "    always @(posedge {clk}) begin");

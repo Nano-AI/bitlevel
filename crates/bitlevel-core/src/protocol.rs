@@ -152,9 +152,7 @@ impl WaveformTrace {
         let mut out = String::new();
         out.push_str(&format!("$timescale {}ns $end\n", self.timescale_ns));
         out.push_str(&format!("$scope module {module_name} $end\n"));
-        let codes: Vec<String> = (0..self.signals.len())
-            .map(|i| vcd_identifier(i))
-            .collect();
+        let codes: Vec<String> = (0..self.signals.len()).map(vcd_identifier).collect();
         for (sig, code) in self.signals.iter().zip(&codes) {
             out.push_str(&format!("$var wire {} {} {} $end\n", sig.width, code, sig.name));
         }

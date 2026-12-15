@@ -114,10 +114,10 @@ impl MmioBus {
     }
 
     pub fn read(&mut self, addr: u16) -> u16 {
-        if let Some(q) = self.read_queues.get_mut(&addr) {
-            if !q.is_empty() {
-                return q.remove(0);
-            }
+        if let Some(q) = self.read_queues.get_mut(&addr)
+            && !q.is_empty()
+        {
+            return q.remove(0);
         }
         self.registers.get(&addr).copied().unwrap_or(0)
     }
@@ -472,17 +472,16 @@ impl Bl16Cpu {
         //    Actually, classic load-use hazard occurs when a Load in EX/WB has NOT yet produced data
         //    by the start of EX — we detect it when `prev_ex_wb` was a load targeting a source reg
         //    of `if_ex` and insert a 1-cycle bubble in EX while holding IF/EX!
-        if let (Some(wb), Some(ex)) = (prev_ex_wb, self.if_ex) {
-            if wb.is_load {
-                if let Some(load_rd) = wb.rd {
-                    if load_rd != 0 && instr_reads_reg(ex.instr, load_rd) {
-                        // Insert bubble into EX/WB, freeze IF/EX and PC for 1 cycle.
-                        self.stats.stall_cycles += 1;
-                        self.ex_wb = None;
-                        return CpuStopReason::Running;
-                    }
-                }
-            }
+        if let (Some(wb), Some(ex)) = (prev_ex_wb, self.if_ex)
+            && wb.is_load
+            && let Some(load_rd) = wb.rd
+            && load_rd != 0
+            && instr_reads_reg(ex.instr, load_rd)
+        {
+            // Insert bubble into EX/WB, freeze IF/EX and PC for 1 cycle.
+            self.stats.stall_cycles += 1;
+            self.ex_wb = None;
+            return CpuStopReason::Running;
         }
 
         // 3. Execute stage (EX) on `if_ex` with forwarding from `prev_ex_wb` (already written to regs
@@ -491,12 +490,12 @@ impl Bl16Cpu {
         let mut new_ex_wb: Option<ExWbLatch> = None;
 
         if let Some(ex) = self.if_ex.take() {
-            if let Some(wb) = prev_ex_wb {
-                if let Some(wb_rd) = wb.rd {
-                    if wb_rd != 0 && instr_reads_reg(ex.instr, wb_rd) {
-                        self.stats.forwarding_events += 1;
-                    }
-                }
+            if let Some(wb) = prev_ex_wb
+                && let Some(wb_rd) = wb.rd
+                && wb_rd != 0
+                && instr_reads_reg(ex.instr, wb_rd)
+            {
+                self.stats.forwarding_events += 1;
             }
 
             let mut wb_capture: Option<ExWbLatch> = None;

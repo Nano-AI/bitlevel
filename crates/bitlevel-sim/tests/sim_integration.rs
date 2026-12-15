@@ -1267,7 +1267,7 @@ fn bitpio_spi_mode0_and_i2c_open_drain_with_clock_stretching() {
 
     // 2. I2C Open-Drain Master -> Slave (addr 0x50 Write + data 0x42) WITH 4-cycle clock stretching!
     let (i2c_prog, i2c_cfg) = make_i2c_tx_program();
-    let addr_write: u8 = (0x50 << 1) | 0; // 0xA0
+    let addr_write: u8 = 0x50 << 1; // 0xA0 (write bit = 0)
     let data_byte: u8 = 0x42;
     let i2c_spec = PioProtocolSpec {
         name: "i2c_stretch".into(),
@@ -1305,7 +1305,7 @@ fn bitpio_spi_mode0_and_i2c_open_drain_with_clock_stretching() {
         .iter()
         .map(|f| f.label.as_str())
         .collect();
-    assert!(labels.iter().any(|l| *l == "I2C START"), "labels: {labels:?}");
+    assert!(labels.contains(&"I2C START"), "labels: {labels:?}");
     assert!(
         labels.iter().any(|l| l.contains("ADDR 0x50 W ACK")),
         "missing slave ACK in {labels:?}"
@@ -1314,7 +1314,7 @@ fn bitpio_spi_mode0_and_i2c_open_drain_with_clock_stretching() {
         labels.iter().any(|l| l.contains("DATA 0x42 ACK")),
         "missing data ACK in {labels:?}"
     );
-    assert!(labels.iter().any(|l| *l == "I2C STOP"), "labels: {labels:?}");
+    assert!(labels.contains(&"I2C STOP"), "labels: {labels:?}");
 }
 
 #[test]

@@ -196,54 +196,51 @@ impl<'a> Parser<'a> {
 
         // Optional `#(parameter ...)` list
         let mut params = Vec::new();
-        if self.eat(&TokenKind::Hash) {
-            if self.expect(
-                &TokenKind::LParen,
-                "Parameter lists use `#(parameter WIDTH = 8)`.",
-            )
-            .is_some()
-            {
-                while !self.is_eof() && !self.check(&TokenKind::RParen) {
-                    let is_local = self.eat(&TokenKind::Localparam);
-                    if !is_local {
-                        self.eat(&TokenKind::Parameter);
-                    }
-                    // Optional type/signed/range before parameter name
-                    let _ = self.eat(&TokenKind::Integer)
-                        || self.eat(&TokenKind::Logic)
-                        || self.eat(&TokenKind::Reg);
-                    let _ = self.eat(&TokenKind::Signed) || self.eat(&TokenKind::Unsigned);
-                    let range = self.try_parse_range();
-                    let Some((pname, pspan)) = self.expect_ident("parameter name") else {
-                        self.advance();
-                        break;
-                    };
-                    if self.expect(
+        if self.eat(&TokenKind::Hash)
+            && self
+                .expect(
+                    &TokenKind::LParen,
+                    "Parameter lists use `#(parameter WIDTH = 8)`.",
+                )
+                .is_some()
+        {
+            while !self.is_eof() && !self.check(&TokenKind::RParen) {
+                let is_local = self.eat(&TokenKind::Localparam);
+                if !is_local {
+                    self.eat(&TokenKind::Parameter);
+                }
+                // Optional type/signed/range before parameter name
+                let _ = self.eat(&TokenKind::Integer)
+                    || self.eat(&TokenKind::Logic)
+                    || self.eat(&TokenKind::Reg);
+                let _ = self.eat(&TokenKind::Signed) || self.eat(&TokenKind::Unsigned);
+                let range = self.try_parse_range();
+                let Some((pname, pspan)) = self.expect_ident("parameter name") else {
+                    self.advance();
+                    break;
+                };
+                if self
+                    .expect(
                         &TokenKind::AssignEq,
                         "Assign a default value to each parameter, e.g. `parameter WIDTH = 8`.",
                     )
                     .is_some()
-                    {
-                        if let Some(val) = self.parse_expr() {
-                            let full_span = Self::merge_span(pspan, val.span);
-                            params.push(ParamDecl {
-                                name: pname,
-                                is_local,
-                                range,
-                                value: val,
-                                span: full_span,
-                            });
-                        }
-                    }
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
+                    && let Some(val) = self.parse_expr()
+                {
+                    let full_span = Self::merge_span(pspan, val.span);
+                    params.push(ParamDecl {
+                        name: pname,
+                        is_local,
+                        range,
+                        value: val,
+                        span: full_span,
+                    });
                 }
-                self.expect(
-                    &TokenKind::RParen,
-                    "Close the parameter list with `)`.",
-                );
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
+            self.expect(&TokenKind::RParen, "Close the parameter list with `)`.");
         }
 
         // Optional port list `(...)`
@@ -365,12 +362,12 @@ impl<'a> Parser<'a> {
             }
             // Merge subsequent `reg y;` or `wire y;` onto non-ANSI ports
             for item in &items {
-                if let ModuleItem::Net(n) = item {
-                    if let Some(p) = body_ports.iter_mut().find(|p| p.name == n.name) {
-                        p.net_kind = n.net_kind;
-                        if p.range.is_none() && n.range.is_some() {
-                            p.range = n.range.clone();
-                        }
+                if let ModuleItem::Net(n) = item
+                    && let Some(p) = body_ports.iter_mut().find(|p| p.name == n.name)
+                {
+                    p.net_kind = n.net_kind;
+                    if p.range.is_none() && n.range.is_some() {
+                        p.range = n.range.clone();
                     }
                 }
             }

@@ -211,21 +211,21 @@ pub fn analyze_timing(netlist: &Netlist, config: TimingConfig) -> TimingReport {
 
     // Primary inputs arrive at t = 0
     for port in &netlist.ports {
-        if matches!(port.dir, PortDir::Input | PortDir::InOut) {
-            if let Some(&nid) = netlist.port_nets.get(&port.name) {
-                arrivals.insert(
-                    nid,
-                    NetArrival {
-                        max_ps: 0,
-                        max_depth: 0,
-                        min_ps: 0,
-                        from_seq: false,
-                        driver_cell: None,
-                        prev_net: None,
-                        stage_ps: 0,
-                    },
-                );
-            }
+        if matches!(port.dir, PortDir::Input | PortDir::InOut)
+            && let Some(&nid) = netlist.port_nets.get(&port.name)
+        {
+            arrivals.insert(
+                nid,
+                NetArrival {
+                    max_ps: 0,
+                    max_depth: 0,
+                    min_ps: 0,
+                    from_seq: false,
+                    driver_cell: None,
+                    prev_net: None,
+                    stage_ps: 0,
+                },
+            );
         }
     }
 
@@ -459,16 +459,14 @@ pub fn analyze_timing(netlist: &Netlist, config: TimingConfig) -> TimingReport {
 
     // Also inspect primary output ports for pure combinational circuits
     for port in &netlist.ports {
-        if matches!(port.dir, PortDir::Output | PortDir::InOut) {
-            if let Some(&nid) = netlist.port_nets.get(&port.name) {
-                if let Some(arr) = arrivals.get(&nid) {
-                    if arr.max_ps > critical_delay_ps {
-                        critical_delay_ps = arr.max_ps;
-                        critical_depth = arr.max_depth;
-                        critical_end_net = Some(nid);
-                    }
-                }
-            }
+        if matches!(port.dir, PortDir::Output | PortDir::InOut)
+            && let Some(&nid) = netlist.port_nets.get(&port.name)
+            && let Some(arr) = arrivals.get(&nid)
+            && arr.max_ps > critical_delay_ps
+        {
+            critical_delay_ps = arr.max_ps;
+            critical_depth = arr.max_depth;
+            critical_end_net = Some(nid);
         }
     }
 

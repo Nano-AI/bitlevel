@@ -502,11 +502,11 @@ pub fn collect_module_params(
     }
     for item in &module.items {
         if let ModuleItem::Param(p) = item {
-            if !p.is_local {
-                if let Some(&ov) = overrides.get(&p.name) {
-                    params.insert(p.name.clone(), ov);
-                    continue;
-                }
+            if !p.is_local
+                && let Some(&ov) = overrides.get(&p.name)
+            {
+                params.insert(p.name.clone(), ov);
+                continue;
             }
             if let Some(val) = eval_const_i64(&p.value, &params) {
                 params.insert(p.name.clone(), val);

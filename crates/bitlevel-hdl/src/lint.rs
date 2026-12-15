@@ -132,10 +132,10 @@ pub fn lint_module(module: &Module) -> Vec<Diagnostic> {
                     g.kind,
                     GateKind::Bufif1 | GateKind::Bufif0 | GateKind::Notif1 | GateKind::Notif0
                 );
-                if let Some(out_expr) = g.args.first() {
-                    if let Some(lv) = expr_to_lvalue(out_expr) {
-                        record_lvalue_drivers(&lv, g.span, is_tri, &params, &mut signals);
-                    }
+                if let Some(out_expr) = g.args.first()
+                    && let Some(lv) = expr_to_lvalue(out_expr)
+                {
+                    record_lvalue_drivers(&lv, g.span, is_tri, &params, &mut signals);
                 }
                 for inp in g.args.iter().skip(1) {
                     record_expr_reads(inp, &params, &mut signals);
@@ -156,16 +156,15 @@ pub fn lint_module(module: &Module) -> Vec<Diagnostic> {
                             let mut names = Vec::new();
                             lv.target_names(&mut names);
                             for name in names {
-                                if let Some(meta) = signals.get_mut(&name) {
-                                    if meta.port_dir != Some(PortDir::Input)
-                                        && meta.drivers.is_empty()
-                                    {
-                                        meta.drivers.push(DriverInfo {
-                                            span: inst.span,
-                                            is_tristate: false,
-                                            bit_slice: None,
-                                        });
-                                    }
+                                if let Some(meta) = signals.get_mut(&name)
+                                    && meta.port_dir != Some(PortDir::Input)
+                                    && meta.drivers.is_empty()
+                                {
+                                    meta.drivers.push(DriverInfo {
+                                        span: inst.span,
+                                        is_tristate: false,
+                                        bit_slice: None,
+                                    });
                                 }
                             }
                         }
@@ -286,14 +285,14 @@ fn lint_always_block(
 
     // Register one driver per target driven by this always block
     for (name, (span, is_tri)) in &written_in_block {
-        if let Some(meta) = signals.get_mut(name) {
-            if !meta.is_integer {
-                meta.drivers.push(DriverInfo {
-                    span: *span,
-                    is_tristate: *is_tri,
-                    bit_slice: None,
-                });
-            }
+        if let Some(meta) = signals.get_mut(name)
+            && !meta.is_integer
+        {
+            meta.drivers.push(DriverInfo {
+                span: *span,
+                is_tristate: *is_tri,
+                bit_slice: None,
+            });
         }
     }
 
@@ -301,10 +300,10 @@ fn lint_always_block(
     if is_comb {
         let (must_assigned, may_assigned) = analyze_path_coverage(&ab.body, params, signals);
         for name in may_assigned.difference(&must_assigned) {
-            if let Some(meta) = signals.get(name) {
-                if meta.is_integer {
-                    continue;
-                }
+            if let Some(meta) = signals.get(name)
+                && meta.is_integer
+            {
+                continue;
             }
             let span = written_in_block
                 .get(name)
@@ -325,30 +324,30 @@ fn lint_always_block(
     }
 
     // Incomplete explicit level sensitivity list check: `always @(a)` reading `b`
-    if let AlwaysKind::Event(sens) = &ab.kind {
-        if sens.iter().all(|s| s.edge.is_none()) {
-            let sens_set: BTreeSet<&str> = sens.iter().map(|s| s.signal.as_str()).collect();
-            for read_sig in &read_in_block {
-                if !sens_set.contains(read_sig.as_str())
-                    && !written_in_block.contains_key(read_sig)
+    if let AlwaysKind::Event(sens) = &ab.kind
+        && sens.iter().all(|s| s.edge.is_none())
+    {
+        let sens_set: BTreeSet<&str> = sens.iter().map(|s| s.signal.as_str()).collect();
+        for read_sig in &read_in_block {
+            if !sens_set.contains(read_sig.as_str())
+                && !written_in_block.contains_key(read_sig)
+            {
+                if let Some(meta) = signals.get(read_sig)
+                    && meta.is_integer
                 {
-                    if let Some(meta) = signals.get(read_sig) {
-                        if meta.is_integer {
-                            continue;
-                        }
-                    }
-                    diagnostics.push(
-                        Diagnostic::warning(
-                            SourceKind::Verilog,
-                            "HDL-W008",
-                            format!(
-                                "Signal `{read_sig}` is read in combinational `always` block but missing from sensitivity list"
-                            ),
-                        )
-                        .with_span(ab.span)
-                        .with_hint("Use `always @(*)` or `always_comb` to automatically include all read signals."),
-                    );
+                    continue;
                 }
+                diagnostics.push(
+                    Diagnostic::warning(
+                        SourceKind::Verilog,
+                        "HDL-W008",
+                        format!(
+                            "Signal `{read_sig}` is read in combinational `always` block but missing from sensitivity list"
+                        ),
+                    )
+                    .with_span(ab.span)
+                    .with_hint("Use `always @(*)` or `always_comb` to automatically include all read signals."),
+                );
             }
         }
     }
@@ -597,10 +596,11 @@ fn analyze_path_coverage(
                     let mut covered = BTreeSet::new();
                     for item in items {
                         for pat in &item.patterns {
-                            if let Some(v) = eval_const_i64(pat, params) {
-                                if v >= 0 && (v as usize) < expected {
-                                    covered.insert(v as usize);
-                                }
+                            if let Some(v) = eval_const_i64(pat, params)
+                                && v >= 0
+                                && (v as usize) < expected
+                            {
+                                covered.insert(v as usize);
                             }
                         }
                     }

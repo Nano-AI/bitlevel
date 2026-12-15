@@ -383,10 +383,10 @@ pub fn compile_schematic(
                 name
             });
             let nid = netlist.add_net(net_name, width);
-            if is_clock {
-                if let Some(net) = netlist.nets.get_mut(nid.0 as usize) {
-                    net.is_clock = true;
-                }
+            if is_clock
+                && let Some(net) = netlist.nets.get_mut(nid.0 as usize)
+            {
+                net.is_clock = true;
             }
             root_to_net.insert(*root, nid);
             nid
@@ -400,17 +400,17 @@ pub fn compile_schematic(
 
     // 7. Mark ClockSource nets as clock nets and register top-level clock port if not already present.
     for node in &graph.nodes {
-        if let SchematicNodeKind::ClockSource { .. } = &node.kind {
-            if !node.pins.is_empty() {
-                let pid = PinId {
-                    node: node.id,
-                    index: 0,
-                };
-                if let Some(&nid) = pin_to_net.get(&pid) {
-                    if let Some(net) = netlist.nets.get_mut(nid.0 as usize) {
-                        net.is_clock = true;
-                    }
-                }
+        if let SchematicNodeKind::ClockSource { .. } = &node.kind
+            && !node.pins.is_empty()
+        {
+            let pid = PinId {
+                node: node.id,
+                index: 0,
+            };
+            if let Some(&nid) = pin_to_net.get(&pid)
+                && let Some(net) = netlist.nets.get_mut(nid.0 as usize)
+            {
+                net.is_clock = true;
             }
         }
     }
@@ -619,13 +619,13 @@ pub fn compile_schematic(
     // 9. Multi-driver check: warn when >1 strong non-tristate driver shares a net.
     let mut strong_drivers: BTreeMap<NetId, Vec<String>> = BTreeMap::new();
     for port in &netlist.ports {
-        if matches!(port.dir, PortDir::Input) {
-            if let Some(&nid) = netlist.port_nets.get(&port.name) {
-                strong_drivers
-                    .entry(nid)
-                    .or_default()
-                    .push(format!("input port '{}'", port.name));
-            }
+        if matches!(port.dir, PortDir::Input)
+            && let Some(&nid) = netlist.port_nets.get(&port.name)
+        {
+            strong_drivers
+                .entry(nid)
+                .or_default()
+                .push(format!("input port '{}'", port.name));
         }
     }
     for cell in &netlist.cells {

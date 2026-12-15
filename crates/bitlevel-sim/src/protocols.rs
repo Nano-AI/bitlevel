@@ -125,7 +125,7 @@ pub fn decode_uart(line: &[LogicBit], config: UartConfig) -> Vec<ProtocolFrame> 
                 let ones = byte.count_ones() as u8;
                 let expected_parity = match config.parity {
                     UartParity::Even => (ones % 2) == 1,
-                    UartParity::Odd => (ones % 2) == 0,
+                    UartParity::Odd => ones.is_multiple_of(2),
                     UartParity::None => false,
                 };
                 match sample_at(next_bit_idx) {
@@ -229,7 +229,7 @@ impl UartFixture {
             let ones = byte.count_ones() as u8;
             let p = match self.config.parity {
                 UartParity::Even => (ones % 2) == 1,
-                UartParity::Odd => (ones % 2) == 0,
+                UartParity::Odd => ones.is_multiple_of(2),
                 UartParity::None => false,
             };
             push_bit(&mut self.tx_bit_queue, p);
@@ -347,7 +347,7 @@ pub fn decode_spi(
             if !mosi_bytes.is_empty() || bit_count > 0 {
                 let incomplete = bit_count != 0;
                 let hex: Vec<String> = mosi_bytes.iter().map(|b| format!("{b:02X}")).collect();
-                let label = if let Some(_) = miso {
+                let label = if miso.is_some() {
                     let mhex: Vec<String> = miso_bytes.iter().map(|b| format!("{b:02X}")).collect();
                     format!("SPI MOSI:[{}] MISO:[{}]", hex.join(" "), mhex.join(" "))
                 } else {
@@ -732,11 +732,9 @@ impl I2cSlaveFixture {
                 I2cSlaveState::TxData => {
                     self.bit_idx += 1;
                 }
-                I2cSlaveState::RxMasterAck => {
-                    if sda {
-                        // Master NACKed -> done reading
-                        self.state = I2cSlaveState::Idle;
-                    }
+                I2cSlaveState::RxMasterAck if sda => {
+                    // Master NACKed -> done reading
+                    self.state = I2cSlaveState::Idle;
                 }
                 _ => {}
             }
@@ -1419,12 +1417,12 @@ pub fn decode_mystery(line: &[LogicBit], config: MysteryConfig) -> Vec<ProtocolF
 
             for byte_idx in 1..total_bytes {
                 let mut byte_bits = [false; 8];
-                for b in 0..8 {
+                for (b, slot) in byte_bits.iter_mut().enumerate() {
                     let bit_num = byte_idx * 8 + b;
                     let first = line[pos + bit_num * full + hb / 2];
                     let second = line[pos + bit_num * full + hb + hb / 2];
                     match decode_manchester_pair(first, second, config.encoding) {
-                        Some(v) => byte_bits[b] = v,
+                        Some(v) => *slot = v,
                         None => {
                             ok = false;
                             break;

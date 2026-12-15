@@ -628,28 +628,28 @@ impl<'a> Lexer<'a> {
         };
 
         // Handle SystemVerilog unsized fill literals `'0`, `'1`, `'x`, `'z`
-        if explicit_width.is_none() {
-            if let Some(fill_ch) = self.peek() {
-                let next_is_alnum = self
-                    .peek_at(1)
-                    .map(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    .unwrap_or(false);
-                if !next_is_alnum && matches!(fill_ch, b'0' | b'1' | b'x' | b'X' | b'z' | b'Z') {
-                    self.advance();
-                    let bit = LogicBit::from_char(fill_ch as char).unwrap_or(LogicBit::Zero);
-                    let span = self.span_from(start_line, start_col, start_byte);
-                    self.tokens.push(Token {
-                        kind: TokenKind::Number(NumberLiteral {
-                            width: None,
-                            signed: false,
-                            value: LogicVec::from_bit(bit),
-                            is_fill: true,
-                            is_unsized_dec: false,
-                        }),
-                        span,
-                    });
-                    return;
-                }
+        if explicit_width.is_none()
+            && let Some(fill_ch) = self.peek()
+        {
+            let next_is_alnum = self
+                .peek_at(1)
+                .map(|c| c.is_ascii_alphanumeric() || c == b'_')
+                .unwrap_or(false);
+            if !next_is_alnum && matches!(fill_ch, b'0' | b'1' | b'x' | b'X' | b'z' | b'Z') {
+                self.advance();
+                let bit = LogicBit::from_char(fill_ch as char).unwrap_or(LogicBit::Zero);
+                let span = self.span_from(start_line, start_col, start_byte);
+                self.tokens.push(Token {
+                    kind: TokenKind::Number(NumberLiteral {
+                        width: None,
+                        signed: false,
+                        value: LogicVec::from_bit(bit),
+                        is_fill: true,
+                        is_unsized_dec: false,
+                    }),
+                    span,
+                });
+                return;
             }
         }
 

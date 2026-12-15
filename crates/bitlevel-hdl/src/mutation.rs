@@ -104,54 +104,52 @@ pub fn generate_mutants(netlist: &Netlist, config: &MutationConfig) -> Vec<Mutan
         }
 
         // 1. Inverted gate mutation
-        if config.inverted_gate {
-            if let Some(mutated_kind) = invert_cell_kind(&cell.kind) {
-                let mut mutated = netlist.clone();
-                mutated.cells[cell_idx].kind = mutated_kind.clone();
-                let id = mutants.len();
-                mutants.push(Mutant {
-                    id,
-                    description: format!(
-                        "Inverted gate `{}`: {:?} -> {:?}",
-                        cell.name, cell.kind, mutated_kind
-                    ),
-                    fault: FaultKind::InvertedGate {
-                        cell: cell.id,
-                        cell_name: cell.name.clone(),
-                        original: cell.kind.clone(),
-                        mutated: mutated_kind,
-                    },
-                    netlist: mutated,
-                });
-                if mutants.len() >= limit {
-                    break;
-                }
+        if config.inverted_gate
+            && let Some(mutated_kind) = invert_cell_kind(&cell.kind)
+        {
+            let mut mutated = netlist.clone();
+            mutated.cells[cell_idx].kind = mutated_kind.clone();
+            let id = mutants.len();
+            mutants.push(Mutant {
+                id,
+                description: format!(
+                    "Inverted gate `{}`: {:?} -> {:?}",
+                    cell.name, cell.kind, mutated_kind
+                ),
+                fault: FaultKind::InvertedGate {
+                    cell: cell.id,
+                    cell_name: cell.name.clone(),
+                    original: cell.kind.clone(),
+                    mutated: mutated_kind,
+                },
+                netlist: mutated,
+            });
+            if mutants.len() >= limit {
+                break;
             }
         }
 
         // 2. Swapped MUX branch mutation
-        if config.swapped_branch {
-            if let CellKind::Mux { select_bits: 1 } = cell.kind {
-                if let (Some(&d0), Some(&d1)) = (cell.inputs.get("d0"), cell.inputs.get("d1")) {
-                    if d0 != d1 {
-                        let mut mutated = netlist.clone();
-                        mutated.cells[cell_idx].inputs.insert("d0".into(), d1);
-                        mutated.cells[cell_idx].inputs.insert("d1".into(), d0);
-                        let id = mutants.len();
-                        mutants.push(Mutant {
-                            id,
-                            description: format!("Swapped branches (d0 <-> d1) on mux `{}`", cell.name),
-                            fault: FaultKind::SwappedBranch {
-                                cell: cell.id,
-                                cell_name: cell.name.clone(),
-                            },
-                            netlist: mutated,
-                        });
-                        if mutants.len() >= limit {
-                            break;
-                        }
-                    }
-                }
+        if config.swapped_branch
+            && let CellKind::Mux { select_bits: 1 } = cell.kind
+            && let (Some(&d0), Some(&d1)) = (cell.inputs.get("d0"), cell.inputs.get("d1"))
+            && d0 != d1
+        {
+            let mut mutated = netlist.clone();
+            mutated.cells[cell_idx].inputs.insert("d0".into(), d1);
+            mutated.cells[cell_idx].inputs.insert("d1".into(), d0);
+            let id = mutants.len();
+            mutants.push(Mutant {
+                id,
+                description: format!("Swapped branches (d0 <-> d1) on mux `{}`", cell.name),
+                fault: FaultKind::SwappedBranch {
+                    cell: cell.id,
+                    cell_name: cell.name.clone(),
+                },
+                netlist: mutated,
+            });
+            if mutants.len() >= limit {
+                break;
             }
         }
 

@@ -288,12 +288,12 @@ impl LogicVec {
 
     /// Returns `true` if any bit is `X`.
     pub fn has_unknown(&self) -> bool {
-        self.bits.iter().any(|&b| b == LogicBit::X)
+        self.bits.contains(&LogicBit::X)
     }
 
     /// Returns `true` if any bit is `Z`.
     pub fn has_high_z(&self) -> bool {
-        self.bits.iter().any(|&b| b == LogicBit::Z)
+        self.bits.contains(&LogicBit::Z)
     }
 
     /// Convert to `u64` if all bits are known (`0`/`1`) and width fits in 64 bits.
@@ -462,8 +462,8 @@ impl LogicVec {
     pub fn shl(&self, amount: usize) -> Self {
         let w = self.width();
         let mut bits = vec![LogicBit::Zero; w];
-        for i in amount..w {
-            bits[i] = self.bits[i - amount];
+        if amount < w {
+            bits[amount..w].copy_from_slice(&self.bits[..w - amount]);
         }
         Self { bits }
     }
@@ -472,8 +472,8 @@ impl LogicVec {
     pub fn shr_logical(&self, amount: usize) -> Self {
         let w = self.width();
         let mut bits = vec![LogicBit::Zero; w];
-        for i in 0..w.saturating_sub(amount) {
-            bits[i] = self.bits[i + amount];
+        if amount < w {
+            bits[..w - amount].copy_from_slice(&self.bits[amount..w]);
         }
         Self { bits }
     }
@@ -483,8 +483,8 @@ impl LogicVec {
         let w = self.width();
         let sign = self.bits.last().copied().unwrap_or(LogicBit::Zero);
         let mut bits = vec![sign; w];
-        for i in 0..w.saturating_sub(amount) {
-            bits[i] = self.bits[i + amount];
+        if amount < w {
+            bits[..w - amount].copy_from_slice(&self.bits[amount..w]);
         }
         Self { bits }
     }

@@ -473,14 +473,14 @@ impl<'a> SynthContext<'a> {
         for item in &self.module.items {
             match item {
                 ModuleItem::Net(n) => {
-                    if let Some(init) = &n.init {
-                        if let Some(&dst) = self.signals.get(&n.name) {
-                            let dst_w = self.net_width(dst);
-                            if !self.try_synth_tristate_to_target(init, dst, &base_env) {
-                                if let Some(val) = self.synth_expr(init, Some(dst_w), &base_env) {
-                                    self.drive_net(dst, val);
-                                }
-                            }
+                    if let Some(init) = &n.init
+                        && let Some(&dst) = self.signals.get(&n.name)
+                    {
+                        let dst_w = self.net_width(dst);
+                        if !self.try_synth_tristate_to_target(init, dst, &base_env)
+                            && let Some(val) = self.synth_expr(init, Some(dst_w), &base_env)
+                        {
+                            self.drive_net(dst, val);
                         }
                     }
                 }
@@ -517,12 +517,11 @@ impl<'a> SynthContext<'a> {
 
     fn synth_continuous_assign(&mut self, ca: &ContinuousAssign, env: &BTreeMap<String, NetId>) {
         // Direct tri-state assignment to whole signal: bind TriBuf output straight to target net!
-        if let LValue::Ident(name, _) = &ca.lhs {
-            if let Some(&dst) = self.signals.get(name) {
-                if self.try_synth_tristate_to_target(&ca.rhs, dst, env) {
-                    return;
-                }
-            }
+        if let LValue::Ident(name, _) = &ca.lhs
+            && let Some(&dst) = self.signals.get(name)
+            && self.try_synth_tristate_to_target(&ca.rhs, dst, env)
+        {
+            return;
         }
 
         let target_w = self.lvalue_width(&ca.lhs);
@@ -555,16 +554,16 @@ impl<'a> SynthContext<'a> {
                 self.add_tribuf(d, c, Some(target));
                 return true;
             }
-        } else if is_all_high_z(then_expr) {
-            if let (Some(c), Some(d)) = (
+        } else if is_all_high_z(then_expr)
+            && let (Some(c), Some(d)) = (
                 self.synth_expr(cond, Some(1), env),
                 self.synth_expr(else_expr, Some(target_w), env),
-            ) {
-                let c1 = self.as_1bit(c);
-                let not_c = self.add_unary(CellKind::Not, c1, None);
-                self.add_tribuf(d, not_c, Some(target));
-                return true;
-            }
+            )
+        {
+            let c1 = self.as_1bit(c);
+            let not_c = self.add_unary(CellKind::Not, c1, None);
+            self.add_tribuf(d, not_c, Some(target));
+            return true;
         }
         false
     }
@@ -618,15 +617,16 @@ impl<'a> SynthContext<'a> {
                     return;
                 };
                 let dst_w = self.net_width(dst);
-                if let Some(idx) = eval_const_i64(index, &self.params) {
-                    if idx >= 0 && (idx as usize) < dst_w {
-                        let bit_src = self.resize_net(src, 1);
-                        let slots = self
-                            .partial_drivers
-                            .entry(name.clone())
-                            .or_insert_with(|| vec![None; dst_w]);
-                        slots[idx as usize] = Some(bit_src);
-                    }
+                if let Some(idx) = eval_const_i64(index, &self.params)
+                    && idx >= 0
+                    && (idx as usize) < dst_w
+                {
+                    let bit_src = self.resize_net(src, 1);
+                    let slots = self
+                        .partial_drivers
+                        .entry(name.clone())
+                        .or_insert_with(|| vec![None; dst_w]);
+                    slots[idx as usize] = Some(bit_src);
                 }
             }
             LValue::PartSelect {
@@ -650,24 +650,24 @@ impl<'a> SynthContext<'a> {
                 if let (Some(h), Some(l)) = (
                     eval_const_i64(msb, &self.params),
                     eval_const_i64(lsb, &self.params),
-                ) {
-                    if h >= 0 && l >= 0 {
-                        let (hi, lo) = if h >= l {
-                            (h as usize, l as usize)
-                        } else {
-                            (l as usize, h as usize)
-                        };
-                        let slice_w = hi - lo + 1;
-                        let fit = self.resize_net(src, slice_w);
-                        let bits = self.split_all_bits(fit);
-                        let slots = self
-                            .partial_drivers
-                            .entry(name.clone())
-                            .or_insert_with(|| vec![None; dst_w]);
-                        for (offset, bit_net) in bits.into_iter().enumerate() {
-                            if lo + offset < dst_w {
-                                slots[lo + offset] = Some(bit_net);
-                            }
+                ) && h >= 0
+                    && l >= 0
+                {
+                    let (hi, lo) = if h >= l {
+                        (h as usize, l as usize)
+                    } else {
+                        (l as usize, h as usize)
+                    };
+                    let slice_w = hi - lo + 1;
+                    let fit = self.resize_net(src, slice_w);
+                    let bits = self.split_all_bits(fit);
+                    let slots = self
+                        .partial_drivers
+                        .entry(name.clone())
+                        .or_insert_with(|| vec![None; dst_w]);
+                    for (offset, bit_net) in bits.into_iter().enumerate() {
+                        if lo + offset < dst_w {
+                            slots[lo + offset] = Some(bit_net);
                         }
                     }
                 }
@@ -748,11 +748,11 @@ impl<'a> SynthContext<'a> {
                 let c1 = self.as_1bit(ctrl);
                 ctrl = self.add_unary(CellKind::Not, c1, None);
             }
-            if let LValue::Ident(name, _) = &out_lv {
-                if let Some(&dst) = self.signals.get(name) {
-                    self.add_tribuf(data, ctrl, Some(dst));
-                    return;
-                }
+            if let LValue::Ident(name, _) = &out_lv
+                && let Some(&dst) = self.signals.get(name)
+            {
+                self.add_tribuf(data, ctrl, Some(dst));
+                return;
             }
             let y = self.add_tribuf(data, ctrl, None);
             self.bind_lvalue(&out_lv, y);
@@ -769,13 +769,13 @@ impl<'a> SynthContext<'a> {
             } else {
                 CellKind::Buf
             };
-            if let LValue::Ident(name, _) = &out_lv {
-                if let Some(&dst) = self.signals.get(name) {
-                    let w = self.net_width(dst);
-                    let inp_fit = self.resize_net(inp, w);
-                    self.add_unary(cell_kind, inp_fit, Some(dst));
-                    return;
-                }
+            if let LValue::Ident(name, _) = &out_lv
+                && let Some(&dst) = self.signals.get(name)
+            {
+                let w = self.net_width(dst);
+                let inp_fit = self.resize_net(inp, w);
+                self.add_unary(cell_kind, inp_fit, Some(dst));
+                return;
             }
             let y = self.add_unary(cell_kind, inp, None);
             self.bind_lvalue(&out_lv, y);
@@ -964,12 +964,12 @@ impl<'a> SynthContext<'a> {
                 );
             if pin_looks_output {
                 if let Some(lv) = expr_as_lvalue(expr) {
-                    if let LValue::Ident(name, _) = &lv {
-                        if let Some(&net) = self.signals.get(name) {
-                            max_w = max_w.max(self.net_width(net));
-                            outs.insert(pin_name, net);
-                            continue;
-                        }
+                    if let LValue::Ident(name, _) = &lv
+                        && let Some(&net) = self.signals.get(name)
+                    {
+                        max_w = max_w.max(self.net_width(net));
+                        outs.insert(pin_name, net);
+                        continue;
                     }
                     let tmp = self.fresh_net("inst_out", self.lvalue_width(&lv).unwrap_or(1));
                     max_w = max_w.max(self.net_width(tmp));
@@ -1074,37 +1074,36 @@ impl<'a> SynthContext<'a> {
         // Unwrap single-statement `begin ... end` wrapper for reset-pattern matching
         let unwrapped_body = unwrap_single_block(&ab.body);
 
-        if let Some(rst_item) = async_rst_item {
-            if let Some(&raw_rst) = self.signals.get(&rst_item.signal) {
-                let active_low = rst_item.edge == Some(EdgeKind::Negedge);
-                let active_high_rst = if active_low {
-                    let r1 = self.as_1bit(raw_rst);
-                    self.add_unary(CellKind::Not, r1, None)
-                } else {
-                    self.as_1bit(raw_rst)
-                };
-                async_rst_net = Some(active_high_rst);
+        if let Some(rst_item) = async_rst_item
+            && let Some(&raw_rst) = self.signals.get(&rst_item.signal)
+        {
+            let active_low = rst_item.edge == Some(EdgeKind::Negedge);
+            let active_high_rst = if active_low {
+                let r1 = self.as_1bit(raw_rst);
+                self.add_unary(CellKind::Not, r1, None)
+            } else {
+                self.as_1bit(raw_rst)
+            };
+            async_rst_net = Some(active_high_rst);
 
-                // Match `if (rst) <reset_branch> else <normal_branch>` or `if (!rst_n) ...`
-                if let Stmt::If {
-                    cond,
+            // Match `if (rst) <reset_branch> else <normal_branch>` or `if (!rst_n) ...`
+            if let Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } = unwrapped_body
+                && cond_matches_reset(cond, &rst_item.signal, active_low)
+            {
+                extract_const_reset_values(
                     then_branch,
-                    else_branch,
-                    ..
-                } = unwrapped_body
-                {
-                    if cond_matches_reset(cond, &rst_item.signal, active_low) {
-                        extract_const_reset_values(
-                            then_branch,
-                            &self.params,
-                            &self.signals,
-                            &self.netlist,
-                            &mut reset_values,
-                        );
-                        if let Some(eb) = else_branch {
-                            body_for_d = eb.as_ref();
-                        }
-                    }
+                    &self.params,
+                    &self.signals,
+                    &self.netlist,
+                    &mut reset_values,
+                );
+                if let Some(eb) = else_branch {
+                    body_for_d = eb.as_ref();
                 }
             }
         }
@@ -1166,14 +1165,14 @@ impl<'a> SynthContext<'a> {
             }
             Stmt::Assign { lhs, rhs, .. } => {
                 // Integer loop variable update?
-                if let LValue::Ident(name, _) = lhs {
-                    if !self.signals.contains_key(name) {
-                        let mut merged_params = self.params.clone();
-                        merged_params.extend(int_vars.iter().map(|(k, v)| (k.clone(), *v)));
-                        if let Some(val) = eval_const_i64(rhs, &merged_params) {
-                            int_vars.insert(name.clone(), val);
-                            return;
-                        }
+                if let LValue::Ident(name, _) = lhs
+                    && !self.signals.contains_key(name)
+                {
+                    let mut merged_params = self.params.clone();
+                    merged_params.extend(int_vars.iter().map(|(k, v)| (k.clone(), *v)));
+                    if let Some(val) = eval_const_i64(rhs, &merged_params) {
+                        int_vars.insert(name.clone(), val);
+                        return;
                     }
                 }
                 let target_w = self.lvalue_width(lhs);
@@ -1522,27 +1521,27 @@ impl<'a> SynthContext<'a> {
                     env.get(name).copied(),
                     eval_const_i64(msb, &merged_params),
                     eval_const_i64(lsb, &merged_params),
-                ) {
-                    if h >= 0 && l >= 0 {
-                        let (hi, lo) = if h >= l {
-                            (h as usize, l as usize)
-                        } else {
-                            (l as usize, h as usize)
-                        };
-                        let w = self.net_width(cur);
-                        let slice_w = hi - lo + 1;
-                        let fit = self.resize_net(val, slice_w);
-                        let new_bits = self.split_all_bits(fit);
-                        let mut bits = self.split_all_bits(cur);
-                        for (off, nb) in new_bits.into_iter().enumerate() {
-                            if lo + off < w {
-                                bits[lo + off] = nb;
-                            }
+                ) && h >= 0
+                    && l >= 0
+                {
+                    let (hi, lo) = if h >= l {
+                        (h as usize, l as usize)
+                    } else {
+                        (l as usize, h as usize)
+                    };
+                    let w = self.net_width(cur);
+                    let slice_w = hi - lo + 1;
+                    let fit = self.resize_net(val, slice_w);
+                    let new_bits = self.split_all_bits(fit);
+                    let mut bits = self.split_all_bits(cur);
+                    for (off, nb) in new_bits.into_iter().enumerate() {
+                        if lo + off < w {
+                            bits[lo + off] = nb;
                         }
-                        bits.reverse();
-                        let updated = self.add_concat(&bits);
-                        env.insert(name.clone(), updated);
                     }
+                    bits.reverse();
+                    let updated = self.add_concat(&bits);
+                    env.insert(name.clone(), updated);
                 }
             }
             LValue::Concat(parts, _) => {
@@ -1679,35 +1678,34 @@ impl<'a> SynthContext<'a> {
                 if let (Some(lv), Some(rv)) = (
                     eval_const_i64(lhs, &merged_params),
                     eval_const_i64(rhs, &merged_params),
-                ) {
-                    if let Some(folded) = eval_const_i64(expr, &merged_params) {
-                        let is_cmp = matches!(
-                            op,
-                            BinaryOp::Eq
-                                | BinaryOp::Neq
-                                | BinaryOp::CaseEq
-                                | BinaryOp::CaseNeq
-                                | BinaryOp::Lt
-                                | BinaryOp::Le
-                                | BinaryOp::Gt
-                                | BinaryOp::Ge
-                                | BinaryOp::LogAnd
-                                | BinaryOp::LogOr
-                        );
-                        let _ = (lv, rv);
-                        let w = if is_cmp {
-                            1
-                        } else {
-                            width_hint.unwrap_or_else(|| {
-                                if folded <= 0 {
-                                    1
-                                } else {
-                                    (64 - (folded as u64).leading_zeros()) as usize
-                                }
-                            })
-                        };
-                        return Some(self.add_const(LogicVec::from_i64(folded, w.max(1))));
-                    }
+                ) && let Some(folded) = eval_const_i64(expr, &merged_params)
+                {
+                    let is_cmp = matches!(
+                        op,
+                        BinaryOp::Eq
+                            | BinaryOp::Neq
+                            | BinaryOp::CaseEq
+                            | BinaryOp::CaseNeq
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge
+                            | BinaryOp::LogAnd
+                            | BinaryOp::LogOr
+                    );
+                    let _ = (lv, rv);
+                    let w = if is_cmp {
+                        1
+                    } else {
+                        width_hint.unwrap_or_else(|| {
+                            if folded <= 0 {
+                                1
+                            } else {
+                                (64 - (folded as u64).leading_zeros()) as usize
+                            }
+                        })
+                    };
+                    return Some(self.add_const(LogicVec::from_i64(folded, w.max(1))));
                 }
 
                 match op {
@@ -1903,10 +1901,10 @@ impl<'a> SynthContext<'a> {
             }
             ExprKind::BitSelect { target, index } => {
                 let bus = self.synth_expr_with_ints(target, None, env, int_vars)?;
-                if let Some(idx) = eval_const_i64(index, &merged_params) {
-                    if idx >= 0 {
-                        return Some(self.add_slice(bus, idx as usize, idx as usize));
-                    }
+                if let Some(idx) = eval_const_i64(index, &merged_params)
+                    && idx >= 0
+                {
+                    return Some(self.add_slice(bus, idx as usize, idx as usize));
                 }
                 // Dynamic bit-select -> binary MUX tree
                 let idx_net = self.synth_expr_with_ints(index, None, env, int_vars)?;

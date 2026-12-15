@@ -919,11 +919,11 @@ impl BitPioBlock {
                 continue;
             }
             if sm.config.use_uio_bus {
-                for bit in 0..8 {
+                for (bit, resolved) in uio_resolved_asic.iter_mut().enumerate() {
                     let mask = 1u8 << bit;
                     if (sm.pindirs & mask) != 0 {
                         let drv = LogicBit::from_bool((sm.out_pins & mask) != 0);
-                        uio_resolved_asic[bit] = uio_resolved_asic[bit].resolve_wired(drv);
+                        *resolved = resolved.resolve_wired(drv);
                         uio_oe_any |= mask;
                         if drv == LogicBit::One {
                             uio_out_combined |= mask;
@@ -944,8 +944,8 @@ impl BitPioBlock {
         self.bus.resolve_uio();
 
         // Preserve any multi-SM contention (`X`) on `uio_resolved`
-        for bit in 0..8 {
-            if uio_resolved_asic[bit] == LogicBit::X {
+        for (bit, &resolved) in uio_resolved_asic.iter().enumerate() {
+            if resolved == LogicBit::X {
                 self.bus.uio_resolved[bit] = LogicBit::X;
             }
         }

@@ -223,12 +223,11 @@ mod tests {
                                 .get(&cell.id.0)
                                 .cloned()
                                 .unwrap_or_else(|| reset_value.clone());
-                            if *async_reset {
-                                if let Some(&rst_id) = cell.inputs.get("rst") {
-                                    if self.get_net(rst_id).get(0) == LogicBit::One {
-                                        q = reset_value.clone();
-                                    }
-                                }
+                            if *async_reset
+                                && let Some(&rst_id) = cell.inputs.get("rst")
+                                && self.get_net(rst_id).get(0) == LogicBit::One
+                            {
+                                q = reset_value.clone();
                             }
                             if let Some(&q_net) = cell.outputs.get("q") {
                                 drivers.entry(q_net).or_default().push(q);

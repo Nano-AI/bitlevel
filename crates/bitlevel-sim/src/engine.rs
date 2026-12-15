@@ -378,10 +378,10 @@ impl SimEngine {
     pub fn outputs_map(&self) -> BTreeMap<String, LogicVec> {
         let mut out = BTreeMap::new();
         for port in &self.netlist.ports {
-            if matches!(port.dir, PortDir::Output | PortDir::InOut) {
-                if let Some(v) = self.get_output(&port.name) {
-                    out.insert(port.name.clone(), v.clone());
-                }
+            if matches!(port.dir, PortDir::Output | PortDir::InOut)
+                && let Some(v) = self.get_output(&port.name)
+            {
+                out.insert(port.name.clone(), v.clone());
             }
         }
         out
@@ -760,17 +760,16 @@ impl SimEngine {
                         let we = read_pin_val(cell, &["we", "wen", "wr_en"], &self.net_values)
                             .map(|v| v.get(0))
                             .unwrap_or(LogicBit::Zero);
-                        if we == LogicBit::One {
-                            if let Some(addr) =
+                        if we == LogicBit::One
+                            && let Some(addr) =
                                 read_pin_val(cell, &["addr", "waddr", "a"], &self.net_values)
                                     .and_then(|v| v.to_u64())
-                            {
-                                let din =
-                                    read_pin_val(cell, &["din", "d", "wdata"], &self.net_values)
-                                        .unwrap_or_else(|| LogicVec::unknown(*width))
-                                        .resize_zero(*width);
-                                sram_writes.push((cid, (addr as usize) % (*depth).max(1), din));
-                            }
+                        {
+                            let din =
+                                read_pin_val(cell, &["din", "d", "wdata"], &self.net_values)
+                                    .unwrap_or_else(|| LogicVec::unknown(*width))
+                                    .resize_zero(*width);
+                            sram_writes.push((cid, (addr as usize) % (*depth).max(1), din));
                         }
                     }
                 }
@@ -782,17 +781,15 @@ impl SimEngine {
                         ticked_cpus.push(cid);
                     }
                 }
-                CellKind::BitPioCore { .. } => {
-                    if rising_edge {
-                        let ui_in = read_pin_val(cell, &["ui_in"], &self.net_values)
-                            .and_then(|v| v.to_u64())
-                            .unwrap_or(0) as u8;
-                        let uio_in = read_pin_val(cell, &["uio_in"], &self.net_values)
-                            .and_then(|v| v.to_u64())
-                            .unwrap_or(0) as u8;
-                        let rst = u8::from(is_reset_asserted(cell, &self.net_values));
-                        ticked_pios.push((cid, ui_in, uio_in, rst));
-                    }
+                CellKind::BitPioCore { .. } if rising_edge => {
+                    let ui_in = read_pin_val(cell, &["ui_in"], &self.net_values)
+                        .and_then(|v| v.to_u64())
+                        .unwrap_or(0) as u8;
+                    let uio_in = read_pin_val(cell, &["uio_in"], &self.net_values)
+                        .and_then(|v| v.to_u64())
+                        .unwrap_or(0) as u8;
+                    let rst = u8::from(is_reset_asserted(cell, &self.net_values));
+                    ticked_pios.push((cid, ui_in, uio_in, rst));
                 }
                 _ => {}
             }
@@ -803,10 +800,10 @@ impl SimEngine {
             self.dff_state.insert(cid, val);
         }
         for (cid, addr, val) in sram_writes {
-            if let Some(mem) = self.sram_state.get_mut(&cid) {
-                if addr < mem.len() {
-                    mem[addr] = val;
-                }
+            if let Some(mem) = self.sram_state.get_mut(&cid)
+                && addr < mem.len()
+            {
+                mem[addr] = val;
             }
         }
         for cid in ticked_customs {
@@ -1053,27 +1050,24 @@ fn read_pin_val(
 }
 
 fn is_reset_asserted(cell: &bitlevel_core::Cell, nets: &[LogicVec]) -> bool {
-    if let Some(&rst_net) = cell.inputs.get("rst").or_else(|| cell.inputs.get("reset")) {
-        if nets
+    if let Some(&rst_net) = cell.inputs.get("rst").or_else(|| cell.inputs.get("reset"))
+        && nets
             .get(rst_net.0 as usize)
             .map(|v| v.get(0) == LogicBit::One)
             .unwrap_or(false)
-        {
-            return true;
-        }
+    {
+        return true;
     }
     if let Some(&rst_n_net) = cell
         .inputs
         .get("rst_n")
         .or_else(|| cell.inputs.get("reset_n"))
-    {
-        if nets
+        && nets
             .get(rst_n_net.0 as usize)
             .map(|v| v.get(0) == LogicBit::Zero)
             .unwrap_or(false)
-        {
-            return true;
-        }
+    {
+        return true;
     }
     false
 }
