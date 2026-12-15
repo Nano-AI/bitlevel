@@ -14,10 +14,11 @@
 //! left empty for the board's terminals. Every scene is flat: 2–3 tones per object, state carried by
 //! color + motion + a short sentence-case label, and an undriven output shows a neutral "–".
 
-use crate::contraptions::{self, ContraptionInputs, sentence_case, tween_bool};
+use crate::contraptions::{self, ContraptionInputs, Tick, sentence_case, tween_bool};
 use crate::controller::GameController;
 use crate::hardware_displays::seven_seg_bitmask;
 use crate::theme;
+use bitlevel_core::{ProtocolKind, WaveformTrace};
 use bitlevel_curriculum::ContraptionKind;
 use gpui_kit::*;
 
@@ -43,6 +44,8 @@ pub struct DeviceSnapshot {
     live: ContraptionInputs,
     /// `(port, sentence-case label)` for each output, in level order (used by the readout bench).
     outputs: Vec<(String, String)>,
+    /// State the machine reads from outside the netlist ports (CPU, terminal, panels).
+    extras: Extras,
 }
 
 impl Default for DeviceSnapshot {
@@ -51,47 +54,79 @@ impl Default for DeviceSnapshot {
             kind: ContraptionKind::Generic,
             live: ContraptionInputs::default(),
             outputs: Vec::new(),
+            extras: Extras::default(),
         }
     }
 }
 
-/// Machines with a flat on-board scene. Later tiers return `None` until they get one.
-fn has_scene(kind: ContraptionKind) -> bool {
-    use ContraptionKind::*;
-    matches!(
-        kind,
-        LaunchInterlock
-            | HatchSensor
-            | Airlock
-            | DockingLatches
-            | ReactorAlarm
-            | CameraRouter
-            | DeckLights
-            | BitAbacus
-            | ArcadeScoreboard
-            | DepthGauge
-            | MarqueeSign
-            | PocketCalculator
-            | SevenSegBench
-            | Generic
-    )
+/// Peripheral state copied per frame, only for the machine that shows it.
+#[derive(Debug, Clone, Default)]
+struct Extras {
+    cpu: Option<CpuView>,
+    /// Decoded serial text (UART frames + BL-16 stdout), at most ~1 KB.
+    serial: String,
+    /// 16×16 `0xRRGGBB` framebuffer (OLED panel).
+    pixels: Vec<u32>,
+    /// Decoded bytes on the wire (SPI frame, WS2812B stream).
+    bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct CpuView {
+    pc: u16,
+    regs: [u16; 8],
+    halted: bool,
+    cycles: u64,
+}
+
+/// Framebuffer value of a pixel nobody wrote (`HardwareDisplayState` default).
+const PIXEL_OFF: u32 = 0x111316;
+
+/// Every mission has a machine on the board (Generic missions get the readout bench).
 pub fn snapshot(controller: &GameController) -> Option<DeviceSnapshot> {
     let kind = contraptions::infer_contraption_kind(controller);
-    if !has_scene(kind) {
-        return None;
-    }
     let live = contraptions::live_inputs(controller);
     let outputs = live
         .outputs
         .keys()
         .map(|p| (p.clone(), sentence_case(&controller.port_display_label(p))))
         .collect();
+    let hw = &controller.hardware_displays;
+    let extras = match kind {
+        ContraptionKind::FlightComputer => Extras {
+            cpu: controller.bl16_cpu.as_ref().map(|c| CpuView {
+                pc: c.pc,
+                regs: std::array::from_fn(|r| c.reg(r as u8)),
+                halted: c.halted,
+                cycles: c.stats.cycles,
+            }),
+            ..Default::default()
+        },
+        ContraptionKind::SerialTerminal => Extras {
+            serial: hw.serial_crt.clone(),
+            ..Default::default()
+        },
+        ContraptionKind::OledPanel => Extras {
+            pixels: hw.pixel_fb.to_vec(),
+            bytes: controller
+                .protocol_frames
+                .iter()
+                .filter(|f| f.protocol == ProtocolKind::Spi && !f.is_error)
+                .flat_map(|f| f.payload_bytes.iter().copied())
+                .collect(),
+            ..Default::default()
+        },
+        ContraptionKind::LedStrip => Extras {
+            bytes: ws2812_bytes(&high_runs(&controller.waveform, "uo_out")),
+            ..Default::default()
+        },
+        _ => Extras::default(),
+    };
     Some(DeviceSnapshot {
         kind,
         live,
         outputs,
+        extras,
     })
 }
 
@@ -140,7 +175,19 @@ impl DeviceSnapshot {
             ContraptionKind::MarqueeSign => scene_marquee(&mut p, d),
             ContraptionKind::PocketCalculator => scene_calculator(&mut p, d),
             ContraptionKind::SevenSegBench => scene_hex_digit(&mut p, d),
-            _ => scene_readouts(&mut p, d),
+            ContraptionKind::ElevatorCall => scene_elevator(&mut p, d),
+            ContraptionKind::PhotoFinish => scene_photo_finish(&mut p, d),
+            ContraptionKind::DockingCodeLatch => scene_code_latch(&mut p, d),
+            ContraptionKind::ConveyorCounter => scene_conveyor(&mut p, d),
+            ContraptionKind::TickerTape => scene_ticker(&mut p, d),
+            ContraptionKind::CargoLockers => scene_lockers(&mut p, d),
+            ContraptionKind::VaultDoor => scene_vault(&mut p, d),
+            ContraptionKind::BaggageBelt => scene_baggage(&mut p, d),
+            ContraptionKind::FlightComputer => scene_flight_computer(&mut p, d),
+            ContraptionKind::SerialTerminal => scene_terminal(&mut p, d),
+            ContraptionKind::OledPanel => scene_oled(&mut p, d),
+            ContraptionKind::LedStrip => scene_led_strip(&mut p, d),
+            ContraptionKind::Generic => scene_readouts(&mut p, d),
         };
         p.text(&label, CX, label_y, 11.0, theme::INK_2, Align::Center);
     }
@@ -164,6 +211,27 @@ impl DeviceSnapshot {
     /// Eased mechanism position keyed on `port` moving toward `active`.
     fn ease(&self, port: &str, active: bool) -> f32 {
         tween_bool(&self.live, port, active)
+    }
+
+    /// `1.0` right after `port` changed, easing to `0.0` (slides one slot on every new value).
+    fn slide(&self, port: &str) -> f32 {
+        1.0 - tween_bool(&self.live, port, true)
+    }
+
+    /// `port` after each of the last `n` clock ticks, oldest first.
+    fn series(&self, port: &str, n: usize) -> Vec<Option<u64>> {
+        let ticks = &self.live.ticks;
+        ticks[ticks.len().saturating_sub(n)..]
+            .iter()
+            .map(|t| t.get(port).copied().flatten())
+            .collect()
+    }
+
+    /// Every port's value right now, in the same shape as a recorded tick.
+    fn current_tick(&self) -> Tick {
+        let ins = self.live.inputs.keys().map(|k| (k.clone(), Some(self.i(k))));
+        let outs = self.live.outputs.keys().map(|k| (k.clone(), self.o(k)));
+        ins.chain(outs).collect()
     }
 }
 
@@ -604,6 +672,556 @@ fn scene_readouts(p: &mut Pen, d: &DeviceSnapshot) -> String {
     String::new()
 }
 
+/// 2.01: cargo lift. CALL BTN latches the call lamp and sends the car up; ARRIVED clears it.
+fn scene_elevator(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let call = d.lit("q");
+    let pressed = d.i("s") & 1 != 0;
+    let arrived = d.i("r") & 1 != 0;
+    let m = d.ease("q", call == Some(true));
+
+    // Shaft with the deck floor on top and the cargo bay below.
+    p.rect(CX - 20.0, 12.0, 40.0, 120.0, 2.0, theme::STEEL_950);
+    p.rect(SX, 54.0, SW, 3.0, 0.0, theme::STEEL_500);
+    p.rect(SX, 130.0, SW, 3.0, 0.0, theme::STEEL_500);
+    let cy = 94.0 - 76.0 * m;
+    p.rect(CX - 15.0, cy, 30.0, 36.0, 2.0, theme::STEEL_RIM_HI);
+    p.rect(CX - 10.0, cy + 6.0, 20.0, 12.0, 1.0, theme::STEEL_700);
+    p.line(CX, 12.0, CX, cy, 1.0, theme::STEEL_600);
+
+    // Call panel on the deck: the button, and the lamp it latches.
+    p.rect(CX + 26.0, 18.0, 22.0, 32.0, 3.0, theme::STEEL_700);
+    p.circle(CX + 37.0, 27.0, 5.0, if pressed { theme::AMBER } else { theme::STEEL_500 });
+    p.lamp(CX + 37.0, 42.0, 4.5, call, theme::LAMP_AMBER_BOT);
+    p.text("Call", CX + 37.0, 62.0, 11.0, theme::INK_3, Align::Center);
+
+    // Bay side: idle lamp and the arrival sensor.
+    p.lamp(SX + 14.0, 112.0, 5.5, d.lit("q_n"), theme::LAMP_GREEN_BOT);
+    p.text("Idle", SX + 14.0, 123.0, 11.0, theme::INK_3, Align::Center);
+    p.circle(CX + 28.0, 122.0, 3.0, if arrived { theme::SIG_ONE } else { theme::STEEL_600 });
+
+    match call {
+        Some(true) if !pressed => "Button up, call held".into(),
+        Some(true) => "Call pressed".into(),
+        Some(false) => "Car idle".into(),
+        None => "–".into(),
+    }
+}
+
+/// 2.02: finish-line camera. The film strip shows FROZEN BIT after each shutter tick.
+fn scene_photo_finish(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let frozen = d.lit("q");
+    let sensor = d.i("d") & 1 != 0;
+    let shutter = d.i("clk") & 1 != 0;
+
+    // Camera above the line; the lens flashes while the shutter is high.
+    p.rect(CX - 14.0, 14.0, 28.0, 18.0, 3.0, theme::STEEL_RIM_HI);
+    p.circle(CX, 23.0, 5.5, if shutter { theme::AMBER } else { theme::STEEL_700 });
+
+    // Track with the finish line; the runner reaches it while the sensor is high.
+    p.rect(SX, 44.0, SW, 26.0, 2.0, theme::STEEL_700);
+    p.rect(CX - 1.0, 44.0, 2.0, 26.0, 0.0, theme::INK_3);
+    let rx = SX + 8.0 + (CX - SX - 14.0) * d.ease("d", sensor);
+    runner(p, rx, 57.0, if sensor { theme::AMBER } else { theme::INK_3 });
+
+    // Film strip: one frame per tick, newest on the right.
+    let frames = d.series("q", 6);
+    p.rect(SX + 2.0, 84.0, SW - 4.0, 30.0, 2.0, theme::STEEL_950);
+    let fx0 = SX + SW - 2.0 - 16.0 * frames.len() as f32;
+    for (k, f) in frames.iter().enumerate() {
+        let fx = fx0 + 16.0 * k as f32 + 1.0;
+        let caught = *f == Some(1);
+        p.rect(fx, 89.0, 14.0, 20.0, 1.0, if caught { theme::STEEL_600 } else { theme::STEEL_800 });
+        if caught {
+            runner(p, fx + 7.0, 99.0, theme::SIG_ONE);
+        }
+    }
+
+    match frozen {
+        Some(v) => format!("Frozen bit {}", u8::from(v)),
+        None => "–".into(),
+    }
+}
+
+/// A runner glyph: head + body block, centred on `(x, y)`.
+fn runner(p: &mut Pen, x: f32, y: f32, hex: u32) {
+    p.circle(x, y - 5.0, 2.5, hex);
+    p.rect(x - 2.5, y - 2.0, 5.0, 8.0, 1.5, hex);
+}
+
+/// 2.03: docking clamp. Dials show the input code; the clamp shows what the register holds.
+fn scene_code_latch(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let code = d.o("q");
+    let dials = d.i("d") & 0xFF;
+
+    p.text("Dials", SX + 6.0, 24.0, 11.0, theme::INK_3, Align::Left);
+    for (k, nib) in [dials >> 4, dials & 0xF].into_iter().enumerate() {
+        let x = CX + 8.0 + 22.0 * k as f32;
+        p.circle(x, 24.0, 9.0, theme::STEEL_600);
+        p.mono(&format!("{nib:X}"), x, 24.0, 8.0, theme::INK_2, Align::Center);
+    }
+
+    p.rect(SX + 10.0, 42.0, SW - 20.0, 56.0, 4.0, theme::STEEL_950);
+    digits(p, CX, 50.0, 24.0, 40.0, code, 2, 16);
+
+    // Clamp jaws close on any held code and re-close when it changes.
+    let held = code.is_some_and(|c| c != 0);
+    let gap = 18.0 * (1.0 - d.ease("q", held));
+    let jaw = if held { theme::INK_2 } else { theme::STEEL_RIM_HI };
+    p.rect(CX - 30.0 - gap, 110.0, 28.0, 12.0, 2.0, jaw);
+    p.rect(CX + 2.0 + gap, 110.0, 28.0, 12.0, 2.0, jaw);
+
+    match code {
+        Some(0) => "Clamp released".into(),
+        Some(c) => format!("Clamp holds {c:02X}"),
+        None => "–".into(),
+    }
+}
+
+/// 2.04: crate counter. Two hex digits of CRATE CNT, crates slide one slot per count, beacon at 0xFF.
+fn scene_conveyor(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let count = d.o("count");
+    let done = d.lit("tick");
+
+    p.rect(SX + 2.0, 14.0, 74.0, 56.0, 4.0, theme::STEEL_950);
+    digits(p, SX + 39.0, 22.0, 24.0, 40.0, count, 2, 16);
+    beacon(p, SX + SW - 16.0, 36.0, done, d.ease("tick", done == Some(true)), theme::LAMP_AMBER_BOT);
+
+    // Belt: crates move right by one pitch whenever the count changes.
+    let (by, pitch) = (100.0, 26.0);
+    p.rect(SX, by, SW, 8.0, 2.0, theme::STEEL_600);
+    for k in 0..5 {
+        p.circle(SX + 10.0 + 20.0 * k as f32, by + 12.0, 3.0, theme::STEEL_500);
+    }
+    let shift = pitch * d.slide("count");
+    p.clip(SX, by - 20.0, SW, 20.0, |p| {
+        for k in 0..5 {
+            let x = SX + 4.0 + pitch * k as f32 - shift;
+            p.rect(x, by - 16.0, 18.0, 16.0, 1.0, theme::COPPER_DIM);
+            p.rect(x, by - 10.0, 18.0, 3.0, 0.0, theme::COPPER);
+        }
+    });
+
+    match count {
+        Some(v) if done == Some(true) => format!("{v} crates, batch done"),
+        Some(v) => format!("{v} crates"),
+        None => "–".into(),
+    }
+}
+
+/// 2.05 / 3.04: shift register over a paper tape. Bit 0 prints a dot per tick, the tape slides.
+fn scene_ticker(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let byte = d.o("pout");
+    let out = d.lit("sout");
+
+    // Register cells, bit 7 on the left.
+    let (cw, x0) = (11.0, CX - 47.5);
+    for k in 0..8u64 {
+        let bit = byte.map(|v| v >> (7 - k) & 1 != 0);
+        let fill = match bit {
+            Some(true) => theme::AMBER,
+            Some(false) => theme::STEEL_700,
+            None => theme::STEEL_900,
+        };
+        p.rect(x0 + 12.0 * k as f32, 26.0, cw, 16.0, 2.0, fill);
+    }
+    p.text("Byte", x0, 16.0, 11.0, theme::INK_3, Align::Left);
+    p.mono(&byte.map(|v| format!("{v:02X}")).unwrap_or_else(|| "–".into()), x0 + 95.0, 16.0, 7.0, theme::INK, Align::Right);
+
+    // Bit 0 feeds the print head at the right end of the tape.
+    let head_x = x0 + 84.0 + cw * 0.5;
+    p.line(head_x, 42.0, head_x, 70.0, 2.0, if out == Some(true) { theme::SIG_ONE } else { theme::COPPER_DIM });
+    p.rect(SX + 2.0, 74.0, SW - 4.0, 22.0, 1.0, theme::INK_2);
+    p.rect(head_x - 6.0, 68.0, 12.0, 6.0, 1.0, theme::STEEL_RIM_HI);
+
+    let dots = d.series("sout", 12);
+    let pitch = 8.0;
+    let shift = pitch * d.slide("pout");
+    p.clip(SX + 2.0, 74.0, SW - 4.0, 22.0, |p| {
+        for (k, bit) in dots.iter().rev().enumerate() {
+            let x = head_x - pitch * k as f32 - pitch + shift;
+            match bit {
+                Some(1) => p.circle(x, 85.0, 3.0, theme::STEEL_900),
+                Some(_) => p.circle(x, 85.0, 1.2, theme::STEEL_600),
+                None => {}
+            }
+        }
+    });
+    p.lamp(SX + 10.0, 112.0, 5.0, out, theme::LAMP_GREEN_BOT);
+    p.text("Serial out", SX + 20.0, 112.0, 11.0, theme::INK_3, Align::Left);
+
+    match byte {
+        Some(v) => format!("Byte {v:02X}, out {}", v & 1),
+        None => "–".into(),
+    }
+}
+
+/// 2.06: eight byte lockers. Contents appear as the read ports reveal them; bay 0 is bolted to 0.
+fn scene_lockers(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let cells = locker_values(d);
+    let (r1, r2) = (d.i("raddr1") & 7, d.i("raddr2") & 7);
+    let writing = (d.i("we") & 1 != 0).then_some(d.i("waddr") & 7);
+
+    for (bay, val) in cells.iter().enumerate() {
+        let bay = bay as u64;
+        let x = SX + 3.0 + 24.5 * (bay % 4) as f32;
+        let y = 14.0 + 36.0 * (bay / 4) as f32;
+        let fill = if bay == 0 { theme::STEEL_900 } else { theme::STEEL_700 };
+        p.rect(x, y, 22.0, 32.0, 2.0, fill);
+        p.text(&bay.to_string(), x + 3.0, y + 6.0, 11.0, theme::INK_3, Align::Left);
+        let txt = val.map(|v| format!("{v:02X}")).unwrap_or_else(|| "–".into());
+        p.mono(&txt, x + 11.0, y + 19.0, 7.0, if val.is_some() { theme::INK } else { theme::INK_3 }, Align::Center);
+        if writing == Some(bay) && bay != 0 {
+            p.rect(x, y, 22.0, 3.0, 1.0, theme::AMBER);
+        }
+        if bay == r1 {
+            p.rect(x, y + 29.0, if bay == r2 { 11.0 } else { 22.0 }, 3.0, 1.0, theme::SIG_ONE);
+        }
+        if bay == r2 {
+            let half = if bay == r1 { 11.0 } else { 0.0 };
+            p.rect(x + half, y + 29.0, 22.0 - half, 3.0, 1.0, theme::LAMP_ICE_BOT);
+        }
+    }
+
+    for (k, (port, name, hue)) in [("rdata1", "A", theme::SIG_ONE), ("rdata2", "B", theme::LAMP_ICE_BOT)].into_iter().enumerate() {
+        let x = SX + 3.0 + 50.0 * k as f32;
+        p.rect(x, 94.0, 46.0, 26.0, 3.0, theme::STEEL_950);
+        p.rect(x + 4.0, 104.0, 4.0, 6.0, 1.0, hue);
+        p.text(name, x + 13.0, 107.0, 11.0, theme::INK_2, Align::Left);
+        p.mono(&d.o(port).map(|v| format!("{v:02X}")).unwrap_or_else(|| "–".into()), x + 40.0, 107.0, 9.0, theme::INK, Align::Right);
+    }
+
+    match writing {
+        Some(0) => "Bay 0 stays zero".into(),
+        Some(w) => format!("Writing bay {w}"),
+        None => format!("A reads bay {r1}, B reads bay {r2}"),
+    }
+}
+
+/// Locker contents the read ports have shown since the last clear (bay 0 is always zero).
+fn locker_values(d: &DeviceSnapshot) -> [Option<u64>; 8] {
+    let mut cells = [None; 8];
+    cells[0] = Some(0);
+    let now = d.current_tick();
+    for t in d.live.ticks.iter().chain(std::iter::once(&now)) {
+        let get = |k: &str| t.get(k).copied().flatten();
+        if get("rst") == Some(1) {
+            cells = [None; 8];
+            cells[0] = Some(0);
+        }
+        for (addr, data) in [("raddr1", "rdata1"), ("raddr2", "rdata2")] {
+            if let (Some(a), Some(v)) = (get(addr), get(data)) {
+                cells[(a & 7) as usize] = Some(v);
+            }
+        }
+    }
+    cells
+}
+
+/// 2.08: vault door. The tumbler shows the last four bits clocked in; 1011 retracts the bolts.
+fn scene_vault(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let open = d.lit("match_out");
+    let m = d.ease("match_out", open == Some(true));
+    let (cx, cy) = (CX, 58.0);
+
+    p.rect(SX + 2.0, 16.0, SW - 4.0, 84.0, 4.0, theme::STEEL_700);
+    // Bolts slide into the frame while locked.
+    for dir in [-1.0f32, 1.0] {
+        let reach = 12.0 * (1.0 - m);
+        let x = if dir < 0.0 { cx - 34.0 - reach } else { cx + 34.0 + reach - 12.0 };
+        let hue = if open == Some(true) { theme::STEEL_500 } else { theme::INK_3 };
+        p.rect(x, cy - 4.0, 12.0, 8.0, 2.0, hue);
+    }
+    p.circle(cx, cy, 34.0, theme::STEEL_600);
+    p.circle(cx, cy, 26.0, theme::STEEL_RIM_HI);
+    let spin = 60.0 * m;
+    for k in 0..3 {
+        let tip = rot((cx + 18.0, cy), (cx, cy), spin + 120.0 * k as f32);
+        p.line(cx, cy, tip.0, tip.1, 3.0, theme::STEEL_700);
+    }
+    p.circle(cx, cy, 6.0, if open == Some(true) { theme::AMBER } else { theme::STEEL_700 });
+
+    // Tumbler: last four bits in, newest on the right.
+    let bits = d.series("din", 4);
+    for k in 0..4 {
+        let x = CX - 26.0 + 14.0 * k as f32;
+        p.rect(x - 6.0, 106.0, 12.0, 16.0, 2.0, theme::STEEL_950);
+        let slot = (k + bits.len()).checked_sub(4).and_then(|i| bits[i]);
+        let (txt, hue) = match slot {
+            Some(1) => ("1", theme::AMBER),
+            Some(_) => ("0", theme::INK_2),
+            None => ("–", theme::INK_3),
+        };
+        p.mono(txt, x, 114.0, 8.0, hue, Align::Center);
+    }
+    p.text("Key 1011", CX + 32.0, 114.0, 11.0, theme::INK_3, Align::Left);
+
+    match open {
+        Some(true) => "Bolts open".into(),
+        Some(false) => "Bolts locked".into(),
+        None => "–".into(),
+    }
+}
+
+/// 2.10: baggage belt. Bags queue up from the left; the front bag waits at the chute.
+fn scene_baggage(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let queue = belt_queue(d);
+    let (full, empty) = (d.lit("full"), d.lit("empty"));
+
+    p.lamp(SX + 10.0, 20.0, 5.5, full, theme::LAMP_RED_BOT);
+    p.text("Full", SX + 20.0, 20.0, 11.0, theme::INK_3, Align::Left);
+    p.lamp(CX + 6.0, 20.0, 5.5, empty, theme::LAMP_AMBER_BOT);
+    p.text("Empty", CX + 16.0, 20.0, 11.0, theme::INK_3, Align::Left);
+
+    // Eight slots; the front of the queue sits at the right end of the belt.
+    let (by, pitch) = (66.0, 12.0);
+    p.rect(SX, by, SW, 6.0, 2.0, theme::STEEL_600);
+    for k in 0..5 {
+        p.circle(SX + 10.0 + 20.0 * k as f32, by + 10.0, 3.0, theme::STEEL_500);
+    }
+    let shift = pitch * d.slide("dout");
+    for (k, _) in queue.iter().enumerate() {
+        let x = SX + SW - 12.0 - pitch * k as f32 + if k == 0 { 0.0 } else { shift };
+        let hue = if k == 0 { theme::COPPER } else { theme::COPPER_DIM };
+        p.rect(x, by - 14.0, 10.0, 14.0, 2.0, hue);
+        p.rect(x + 3.0, by - 17.0, 4.0, 3.0, 1.0, theme::STEEL_500);
+    }
+
+    p.rect(SX + SW - 54.0, 92.0, 52.0, 28.0, 3.0, theme::STEEL_950);
+    p.text("Front", SX + SW - 50.0, 106.0, 11.0, theme::INK_3, Align::Left);
+    let front = if empty == Some(true) { None } else { d.o("dout") };
+    p.mono(&front.map(|v| format!("{v:02X}")).unwrap_or_else(|| "–".into()), SX + SW - 7.0, 106.0, 9.0, theme::INK, Align::Right);
+
+    match (full, empty) {
+        (Some(true), _) => "Belt full".into(),
+        (_, Some(true)) => "Belt empty".into(),
+        (None, None) => "–".into(),
+        _ => match queue.len() {
+            1 => "1 bag queued".into(),
+            n => format!("{n} bags queued"),
+        },
+    }
+}
+
+/// Bags on the belt, front first, replayed from the clocked LOAD IN / UNLOAD presses.
+/// The circuit's own EMPTY lamp and RESET always win over the replay.
+fn belt_queue(d: &DeviceSnapshot) -> Vec<u64> {
+    let mut q = std::collections::VecDeque::new();
+    for t in &d.live.ticks {
+        let get = |k: &str| t.get(k).copied().flatten().unwrap_or(0);
+        if get("rst") & 1 != 0 {
+            q.clear();
+            continue;
+        }
+        if get("pop") & 1 != 0 {
+            q.pop_front();
+        }
+        if get("push") & 1 != 0 && q.len() < 8 {
+            q.push_back(get("din"));
+        }
+        if t.get("empty") == Some(&Some(1)) {
+            q.clear();
+        }
+    }
+    if d.lit("empty") == Some(true) {
+        q.clear();
+    }
+    q.into()
+}
+
+/// 4.06 / tier 5: the flight computer. PC as big hex digits, the register file and a halt lamp.
+/// 4.07 (POPCNT unit) shows the input word's bits and the count instead.
+fn scene_flight_computer(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    if d.live.outputs.contains_key("popcnt_out") {
+        let word = d.i("rs1_val") & 0xFFFF;
+        for k in 0..16u64 {
+            let x = SX + 2.0 + 12.4 * (k % 8) as f32;
+            let y = 16.0 + 14.0 * (k / 8) as f32;
+            let on = word >> (15 - k) & 1 != 0;
+            p.rect(x, y, 11.0, 11.0, 2.0, if on { theme::AMBER } else { theme::STEEL_700 });
+        }
+        let count = d.o("popcnt_out");
+        p.rect(SX + 18.0, 52.0, SW - 36.0, 54.0, 4.0, theme::STEEL_950);
+        digits_dec(p, CX, 60.0, 22.0, 38.0, count, 2);
+        return match count {
+            Some(1) => "1 bit set".into(),
+            Some(n) => format!("{n} bits set"),
+            None => "–".into(),
+        };
+    }
+
+    let cpu = d.extras.cpu;
+    let pc = cpu.map(|c| u64::from(c.pc)).or_else(|| d.o("pc"));
+    let halted = cpu.map(|c| c.halted).or_else(|| d.lit("halted"));
+
+    p.text("PC", SX + 4.0, 16.0, 11.0, theme::INK_3, Align::Left);
+    p.rect(SX + 2.0, 24.0, SW - 4.0, 40.0, 4.0, theme::STEEL_950);
+    digits(p, CX - 6.0, 30.0, 15.0, 28.0, pc, 4, 16);
+    let lamp_hex = if halted == Some(true) { theme::LAMP_RED_BOT } else { theme::LAMP_GREEN_BOT };
+    p.lamp(SX + SW - 9.0, 44.0, 5.0, halted.map(|_| true), lamp_hex);
+
+    if let Some(c) = cpu {
+        for (r, v) in c.regs.iter().enumerate() {
+            let x = SX + 4.0 + 50.0 * (r / 4) as f32;
+            let y = 76.0 + 13.0 * (r % 4) as f32;
+            let hue = if r == 1 { theme::AMBER } else { theme::INK };
+            p.text(&format!("R{r}"), x, y, 11.0, theme::INK_3, Align::Left);
+            p.mono(&format!("{v:04X}"), x + 42.0, y, 6.5, hue, Align::Right);
+        }
+    }
+
+    match (halted, cpu) {
+        (Some(true), Some(c)) => format!("Halted, R1 = {}", c.regs[1]),
+        (Some(true), None) => "Halted".into(),
+        (Some(false), Some(c)) if c.cycles > 0 => format!("Running, cycle {}", c.cycles),
+        (Some(false), _) => "Running".into(),
+        (None, _) => "–".into(),
+    }
+}
+
+/// Terminal geometry: columns and rows of the little serial screen.
+const TERM_COLS: usize = 20;
+const TERM_ROWS: usize = 7;
+
+/// 5.06 / 5.10 / 6.07 / 6.S1: serial terminal. Received characters scroll up a small screen.
+fn scene_terminal(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let text = &d.extras.serial;
+    p.rect(SX, 12.0, SW, 108.0, 5.0, theme::STEEL_700);
+    p.rect(SX + 6.0, 18.0, SW - 12.0, 90.0, 3.0, theme::STEEL_950);
+
+    let lines = terminal_lines(text, TERM_COLS, TERM_ROWS);
+    let (x0, y0, lh, cw) = (SX + 10.0, 26.0, 11.0, 3.6);
+    for (k, line) in lines.iter().enumerate() {
+        p.mono(line, x0, y0 + lh * k as f32, 6.0, theme::INK, Align::Left);
+    }
+    let (row, col) = match lines.last() {
+        Some(l) => (lines.len() - 1, l.chars().count()),
+        None => (0, 0),
+    };
+    let col = col.min(TERM_COLS - 1);
+    p.rect(x0 + cw * col as f32, y0 + lh * row as f32 - 3.5, 3.4, 7.0, 0.0, theme::AMBER);
+
+    let n = text.chars().filter(|c| *c != '\n').count();
+    match n {
+        0 => "Waiting for bytes".into(),
+        1 => "1 character received".into(),
+        _ => format!("{n} characters received"),
+    }
+}
+
+/// The last `rows` screen lines of `text`, wrapped at `cols` (a trailing newline opens a fresh line).
+fn terminal_lines(text: &str, cols: usize, rows: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        let chars: Vec<char> = raw.chars().collect();
+        if chars.is_empty() {
+            lines.push(String::new());
+        }
+        lines.extend(chars.chunks(cols.max(1)).map(|c| c.iter().collect::<String>()));
+    }
+    lines.split_off(lines.len().saturating_sub(rows))
+}
+
+/// 6.08: 16×16 OLED instrument lit from the SPI pixel stream, received bytes underneath.
+fn scene_oled(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let (cell, x0, y0) = (5.0, CX - 40.0, 18.0);
+    p.rect(x0 - 5.0, y0 - 5.0, 90.0, 90.0, 4.0, theme::STEEL_700);
+    p.rect(x0, y0, 80.0, 80.0, 1.0, theme::STEEL_950);
+    let mut lit = 0;
+    for (i, &px) in d.extras.pixels.iter().enumerate().take(256) {
+        if px == PIXEL_OFF || px == 0 {
+            continue;
+        }
+        lit += 1;
+        let (x, y) = ((i % 16) as f32, (i / 16) as f32);
+        p.rect(x0 + x * cell + 0.3, y0 + y * cell + 0.3, cell - 0.6, cell - 0.6, 0.5, px);
+    }
+    let bytes = hex_bytes(&d.extras.bytes, 6);
+    p.mono(if bytes.is_empty() { "–" } else { &bytes }, CX, 113.0, 6.0, theme::INK_2, Align::Center);
+    match lit {
+        0 => "Screen blank".into(),
+        n => format!("{n} pixels lit"),
+    }
+}
+
+/// 6.06: eight WS2812B pixels colored from the decoded GRB stream; the data line shows bit 0 live.
+fn scene_led_strip(p: &mut Pen, d: &DeviceSnapshot) -> String {
+    let data_hi = d.o("uo_out").map(|v| v & 1 != 0);
+    p.line(SX, 64.0, SX + 6.0, 64.0, 2.0, if data_hi == Some(true) { theme::SIG_ONE } else { theme::COPPER_DIM });
+    p.rect(SX + 6.0, 50.0, SW - 8.0, 28.0, 3.0, theme::STEEL_600);
+    let leds = ws2812_colors(&d.extras.bytes);
+    for k in 0..8 {
+        let x = SX + 11.0 + 11.5 * k as f32;
+        p.rect(x, 58.0, 9.0, 12.0, 1.5, theme::STEEL_900);
+        if let Some(&c) = leds.get(k).filter(|c| **c != 0) {
+            p.rect(x + 1.0, 59.0, 7.0, 10.0, 1.0, c);
+        }
+    }
+    let bytes = hex_bytes(&d.extras.bytes, 6);
+    p.mono(if bytes.is_empty() { "–" } else { &bytes }, CX, 98.0, 6.0, theme::INK_2, Align::Center);
+    match leds.iter().filter(|c| **c != 0).count() {
+        0 => "Strip dark".into(),
+        1 => "1 LED lit".into(),
+        n => format!("{n} LEDs lit"),
+    }
+}
+
+/// `"9F EF 40"`: the first `n` bytes in hex, `…` when there are more.
+fn hex_bytes(bytes: &[u8], n: usize) -> String {
+    let mut s: Vec<String> = bytes.iter().take(n).map(|b| format!("{b:02X}")).collect();
+    if bytes.len() > n {
+        s.push("…".into());
+    }
+    s.join(" ")
+}
+
+/// Lengths (in cycles) of every completed high pulse on bit 0 of `port` in `trace`.
+fn high_runs(trace: &WaveformTrace, port: &str) -> Vec<u64> {
+    let Some(&idx) = trace.signal_index.get(port) else {
+        return Vec::new();
+    };
+    let mut runs = Vec::new();
+    let mut cur: Option<(bool, u64)> = None;
+    for t in &trace.signals[idx].transitions {
+        let hi = t.value.to_u128().is_some_and(|v| v & 1 == 1);
+        match cur {
+            Some((was, _)) if was == hi => {}
+            Some((was, since)) => {
+                if was {
+                    runs.push(t.cycle - since);
+                }
+                cur = Some((hi, t.cycle));
+            }
+            None => cur = Some((hi, t.cycle)),
+        }
+    }
+    runs
+}
+
+/// WS2812B decode: a long high pulse is a 1, a short one a 0; bits pack MSB-first into bytes.
+/// ponytail: threshold is the midpoint of the shortest and longest pulse seen (5 cycles if all match).
+fn ws2812_bytes(runs: &[u64]) -> Vec<u8> {
+    let (lo, hi) = (runs.iter().min().copied().unwrap_or(0), runs.iter().max().copied().unwrap_or(0));
+    let is_one = |r: u64| if hi > lo { r * 2 > lo + hi } else { r >= 5 };
+    runs.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| b.iter().fold(0u8, |acc, &r| acc << 1 | u8::from(is_one(r))))
+        .collect()
+}
+
+/// GRB byte triples → `0xRRGGBB` per LED.
+fn ws2812_colors(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|c| u32::from(c[1]) << 16 | u32::from(c[0]) << 8 | u32::from(c[2]))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Shared parts
 // ---------------------------------------------------------------------------
@@ -625,16 +1243,25 @@ fn beacon(p: &mut Pen, cx: f32, cy: f32, lit: Option<bool>, m: f32, on_hex: u32)
 
 /// `n` decimal seven-segment digits of `value`, centred on `cx`.
 fn digits_dec(p: &mut Pen, cx: f32, y: f32, dw: f32, dh: f32, value: Option<u64>, n: u32) {
+    digits(p, cx, y, dw, dh, value, n, 10);
+}
+
+/// `n` seven-segment digits of `value` in `base` (10 or 16), centred on `cx`.
+#[allow(clippy::too_many_arguments)]
+fn digits(p: &mut Pen, cx: f32, y: f32, dw: f32, dh: f32, value: Option<u64>, n: u32, base: u64) {
     let gap = dw * 0.3;
     let total = n as f32 * dw + (n - 1) as f32 * gap;
     let x0 = cx - total * 0.5;
-    for k in 0..n {
-        let mask = value.map(|v| {
-            let digit = (v / 10u64.pow(n - 1 - k)) % 10;
-            seven_seg_bitmask(digit as u8)
-        });
+    for (k, mask) in digit_masks(value, n, base).into_iter().enumerate() {
         seven_seg(p, x0 + k as f32 * (dw + gap), y, dw, dh, mask);
     }
+}
+
+/// Segment masks for the `n` low digits of `value` in `base`, most significant first.
+fn digit_masks(value: Option<u64>, n: u32, base: u64) -> Vec<Option<u8>> {
+    (0..n)
+        .map(|k| value.map(|v| seven_seg_bitmask(((v / base.pow(n - 1 - k)) % base) as u8)))
+        .collect()
 }
 
 /// Flat seven-segment digit. `mask` bit 0 = a … bit 6 = g; `None` lights only g in neutral grey ("–").
@@ -816,23 +1443,96 @@ mod tests {
         }
     }
 
-    #[::core::prelude::v1::test]
-    fn tier1_machines_have_scenes_and_board_sized_footprints() {
+    /// Every machine. `paint` matches exhaustively, so each one has a scene; none is excluded.
+    const ALL_KINDS: [ContraptionKind; 26] = {
         use ContraptionKind::*;
-        for kind in [
+        [
             LaunchInterlock, HatchSensor, Airlock, DockingLatches, ReactorAlarm, CameraRouter,
             DeckLights, BitAbacus, ArcadeScoreboard, DepthGauge, MarqueeSign, PocketCalculator,
-            SevenSegBench, Generic,
-        ] {
-            assert!(has_scene(kind));
+            ElevatorCall, PhotoFinish, DockingCodeLatch, ConveyorCounter, TickerTape, CargoLockers,
+            VaultDoor, BaggageBelt, SevenSegBench, FlightComputer, SerialTerminal, OledPanel,
+            LedStrip, Generic,
+        ]
+    };
+
+    #[::core::prelude::v1::test]
+    fn every_machine_has_a_board_sized_footprint() {
+        for kind in ALL_KINDS {
             let (w, h) = snap(kind).world_size();
             // Whole grid cells (16 units each); terminal strip ≈ 12% of the design width.
-            assert_eq!(w, DEVICE_W * DEVICE_SCALE);
-            assert_eq!(w % 16.0, 0.0);
-            assert_eq!(h % 16.0, 0.0);
-            assert!((TERMINAL_STRIP / DEVICE_W - 0.125).abs() < 0.01);
+            assert_eq!(w, DEVICE_W * DEVICE_SCALE, "{kind:?}");
+            assert_eq!(w % 16.0, 0.0, "{kind:?}");
+            assert_eq!(h % 16.0, 0.0, "{kind:?}");
         }
-        assert!(!has_scene(OledPanel));
+        assert!((TERMINAL_STRIP / DEVICE_W - 0.125).abs() < 0.01);
+    }
+
+    fn tick(pairs: &[(&str, u64)]) -> Tick {
+        pairs.iter().map(|&(k, v)| (k.to_string(), Some(v))).collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn counter_digits_follow_the_count() {
+        let masks = digit_masks(Some(0xFE), 2, 16);
+        assert_eq!(masks, vec![Some(seven_seg_bitmask(0xF)), Some(seven_seg_bitmask(0xE))]);
+        assert_eq!(digit_masks(Some(255), 3, 10)[0], Some(seven_seg_bitmask(2)));
+        assert_eq!(digit_masks(None, 2, 16), vec![None, None], "undriven shows dashes");
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_scrolls_and_wraps_as_bytes_arrive() {
+        assert!(terminal_lines("", 4, 2).is_empty());
+        assert_eq!(terminal_lines("BIT", 4, 2), vec!["BIT"]);
+        assert_eq!(terminal_lines("BITLEVEL", 4, 2), vec!["BITL", "EVEL"]);
+        assert_eq!(terminal_lines("BITLEVEL!", 4, 2), vec!["EVEL", "!"], "oldest line scrolls off");
+        assert_eq!(terminal_lines("OK\n", 4, 2), vec!["OK", ""], "newline opens a fresh line");
+    }
+
+    #[::core::prelude::v1::test]
+    fn sequential_history_reads_ticks_oldest_first() {
+        let mut d = snap(ContraptionKind::VaultDoor);
+        d.live.ticks = [1, 0, 1, 1, 0].iter().map(|&b| tick(&[("din", b)])).collect();
+        assert_eq!(d.series("din", 4), vec![Some(0), Some(1), Some(1), Some(0)]);
+        assert_eq!(d.series("din", 9).len(), 5);
+    }
+
+    #[::core::prelude::v1::test]
+    fn lockers_fill_from_reads_and_clear_on_reset() {
+        let mut d = snap(ContraptionKind::CargoLockers);
+        d.live.ticks = vec![
+            tick(&[("raddr1", 3), ("rdata1", 0x42), ("raddr2", 0), ("rdata2", 0)]),
+            tick(&[("raddr1", 3), ("rdata1", 0x42), ("raddr2", 5), ("rdata2", 0x99)]),
+        ];
+        let cells = locker_values(&d);
+        assert_eq!((cells[0], cells[3], cells[5], cells[1]), (Some(0), Some(0x42), Some(0x99), None));
+        d.live.ticks.push(tick(&[("rst", 1), ("raddr1", 1), ("rdata1", 0)]));
+        let cells = locker_values(&d);
+        assert_eq!((cells[1], cells[3]), (Some(0), None), "reset forgets what was seen");
+    }
+
+    #[::core::prelude::v1::test]
+    fn baggage_belt_replays_pushes_and_pops() {
+        let mut d = snap(ContraptionKind::BaggageBelt);
+        d.live.ticks = vec![
+            tick(&[("rst", 1)]),
+            tick(&[("push", 1), ("din", 0x11), ("empty", 0)]),
+            tick(&[("push", 1), ("din", 0x22), ("empty", 0)]),
+            tick(&[("pop", 1), ("empty", 0)]),
+        ];
+        assert_eq!(belt_queue(&d), vec![0x22]);
+        d.live.outputs.insert("empty".into(), LogicVec::from_u64(1, 1));
+        assert!(belt_queue(&d).is_empty(), "the circuit's EMPTY lamp wins");
+    }
+
+    #[::core::prelude::v1::test]
+    fn ws2812_pulse_widths_decode_to_grb_colors() {
+        // 0xFF, 0x00, 0xA5 as long (7) / short (3) high pulses.
+        let bits = |b: u8| (0..8).rev().map(move |i| if b >> i & 1 == 1 { 7 } else { 3 });
+        let runs: Vec<u64> = [0xFF, 0x00, 0xA5].into_iter().flat_map(bits).collect();
+        let bytes = ws2812_bytes(&runs);
+        assert_eq!(bytes, vec![0xFF, 0x00, 0xA5]);
+        assert_eq!(ws2812_colors(&bytes), vec![0x00FFA5]);
+        assert_eq!(hex_bytes(&bytes, 2), "FF 00 …");
     }
 
     #[::core::prelude::v1::test]
