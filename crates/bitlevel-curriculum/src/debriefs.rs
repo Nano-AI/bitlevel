@@ -9,9 +9,11 @@ pub fn objective(id: &LevelId) -> Option<&'static str> {
     Some(match id.0.as_str() {
         "1.01" => "Wire the launch interlock so the silo opens only when both officers turn their keys; with one key or none, the safe lamp stays lit.",
         "1.02" => "Make a warning light (AJAR) that turns on whenever the cargo hatch is open, so nobody launches with it open.",
+        "1.02a" => "Run the airlock pump whenever the suit is sealed or the cycle button is pressed, so the chamber starts filling as soon as anyone begins.",
         "1.03" => "Open the airlock's outer door only for a sealed suit with the cycle button pressed, so nobody steps out unprotected; run the pump if either is on.",
         "1.04" => "Light the docking collar's lamps to show whether both latches are open, only one is shut, or both match, so nobody undocks with a half-shut collar.",
         "1.05" => "Sound the reactor alarm when the core runs hot on low coolant, or radiation shows with the shield down, using as few gates as the small panel holds.",
+        "1.05a" => "Let one switch choose which of two hull cameras reaches the bridge monitor, so the crew can flip between them without rewiring anything.",
         "1.06" => "Build the camera switch so the bridge crew can pick any of the four hull cameras with the channel selector and see it on their one monitor.",
         "1.07" => "Turn on only the deck light whose number is dialed in, and only with the master breaker on, so the bridge lights one compartment at a time.",
         "1.08" => "Make one abacus column add two beads plus a carry from the column before, lighting the sum lamp and passing any carry to the next column.",
@@ -123,7 +125,7 @@ mod tests {
     #[test]
     fn every_campaign_level_has_a_plain_objective() {
         let levels = default_campaign_levels();
-        assert_eq!(levels.len(), 86);
+        assert_eq!(levels.len(), 88);
         for level in levels {
             let id = &level.id.0;
             let text = objective(&level.id).unwrap_or_else(|| panic!("{id}: no objective"));

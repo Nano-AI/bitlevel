@@ -1,4 +1,7 @@
-//! Tier 1: Logic & Combinational Circuits (12 Core Spine + 3 Side-Quests + 1 Fast-Track Trial = 16 levels).
+//! Tier 1: Logic & Combinational Circuits (14 Core Spine + 3 Side-Quests + 1 Fast-Track Trial = 18 levels).
+//!
+//! `1.02a` and `1.05a` are warm-ups: one small move each, slotted in front of the missions that
+//! used to ask for that move cold (OR before 1.03, the 2-way chooser before 1.06).
 
 use crate::catalog::starter_schematic_from_ports;
 use crate::model::{
@@ -12,9 +15,11 @@ pub fn levels() -> Vec<LevelSpec> {
     vec![
         level_1_01_nand(),
         level_1_02_not(),
+        warmup_1_02a_or_from_nand(),
         level_1_03_and_or(),
         level_1_04_nor_xor_xnor(),
         level_1_05_kmap_alarm(),
+        warmup_1_05a_two_way_chooser(),
         level_1_06_mux_demux(),
         level_1_07_decoder_encoder(),
         level_1_08_half_full_adder(),
@@ -161,6 +166,75 @@ Tie input `a` to **both** inputs of a single `NAND` gate (or tie one input to co
     }
 }
 
+/// Warm-up for 1.03: the De Morgan move on its own (OR = NAND of both inputs flipped).
+fn warmup_1_02a_or_from_nand() -> LevelSpec {
+    let ports = vec![
+        PortDef::input("a", 1),
+        PortDef::input("b", 1),
+        PortDef::output("or_out", 1),
+    ];
+    LevelSpec {
+        id: LevelId::new("1.02a"),
+        tier: TierId::Tier1Logic,
+        track: LevelTrack::CoreSpine,
+        mode: LevelMode::Schematic,
+        allowed_modes: vec![LevelMode::Schematic],
+        title: "Either One (OR from NAND)".into(),
+        subtitle: "Flip Both Inputs, Then NAND".into(),
+        summary: "Build OR from two NOTs and one NAND: flip both inputs first, then NAND them.".into(),
+        lesson_markdown: "\
+# Either One: OR from NAND
+
+OR is 1 when at least one input is 1. Turned around, OR is 0 only when **both** inputs are 0.
+
+NAND is 0 only when both of *its* inputs are 1. So flip both inputs first: the NAND now goes to 0 exactly when both originals were 0.
+
+`a | b = NAND(~a, ~b)`
+
+| `a` | `b` | `~a` | `~b` | `or_out` |
+|---|---|---|---|---|
+| `0` | `0` | `1` | `1` | `0` |
+| `0` | `1` | `1` | `0` | `1` |
+| `1` | `0` | `0` | `1` | `1` |
+| `1` | `1` | `0` | `0` | `1` |
+
+## Your Task
+Put a `NOT` on each input, feed both flipped signals into one `NAND`, and wire it to `or_out`."
+            .into(),
+        concepts: vec!["De Morgan's Laws".into(), "Gate Synthesis".into()],
+        prerequisites: vec![LevelId::new("1.02")],
+        unlocks_components: vec![],
+        unlocks_tools: vec![],
+        ports: ports.clone(),
+        hints: four_hints(
+            ("OR, Said Backwards", "OR is `0` only when both inputs are `0`. Every other row is `1`."),
+            ("When Does NAND Say 0?", "NAND outputs `0` only when both its inputs are `1`. What could you feed it so that happens exactly when `a` and `b` are both `0`?"),
+            ("Ghost Blueprint", "`a -> NOT` and `b -> NOT`, then both NOT outputs `-> NAND -> or_out`."),
+            ("Step-by-Step Wiring", "1. Place two `NOT` gates and one `NAND`.\n2. Wire `a` into the first NOT and `b` into the second.\n3. Wire both NOT outputs into the NAND.\n4. Wire `NAND.y -> or_out`.", Some("assign or_out = ~(~a & ~b);")),
+        ),
+        verification_spec: VerificationSpec::TruthTable {
+            vectors: vec![
+                tv("00->0", 0, &[("a", 0, 1), ("b", 0, 1)], &[("or_out", 0, 1)]),
+                tv("01->1", 0, &[("a", 0, 1), ("b", 1, 1)], &[("or_out", 1, 1)]),
+                tv("10->1", 0, &[("a", 1, 1), ("b", 0, 1)], &[("or_out", 1, 1)]),
+                tv("11->1", 0, &[("a", 1, 1), ("b", 1, 1)], &[("or_out", 1, 1)]),
+            ],
+            require_no_x: true,
+        },
+        starters: StarterTemplates {
+            starter_schematic: Some(starter_schematic_from_ports("or_from_nand", &ports)),
+            ..Default::default()
+        },
+        medals: MedalThresholds {
+            par_gates: Some(3),
+            par_delay: Some(2),
+            ..Default::default()
+        },
+        tech_tree_pos: TechTreePos::new(TIER_X + 40.0, 260.0),
+        xp_reward: 70,
+    }
+}
+
 fn level_1_03_and_or() -> LevelSpec {
     let ports = vec![
         PortDef::input("a", 1),
@@ -191,7 +265,7 @@ Notice the beautiful symmetry: inverting the *output* of a NAND gives AND; inver
 Build both `and_out = a & b` and `or_out = a | b` on the same canvas to unlock the `AND` and `OR` primitives in your Component Factory."
             .into(),
         concepts: vec!["De Morgan's Laws".into(), "Double Negation".into(), "Gate Synthesis".into()],
-        prerequisites: vec![LevelId::new("1.02")],
+        prerequisites: vec![LevelId::new("1.02a")],
         unlocks_components: vec!["AND".into(), "OR".into()],
         unlocks_tools: vec!["ComponentFactory".into()],
         ports: ports.clone(),
@@ -375,6 +449,84 @@ Synthesize the minimized `alarm` circuit under the par gate budget."
     }
 }
 
+/// Warm-up for 1.06: one 2:1 chooser, written as two AND rules joined by an OR.
+fn warmup_1_05a_two_way_chooser() -> LevelSpec {
+    let ports = vec![
+        PortDef::input("d0", 1),
+        PortDef::input("d1", 1),
+        PortDef::input("sel", 1),
+        PortDef::output("y", 1),
+    ];
+    let mut vectors = Vec::with_capacity(8);
+    for m in 0u64..8 {
+        let sel = (m >> 2) & 1;
+        let d1 = (m >> 1) & 1;
+        let d0 = m & 1;
+        let y = if sel == 1 { d1 } else { d0 };
+        vectors.push(tv(
+            format!("sel={sel}_d1={d1}_d0={d0}"),
+            0,
+            &[("d0", d0, 1), ("d1", d1, 1), ("sel", sel, 1)],
+            &[("y", y, 1)],
+        ));
+    }
+    LevelSpec {
+        id: LevelId::new("1.05a"),
+        tier: TierId::Tier1Logic,
+        track: LevelTrack::CoreSpine,
+        mode: LevelMode::Schematic,
+        allowed_modes: vec![LevelMode::Schematic],
+        title: "Two-Way Chooser (2:1 MUX)".into(),
+        subtitle: "Let One Bit Pick the Input".into(),
+        summary: "Pass `d0` when `sel` is 0 and `d1` when `sel` is 1, built from NOT, AND and OR.".into(),
+        lesson_markdown: "\
+# Two-Way Chooser (2:1 Multiplexer)
+
+A chooser has two data inputs and one select bit. The select bit decides which input reaches the output:
+
+- `sel = 0`: `y = d0`
+- `sel = 1`: `y = d1`
+
+Write each case as its own rule, then join the rules with OR:
+- `sel` is 0 **and** `d0` is 1: `~sel & d0`
+- `sel` is 1 **and** `d1` is 1: `sel & d1`
+
+`y = (~sel & d0) | (sel & d1)`
+
+Each AND only opens for its own value of `sel`, so the other input can never sneak through.
+
+## Your Task
+Build the chooser for two cameras. Next mission you stack three of them to pick from four."
+            .into(),
+        concepts: vec!["Multiplexers".into(), "Control Signals".into(), "Sum-of-Products (SOP)".into()],
+        prerequisites: vec![LevelId::new("1.05")],
+        unlocks_components: vec![],
+        unlocks_tools: vec![],
+        ports: ports.clone(),
+        hints: four_hints(
+            ("Two Rules, One OR", "`y` copies `d0` when `sel = 0` and copies `d1` when `sel = 1`. Write each case as an AND, then OR them."),
+            ("Which AND Opens?", "An AND fed by `sel` passes its other input only when `sel = 1`. What should the other AND get so it opens only when `sel = 0`?"),
+            ("Ghost Blueprint", "`sel -> NOT`. `AND(NOT sel, d0)` and `AND(sel, d1)`, then both `-> OR -> y`."),
+            ("Step-by-Step Wiring", "1. Place one `NOT`, two `AND` gates and one `OR`.\n2. Wire `sel -> NOT`.\n3. Wire `NOT.y` and `d0` into the first AND.\n4. Wire `sel` and `d1` into the second AND.\n5. OR both AND outputs into `y`.", Some("assign y = (~sel & d0) | (sel & d1);")),
+        ),
+        verification_spec: VerificationSpec::TruthTable {
+            vectors,
+            require_no_x: true,
+        },
+        starters: StarterTemplates {
+            starter_schematic: Some(starter_schematic_from_ports("mux2", &ports)),
+            ..Default::default()
+        },
+        medals: MedalThresholds {
+            par_gates: Some(7),
+            par_delay: Some(4),
+            ..Default::default()
+        },
+        tech_tree_pos: TechTreePos::new(TIER_X + 40.0, 620.0),
+        xp_reward: 110,
+    }
+}
+
 fn level_1_06_mux_demux() -> LevelSpec {
     let ports = vec![
         PortDef::input("d0", 1),
@@ -428,7 +580,7 @@ Multiplexers are everywhere in CPUs: choosing register operands, ALU results, ne
 Wire a 4:1 MUX selecting `d0..d3` based on `sel[1:0]`."
             .into(),
         concepts: vec!["Multiplexers".into(), "Control Signals".into(), "Tree Composition".into()],
-        prerequisites: vec![LevelId::new("1.05")],
+        prerequisites: vec![LevelId::new("1.05a")],
         unlocks_components: vec!["MUX2".into(), "MUX4".into(), "DEMUX".into()],
         unlocks_tools: vec!["BusBundles".into()],
         ports: ports.clone(),
@@ -1283,5 +1435,75 @@ Passing this concise synthesis check unlocks **Tier 2: Sequential Logic & Timing
         },
         tech_tree_pos: TechTreePos::new(TIER_X + 340.0, 20.0),
         xp_reward: 250,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::levels;
+    use crate::model::VerificationSpec;
+    use bitlevel_core::{HintTier, PortDir};
+
+    /// Every 1-bit Tier 1 level's worked `assign` skeleton, wrapped in a module, synthesizes and
+    /// passes the level's own truth table. Covers the warm-ups and the gate missions around them.
+    #[test]
+    fn one_bit_reference_skeletons_pass_their_own_truth_tables() {
+        let mut checked = Vec::new();
+        for lvl in levels() {
+            let skeleton = lvl
+                .hints
+                .iter()
+                .find(|h| h.tier == HintTier::WorkedWalkthrough)
+                .and_then(|h| h.skeleton_code.as_deref());
+            let (Some(body), VerificationSpec::TruthTable { vectors, .. }) = (skeleton, &lvl.verification_spec) else {
+                continue;
+            };
+            if body.contains("module") || lvl.ports.iter().any(|p| p.width != 1) {
+                continue;
+            }
+            let ports: Vec<String> = lvl
+                .ports
+                .iter()
+                .map(|p| {
+                    let dir = if p.dir == PortDir::Input { "input" } else { "output" };
+                    format!("{dir} {}", p.name)
+                })
+                .collect();
+            let src = format!("module ref_top({});\n{body}\nendmodule\n", ports.join(", "));
+            let synth = bitlevel_hdl::synthesize_verilog("ref_top", &src);
+            let netlist = synth
+                .netlist
+                .unwrap_or_else(|| panic!("{}: skeleton does not synthesize: {:?}", lvl.id, synth.diagnostics));
+            let report = bitlevel_sim::verify_truth_table(
+                lvl.id.clone(),
+                &netlist,
+                &bitlevel_sim::ComponentLibrary::new(),
+                vectors,
+                bitlevel_sim::MedalThresholds::default(),
+            );
+            assert!(report.passed, "{}: skeleton fails its truth table: {:?}", lvl.id, report.results);
+            checked.push(lvl.id.0);
+        }
+        for id in ["1.02a", "1.05a"] {
+            assert!(checked.iter().any(|c| c == id), "{id} skeleton was not checked");
+        }
+    }
+
+    /// Each warm-up sits between its neighbours in the chain: previous -> warm-up -> next.
+    #[test]
+    fn warmups_are_wired_into_the_core_chain() {
+        let all = levels();
+        let prereqs = |id: &str| {
+            all.iter()
+                .find(|l| l.id.0 == id)
+                .map(|l| l.prerequisites.iter().map(|p| p.0.clone()).collect::<Vec<_>>())
+                .unwrap_or_else(|| panic!("{id} missing"))
+        };
+        for (prev, warmup, next) in [("1.02", "1.02a", "1.03"), ("1.05", "1.05a", "1.06")] {
+            assert_eq!(prereqs(warmup), vec![prev.to_string()]);
+            assert_eq!(prereqs(next), vec![warmup.to_string()]);
+            let pos = |id: &str| all.iter().position(|l| l.id.0 == id).unwrap();
+            assert!(pos(prev) < pos(warmup) && pos(warmup) < pos(next), "{warmup} out of catalog order");
+        }
     }
 }

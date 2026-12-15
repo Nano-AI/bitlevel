@@ -1,6 +1,6 @@
 //! Player-facing mission layer (codename, goal, machine, payoff script) keyed by level id.
 //!
-//! Supplies concrete avionics and flight-bench framing for all 86 campaign levels without
+//! Supplies concrete avionics and flight-bench framing for all 88 campaign levels without
 //! modifying the underlying `LevelSpec` catalog definitions.
 
 use bitlevel_core::LevelId;
@@ -210,7 +210,26 @@ fn tier1_mission(id: &str) -> Option<MissionBrief> {
                 step(&[("a", 0)], 0, 900, "Hatch swings open. AJAR on."),
                 step(&[("a", 1)], 0, 900, "Latched again."),
             ],
-            Some("1.03 combines NANDs and your inverter into AND and OR."),
+            Some("1.02a uses your inverter to build OR."),
+        ),
+        "1.02a" => brief(
+            "1.02a",
+            "AIRLOCK PUMP",
+            "Run the PUMP if the suit is sealed or cycle is pressed, using only NAND and NOT.",
+            "The airlock pump starts filling the chamber the moment anyone begins the procedure. The parts bin still holds only NAND and NOT, so OR has to be built.",
+            vec![
+                pl("a", "SUIT SEALED", Switch, None),
+                pl("b", "CYCLE", Button, None),
+                pl("or_out", "PUMP", Lamp, Some(Amber)),
+            ],
+            Airlock,
+            vec![
+                step(&[("a", 0), ("b", 0)], 0, 900, "Nobody started. Pump off."),
+                step(&[("a", 1), ("b", 0)], 0, 900, "Suit sealed. Pump spins up."),
+                step(&[("a", 0), ("b", 1)], 0, 900, "Cycle pressed alone. Pump on."),
+                step(&[("a", 1), ("b", 1)], 0, 900, "Both on. Pump keeps running."),
+            ],
+            Some("1.03 adds the outer door, which needs both."),
         ),
         "1.03" => brief(
             "1.03",
@@ -273,7 +292,27 @@ fn tier1_mission(id: &str) -> Option<MissionBrief> {
                 step(&[("a", 0), ("b", 0), ("c", 1), ("d", 1)], 0, 900, "Shield up, radiation. Quiet."),
                 step(&[("a", 0), ("b", 0), ("c", 0), ("d", 1)], 0, 900, "Shield down. Klaxon."),
             ],
-            Some("1.06 routes four camera feeds onto one monitor."),
+            Some("1.05a switches one monitor between two cameras."),
+        ),
+        "1.05a" => brief(
+            "1.05a",
+            "CAMERA SWITCH",
+            "Show CAM 0 on MONITOR when CHANNEL is 0, and CAM 1 when CHANNEL is 1.",
+            "The bridge monitor shows one hull camera at a time. A single channel switch picks which of the two feeds gets through.",
+            vec![
+                pl("d0", "CAM 0", Switch, None),
+                pl("d1", "CAM 1", Switch, None),
+                pl("sel", "CHANNEL", Switch, None),
+                pl("y", "MONITOR", Lamp, Some(Green)),
+            ],
+            CameraRouter,
+            vec![
+                step(&[("d0", 1), ("d1", 0), ("sel", 0)], 0, 900, "Channel 0. Cam 0 on screen."),
+                step(&[("d0", 1), ("d1", 0), ("sel", 1)], 0, 900, "Channel 1. Cam 1 is dark, so is the screen."),
+                step(&[("d0", 1), ("d1", 1), ("sel", 1)], 0, 900, "Cam 1 comes on. The screen follows."),
+                step(&[("d0", 0), ("d1", 1), ("sel", 0)], 0, 900, "Back to channel 0. Cam 0 is off."),
+            ],
+            Some("1.06 stacks three choosers to pick from four cameras."),
         ),
         "1.06" => brief(
             "1.06",
@@ -1879,7 +1918,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn every_campaign_level_has_an_authored_mission() {
         let levels = default_campaign_levels();
-        assert_eq!(levels.len(), 86);
+        assert_eq!(levels.len(), 88);
         for lvl in &levels {
             let m = mission_for(&lvl.id)
                 .unwrap_or_else(|| panic!("missing mission for level {}", lvl.id));

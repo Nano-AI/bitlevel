@@ -52,11 +52,11 @@ mod tests {
     };
 
     #[test]
-    fn campaign_has_exact_86_levels_across_all_6_tiers() {
+    fn campaign_has_exact_88_levels_across_all_6_tiers() {
         let levels = default_campaign_levels();
         let counts = catalog_counts(&levels);
 
-        assert_eq!(counts.core_spine, 62, "expected 62 core spine levels");
+        assert_eq!(counts.core_spine, 64, "expected 64 core spine levels");
         assert_eq!(
             counts.side_quests + counts.stretch_bosses,
             18,
@@ -66,7 +66,7 @@ mod tests {
             counts.placement_trials, 6,
             "expected 6 fast-track placement trials"
         );
-        assert_eq!(counts.total, 86, "expected 86 total playable levels");
+        assert_eq!(counts.total, 88, "expected 88 total playable levels");
 
         for tier in TierId::ALL {
             let tier_lvls = levels_in_tier(tier);
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(bundle, reloaded);
 
         let summary = compute_campaign_summary(&reloaded, &default_campaign_levels());
-        assert_eq!(summary.total_levels, 86);
+        assert_eq!(summary.total_levels, 88);
         assert_eq!(summary.cleared_levels, 2);
         assert_eq!(summary.tiers.len(), 6);
 

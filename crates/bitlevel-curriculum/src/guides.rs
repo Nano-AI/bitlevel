@@ -1,6 +1,6 @@
 //! Guided teaching data: the one-idea concept card shown on mission start and the short list of
 //! board steps that auto-advance as the player builds. Kept beside `LevelSpec` (not inside it) so the
-//! 86 level literals stay untouched.
+//! level literals stay untouched.
 //!
 //! Step copy uses the machine labels from `missions.rs` (KEY 1, HATCH SHUT, ...) because that is
 //! what the player reads on the board.
@@ -109,6 +109,14 @@ pub fn guided_steps(id: &LevelId) -> Vec<GuideStep> {
             s("Flip the hatch switch and watch the lamp", vec![toggle("a")]),
             test("Press Test (⌘⏎)"),
         ],
+        "1.02a" => vec![
+            s("Drag two NOT gates onto the board", vec![place(Not, 2)]),
+            s("Wire SUIT SEALED into one NOT, CYCLE into the other", vec![feeds("a", 1), feeds("b", 1)]),
+            s("Feed both NOT outputs into one NAND", vec![place(Nand, 1)]),
+            s("Wire the NAND output to the PUMP lamp", vec![drives("or_out")]),
+            s("Press CYCLE alone and watch the pump spin", vec![toggle("b")]),
+            test("Press Test (⌘⏎) to check all four cases"),
+        ],
         "1.03" => vec![
             s("Drag a NAND gate onto the board", vec![place(Nand, 1)]),
             s("Wire SUIT SEALED and CYCLE into the NAND", vec![feeds("a", 1), feeds("b", 1)]),
@@ -147,6 +155,14 @@ pub fn guided_steps(id: &LevelId) -> Vec<GuideStep> {
             s("OR the two AND outputs into KLAXON", vec![place(Or, 1), drives("alarm")]),
             s("Drop the shield, raise RADIATION, and listen", vec![toggle("d")]),
             test("Press Test (⌘⏎) to check all sixteen cases"),
+        ],
+        "1.05a" => vec![
+            s("Flip CHANNEL with a NOT", vec![place(Not, 1), feeds("sel", 1)]),
+            s("AND the flipped CHANNEL with CAM 0", vec![place(And, 1), feeds("d0", 1)]),
+            s("AND CHANNEL itself with CAM 1", vec![place(And, 2), feeds("sel", 2), feeds("d1", 1)]),
+            s("OR both AND outputs into MONITOR", vec![place(Or, 1), drives("y")]),
+            s("Flip CHANNEL and watch the monitor change feeds", vec![toggle("sel")]),
+            test("Press Test (⌘⏎) to check all eight cases"),
         ],
         "1.06" => vec![
             s("Drag a splitter and wire CHANNEL into it", vec![feeds("sel", 1)]),
@@ -299,6 +315,11 @@ pub fn concept_for(spec: &LevelSpec) -> Concept {
             "Send the same signal into both NAND inputs and it comes out flipped: 1 becomes 0, 0 becomes 1. That flip is called NOT.",
             Some(Nand),
         ),
+        "1.02a" => (
+            "OR: flip both inputs, then NAND",
+            "OR is 0 only when both inputs are 0. Flip both inputs first and a NAND gives exactly that.",
+            Some(Or),
+        ),
         "1.03" => (
             "AND and OR, built from NAND",
             "AND is a NAND with its output flipped. OR is a NAND with both inputs flipped first.",
@@ -313,6 +334,11 @@ pub fn concept_for(spec: &LevelSpec) -> Concept {
             "Simplify before you build",
             "The klaxon rule reduces to two terms: CORE HOT and COOLANT LOW, or RADIATION with SHIELD UP off. Fewer terms, fewer gates.",
             Some(Or),
+        ),
+        "1.05a" => (
+            "A chooser lets one bit pick the input",
+            "When CHANNEL is 0, CAM 0 reaches MONITOR; when it is 1, CAM 1 does. Each AND opens for one channel and OR joins them.",
+            Some(Mux { select_bits: 1 }),
         ),
         "1.06" => (
             "A multiplexer is a switch for signals",

@@ -87,12 +87,12 @@ pub fn tiny_tapeout_ports() -> Vec<PortDef> {
     ]
 }
 
-/// Returns the complete 86-level BitLevel campaign catalog across Tiers 1–6:
-/// - **62 Core Spine levels** (`12 + 10 + 10 + 10 + 10 + 10`)
+/// Returns the complete 88-level BitLevel campaign catalog across Tiers 1–6:
+/// - **64 Core Spine levels** (`14 + 10 + 10 + 10 + 10 + 10`, Tier 1 counting its two warm-ups)
 /// - **18 Side-Quests & Stretch Bosses** (`3 + 3 + 2 + 2 + 3 + 5`)
 /// - **6 Fast-Track Placement Trials** (`T1-SKIP` .. `T6-SKIP`)
 pub fn default_campaign_levels() -> Vec<LevelSpec> {
-    let mut levels = Vec::with_capacity(86);
+    let mut levels = Vec::with_capacity(88);
     levels.extend(tier1::levels());
     levels.extend(tier2::levels());
     levels.extend(tier3::levels());

@@ -609,6 +609,8 @@ name = "bitlevel-curriculum"
 version = "0.1.0"
 dependencies = [
  "bitlevel-core",
+ "bitlevel-hdl",
+ "bitlevel-sim",
  "dirs 6.0.0",
  "serde",
  "serde_json",

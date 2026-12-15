@@ -18,7 +18,7 @@
 
 - **72px Mission Bar, 300px Interactive Machine Bay & Live Payoff**
   - **72px Avionics Mission Bar** showing the tier mission patch, uppercase mission codename, full goal statement, rectangular checks bar-graph, `BRIEF` flight manual toggle, and `TEST CIRCUIT` trigger.
-  - **300px Interactive Machine Bay** featuring **26 live animated contraptions** across all **86 campaign missions** (starting on `1.01` with the Silo Launch Interlock and scaling through docking latches, elevators, arcade scoreboards, 7-segment benches, flight computers, OLED panels, and serial terminals) wired directly to your circuit's live I/O.
+  - **300px Interactive Machine Bay** featuring **26 live animated contraptions** across all **88 campaign missions** (starting on `1.01` with the Silo Launch Interlock and scaling through docking latches, elevators, arcade scoreboards, 7-segment benches, flight computers, OLED panels, and serial terminals) wired directly to your circuit's live I/O.
   - **Live Circuit Payoff Runs** step your verified circuit through real mission scenarios before awarding Bronze, Silver, Gold, or Silicon medals.
   - **Docked Rectangular Annunciator Test Panel** replaces circular dots with backlit rectangular `0`/`1`/`X`/`Z` lenses, hazard-striped mismatch indicators, and clickable input columns.
 
@@ -27,8 +27,8 @@
   - **Bidirectional line ↔ gate highlighting**: moving the cursor in Verilog highlights the synthesized gates on the PCB, and clicking a gate on the PCB jumps to its source span.
   - **Forced-Verilog Tier 3 missions**, **Replay-in-Verilog** unlocked across Tier 1 and Tier 2 missions, and a dedicated **Verilog Studio** sandbox (`--sandbox 3` or from the Campaign Map) with switches, buttons, LEDs, dual 7-segment hex displays, and pixel output.
 
-- **86-Level, 6-Tier Campaign & 4 Sandboxes**
-  - **62 Core Spine missions**, **18 Side-Quests & Stretch Bosses**, and **6 Fast-Track Placement Trials** (`T1-SKIP` to `T6-SKIP`), with a 4-tier hint system (*Concept Primer* → *Socratic Prompt* → *Blueprint Skeleton* → *Worked Solution* + *Apply Reference Solution*).
+- **88-Level, 6-Tier Campaign & 4 Sandboxes**
+  - **64 Core Spine missions** (Tier 1 includes two warm-ups, `1.02a` OR-from-NAND and `1.05a` two-way chooser), **18 Side-Quests & Stretch Bosses**, and **6 Fast-Track Placement Trials** (`T1-SKIP` to `T6-SKIP`), with a 4-tier hint system (*Concept Primer* → *Socratic Prompt* → *Blueprint Skeleton* → *Worked Solution* + *Apply Reference Solution*).
   - **25 Verified Reference Library ICs** (`NOT`, `ALU8`, `FIFO_8x8`, `BL16_CPU`, `BITPIO_CORE`, `PROTOCOL_ASIC_TOP`, and more), **4 Sandbox Labs** (*Logic & RTL*, *BL-16 Computer*, *Tiny Tapeout ASIC*, *Verilog Studio*), an interactive Campaign Map (`Cmd+M`), and crash-safe atomic persistence.
 
 - **Built-In VIM Modal Code Editor & External Editor Sync**
@@ -66,7 +66,7 @@ BitLevel is organized as a 6-crate Rust 2024 workspace separating pure simulatio
 | `crates/bitlevel-sim` | Simulation & Protocol Engine | Compiled levelized 4-state `SimEngine` with O(1) time-travel snapshots, schematic DRC compiler, STA setup/hold & CDC analyzer, `Bl16Cpu` (single-cycle + 3-stage pipelined), cycle-exact `BitPioMachine`, wire-level protocol decoders & fixtures, unified verification harness |
 | `crates/bitlevel-hdl` | Verilog Frontend & Synthesizer | Self-contained Verilog-2005/SV-subset lexer, parser, hardware linter, gate-level synthesizer with `cell_spans` attribution, bidirectional `Schematic`/`Netlist` → Verilog emitter, mutation fault injector, Tiny Tapeout bundle exporter |
 | `crates/bitlevel-asm` | Assembler & Tiny-C Compiler | Two-pass BL-16 RISC assembler/disassembler with custom ISA remapping, BitPIO timing ISA assembler + reference protocol firmware, transparent Tiny-C → Three-Address IR → BL-16 compiler with line-span maps |
-| `crates/bitlevel-curriculum` | Campaign & Progress Store | 86-mission declarative 6-tier campaign catalog (`missions.rs`), 4-tier progressive hints, 25 Reference Library ICs, Fast-Track placement trials, 4 sandbox presets (including Verilog Studio), crash-safe atomic JSON `ProgressStore` |
+| `crates/bitlevel-curriculum` | Campaign & Progress Store | 88-mission declarative 6-tier campaign catalog (`missions.rs`), 4-tier progressive hints, 25 Reference Library ICs, Fast-Track placement trials, 4 sandbox presets (including Verilog Studio), crash-safe atomic JSON `ProgressStore` |
 | `crates/bitlevel-ui` | Native GPUI Desktop App | `bitlevel` binary built on `gpui-kit`, Solder-Mask Flight Bench materials & bundled fonts, 72px `mission_bar`, KSP `parts_bay`, 45° copper `schematic_canvas`, `verilog_layout` engine, 26-machine `contraptions` bay & `payoff` runner, VIM `code_editor`, annunciator `truth_table_strip`, `campaign_map`, `waveform_view`, `inspector_panel`, and `asic_floorplan` |
 
 ---
