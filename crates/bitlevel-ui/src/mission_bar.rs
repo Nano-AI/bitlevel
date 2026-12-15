@@ -5,7 +5,7 @@
 use crate::app::{BitLevelApp, CodeSplitMode, PopoutPanel};
 use crate::controller::{AppScreen, BenchMode};
 use crate::payoff;
-use crate::theme;
+use crate::theme::{self, FocusRing as _};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -273,6 +273,7 @@ fn icon_button(id: &'static str, active: bool, enabled: bool) -> Stateful<Div> {
             el.cursor(CursorStyle::PointingHand)
                 .hover(|s| s.bg(rgb(theme::STEEL_600)))
                 .active(|s| s.bg(rgb(theme::STEEL_950)))
+                .focus_ring()
         })
         .when(!enabled, |el| el.opacity(0.35))
 }
@@ -350,6 +351,7 @@ fn render_mode_switch(
                     el.text_color(rgb(theme::INK_3))
                         .hover(|s| s.text_color(rgb(theme::INK)))
                 })
+                .focus_ring()
                 .tooltip(move |w, cx| tooltip(label, Some(key), w, cx))
                 .on_click(cx.listener(move |app, _, window, cx| {
                     app.switch_bench_mode(mode, window, cx);
@@ -428,6 +430,7 @@ pub fn render(
                     })
                     .cursor(CursorStyle::PointingHand)
                     .hover(|s| s.text_color(rgb(theme::INK)))
+                    .focus_ring()
                     .tooltip(|w, cx| tooltip("Mission map", Some("⌘M"), w, cx))
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.toggle_popout(PopoutPanel::Map, cx);
@@ -551,6 +554,7 @@ pub fn render(
         .text_color(rgb(theme::STEEL_950))
         .hover(|s| s.bg(rgb(theme::LAMP_AMBER_TOP)))
         .active(|s| s.bg(rgb(theme::LAMP_AMBER_BOT)))
+        .focus_ring_on_fill()
         .tooltip(|w, cx| tooltip("Test every case", Some("⌘⏎"), w, cx))
         .on_click(cx.listener(|app, _, window, cx| app.run_verify(window, cx)))
         .child(

@@ -4,8 +4,9 @@
 //! Surfaces differ only by flat fill tone. The `Elevation` names survive so callers keep
 //! compiling; they now pick a fill step instead of a shadow recipe.
 
-use crate::theme;
+use crate::theme::{self, FocusRing as _};
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// Fill step of a surface (darker = further back). No shadows are attached.
@@ -142,6 +143,10 @@ pub fn plate_button(
         })
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(down))
+        .map(|el| match kind {
+            PlateKind::Primary | PlateKind::Danger => el.focus_ring_on_fill(),
+            PlateKind::Secondary | PlateKind::Ghost => el.focus_ring(),
+        })
         .child(label.into())
 }
 

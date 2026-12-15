@@ -339,6 +339,100 @@ pub fn kbd_cap(shortcut: impl Into<SharedString>, on_accent: bool) -> Div {
         .child(shortcut.into())
 }
 
+// ---------------------------------------------------------------------------
+// Keyboard focus (DESIGN.md: "Focus = 2 px amber ring")
+// ---------------------------------------------------------------------------
+
+/// Width of the keyboard focus ring.
+pub const FOCUS_RING_W: f32 = 2.0;
+
+/// Crisp (unblurred) ring band; `inset` draws it just inside the edge, else just outside.
+fn ring_band(color: u32, inset: bool) -> BoxShadow {
+    let band = BoxShadow::new(px(0.0), px(0.0), rgb(color).into())
+        .blur_radius(px(0.0))
+        .spread_radius(px(FOCUS_RING_W));
+    if inset { band.inset() } else { band }
+}
+
+/// Ring for controls on steel or transparent fills: 2 px amber just inside the edge. It never
+/// shifts layout and a clipping parent cannot cut it off.
+pub fn focus_ring_shadows() -> Vec<BoxShadow> {
+    vec![ring_band(AMBER, true)]
+}
+
+/// Ring for amber (accent) filled controls, where an amber band inside would vanish: 2 px amber
+/// just outside the edge, separated from the fill by a 2 px dark band inside it.
+pub fn focus_ring_on_fill_shadows() -> Vec<BoxShadow> {
+    vec![ring_band(AMBER, false), ring_band(STEEL_950, true)]
+}
+
+/// Enter or Space with no modifiers: the keys that click a focused control.
+pub fn is_activation_key(keystroke: &Keystroke) -> bool {
+    matches!(keystroke.key.as_str(), "enter" | "space") && !keystroke.modifiers.modified()
+}
+
+/// Keyboard access for a clickable `div().id(..)`.
+///
+/// Makes the element a Tab stop and draws the 2 px amber ring only while it holds keyboard focus
+/// (`focus_visible`: never after a mouse click). Enter/Space fire its `on_click` (GPUI sends a
+/// `ClickEvent::Keyboard` on key-up) and stop there, so the board does not also step the clock.
+/// A mouse click acts without taking focus, so the board or code editor keeps the keyboard.
+pub trait FocusRing: StatefulInteractiveElement + Styled {
+    /// Focus ring for a control on a steel or transparent fill.
+    fn focus_ring(self) -> Self {
+        keyboard_focusable(self, focus_ring_shadows())
+    }
+
+    /// Focus ring for an amber (accent) filled control.
+    fn focus_ring_on_fill(self) -> Self {
+        keyboard_focusable(self, focus_ring_on_fill_shadows())
+    }
+}
+
+impl<E: StatefulInteractiveElement + Styled> FocusRing for E {}
+
+fn keyboard_focusable<E: StatefulInteractiveElement + Styled>(el: E, ring: Vec<BoxShadow>) -> E {
+    el.focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.shadow(ring))
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_key_down(|ev: &KeyDownEvent, _, cx| {
+            if is_activation_key(&ev.keystroke) {
+                cx.stop_propagation();
+            }
+        })
+}
+
+/// Modal focus: Tab stays inside `trap` (Base `Root` cycles Tab within a focus trap), and
+/// whenever focus is outside it (on open, or after its target disappeared) focus moves to
+/// `initial`, the modal's primary button, or to the trap itself when there is none.
+pub fn hold_modal_focus(
+    trap: &FocusHandle,
+    initial: Option<&FocusHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !trap.contains_focused(window, cx) {
+        window.focus(initial.unwrap_or(trap), cx);
+    }
+}
+
+/// Per-modal focus handles kept in element state: `(trap, primary)`. They live while the modal is
+/// rendered, so each reopen starts fresh and lands on the primary button again.
+pub fn modal_focus_handles(key: &str, window: &mut Window, cx: &mut App) -> (FocusHandle, FocusHandle) {
+    let trap = window
+        .use_keyed_state(SharedString::from(format!("{key}-trap")), cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone();
+    let primary = window
+        .use_keyed_state(SharedString::from(format!("{key}-primary")), cx, |_, cx| {
+            cx.focus_handle().tab_stop(true)
+        })
+        .read(cx)
+        .clone();
+    (trap, primary)
+}
+
 /// Shared flat button body (DESIGN.md: flat fills, no borders/shadows/gradients).
 fn flat_btn(id: impl Into<ElementId>, bg: Rgba, hover: Rgba, pressed: Rgba, fg: Rgba) -> Stateful<Div> {
     div()
@@ -359,6 +453,7 @@ fn flat_btn(id: impl Into<ElementId>, bg: Rgba, hover: Rgba, pressed: Rgba, fg: 
         .text_color(fg)
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
+        .focus_ring()
 }
 
 /// Secondary toolbar button; `active` = toggled on (amber-tinted fill).
@@ -391,7 +486,8 @@ pub fn action_btn(
     accent: Option<u32>,
 ) -> Stateful<Div> {
     let btn = match accent {
-        Some(col) => flat_btn(id, rgb(col), rgba_hex(col, 0.9), rgba_hex(col, 0.8), rgb(STEEL_950)),
+        Some(col) => flat_btn(id, rgb(col), rgba_hex(col, 0.9), rgba_hex(col, 0.8), rgb(STEEL_950))
+            .focus_visible(|s| s.shadow(focus_ring_on_fill_shadows())),
         None => flat_btn(id, rgb(STEEL_700), rgb(STEEL_600), rgb(STEEL_900), rgb(INK)),
     };
     btn.px_2p5().child(label.into())
@@ -435,5 +531,39 @@ mod tests {
     #[::core::prelude::v1::test]
     fn logic_zero_is_copper() {
         assert_eq!(SIG_ZERO, COPPER_DIM);
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::{AMBER, FOCUS_RING_W, STEEL_950};
+    use super::{focus_ring_on_fill_shadows, focus_ring_shadows, is_activation_key};
+    use gpui_kit::{Keystroke, px, rgb};
+
+    #[::core::prelude::v1::test]
+    fn ring_is_a_crisp_two_px_amber_band() {
+        let [ring] = focus_ring_shadows().try_into().unwrap();
+        assert!(ring.inset, "inside the edge: no layout shift, no clipping");
+        assert_eq!(ring.spread_radius, px(FOCUS_RING_W));
+        assert_eq!(ring.blur_radius, px(0.0));
+        assert_eq!(ring.color, rgb(AMBER).into());
+
+        let [outer, gap] = focus_ring_on_fill_shadows().try_into().unwrap();
+        assert!(!outer.inset && gap.inset, "amber outside, dark gap inside the fill");
+        assert_eq!(outer.color, rgb(AMBER).into());
+        assert_eq!(gap.color, rgb(STEEL_950).into());
+        assert_eq!(outer.spread_radius, px(FOCUS_RING_W));
+        assert_eq!(outer.blur_radius, px(0.0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_bare_enter_and_space_activate() {
+        let key = |s: &'static str| Keystroke::parse(s).unwrap();
+        assert!(is_activation_key(&key("enter")));
+        assert!(is_activation_key(&key("space")));
+        // Cmd-Enter (Test) and Shift-Space stay app shortcuts.
+        assert!(!is_activation_key(&key("cmd-enter")));
+        assert!(!is_activation_key(&key("shift-space")));
+        assert!(!is_activation_key(&key("tab")));
     }
 }

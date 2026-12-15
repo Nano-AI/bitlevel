@@ -11,7 +11,7 @@ use crate::gate_shapes::{self, HardwareNodeStyle, VectorPinStub};
 use crate::materials::{self, LampState};
 use crate::mission_bar;
 use crate::schematic_canvas;
-use crate::theme;
+use crate::theme::{self, FocusRing as _};
 use bitlevel_core::{CellKind, ComponentRef, LogicVec, PortDir, SchematicNodeKind, Vec2};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -612,6 +612,7 @@ fn render_tabs(cats: &[PartCategory], active: PartCategory, cx: &mut Context<Bit
                     el.text_color(rgb(theme::INK_3))
                         .hover(|s| s.text_color(rgb(theme::INK)).bg(rgb(theme::STEEL_700)))
                 })
+                .focus_ring()
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.parts_category = cat;
                     cx.notify();
@@ -638,6 +639,7 @@ fn card_shell(id: SharedString, dimmed: bool) -> Stateful<Div> {
         .opacity(if dimmed { 0.45 } else { 1.0 })
         .hover(|s| s.bg(rgb(theme::STEEL_600)))
         .active(|s| s.bg(rgb(theme::STEEL_900)))
+        .focus_ring()
         .tooltip_show_delay(Duration::from_millis(500))
 }
 
@@ -729,7 +731,8 @@ pub fn render(
             .bg(rgb(theme::STEEL_800))
             .cursor(CursorStyle::PointingHand)
             .hover(|s| s.bg(rgb(theme::STEEL_700)))
-            .tooltip(|w, cx| mission_bar::tooltip("Show parts", Some("Tab"), w, cx))
+            .focus_ring()
+            .tooltip(|w, cx| mission_bar::tooltip("Show parts", None, w, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|app, _, _, cx| {
                 app.parts_bay_open = true;
@@ -792,6 +795,7 @@ pub fn render(
                     .as_ref()
                     .is_some_and(|d| d.kind == kind && d.is_dragging);
                 let kind_drag = kind.clone();
+                let kind_key = kind.clone();
                 let label_drag: SharedString = tag.clone().into();
                 let focus = canvas_focus.clone();
                 let tip = spec.clone();
@@ -828,6 +832,19 @@ pub fn render(
                             cx.notify();
                         }),
                     )
+                    // Enter/Space on a focused card = the double-click path: place it on the board.
+                    .on_click(cx.listener(move |app, ev: &ClickEvent, _, cx| {
+                        if !ev.is_keyboard() {
+                            return;
+                        }
+                        if !app.controller.board_is_editable() {
+                            app.set_status("In Verilog mode the board follows your code.", true, cx);
+                            return;
+                        }
+                        app.controller
+                            .place_component_at(kind_key.clone(), Vec2::new(288.0, 176.0));
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .w_full()

@@ -783,13 +783,6 @@ impl BitLevelApp {
             }
         }
 
-        // `Tab` collapses or opens the parts bay drawer
-        if key == "tab" && !mods.platform && !mods.control && !mods.alt {
-            self.parts_bay_open = !self.parts_bay_open;
-            cx.notify();
-            return;
-        }
-
         // `?` (Shift+/ or literal `?`) toggles the mission brief sheet
         if (key == "?" || (key == "/" && mods.shift))
             && !mods.platform
