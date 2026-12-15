@@ -13,16 +13,19 @@ use crate::controller::{AppScreen, BenchMode, GameController};
 use crate::theme::FocusRing as _;
 use crate::{lesson_panel, theme};
 use bitlevel_core::{HintTier, PinId, PortDir, SchematicGraph, SchematicNodeKind};
-use bitlevel_curriculum::{concept_for, guided_steps, ConceptTable, GuideStep, StepCheck};
+use bitlevel_curriculum::{
+    concept_for, guided_steps, translation_for, ConceptTable, GuideStep, StepCheck, Translation,
+    PHRASEBOOK,
+};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, FocusTrapElement as _, Icon, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, FocusTrapElement as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const STEP_CARD_W: f32 = 360.0;
-const CONCEPT_W: f32 = 460.0;
+const CONCEPT_W: f32 = 540.0;
 const INSET: f32 = 12.0;
 /// Floating cards sit one flat tone above the board (DESIGN rule 8: no borders, shadows or glow).
 const CARD_FILL: u32 = theme::STEEL_800;
@@ -49,6 +52,14 @@ struct LevelGuide {
     latched: HashSet<usize>,
     /// Input values when the current event step became current: `(step, values)`.
     event_base: Option<(usize, Vec<Option<u64>>)>,
+    /// The "How to read goals" phrase list is open.
+    phrasebook: bool,
+    /// Switches of the "try it" preview, one per truth-table input column.
+    try_inputs: Vec<bool>,
+    /// Predicted output cells, row-major (`row * outputs + output`); `None` still shows "?".
+    guesses: Vec<Option<bool>>,
+    /// The prediction was checked; cells show right or wrong until "Try again".
+    checked: bool,
 }
 
 fn level_key(app: &BitLevelApp) -> Option<String> {
@@ -475,18 +486,7 @@ fn step_glyph(step: &GuideStep) -> AnyElement {
             &SchematicNodeKind::Primitive(kind.clone()),
             size(px(28.0), px(20.0)),
         ),
-        Some(StepCheck::Toggle { .. } | StepCheck::AllOn { .. }) => {
-            // A tiny toggle switch: track with the lever thrown to the "on" side.
-            h_flex()
-                .w(px(22.0))
-                .h(px(12.0))
-                .p(px(2.0))
-                .justify_end()
-                .rounded(px(6.0))
-                .bg(rgb(theme::STEEL_600))
-                .child(div().size(px(8.0)).rounded_full().bg(rgb(theme::SIG_ONE)))
-                .into_any_element()
-        }
+        Some(StepCheck::Toggle { .. } | StepCheck::AllOn { .. }) => switch_glyph(true).into_any_element(),
         Some(StepCheck::TestPassed) => kbd("⌘⏎").into_any_element(),
         _ => {
             // A wire: two pads joined by a trace.
@@ -532,28 +532,26 @@ pub fn render_concept(
         }
     };
 
-    let picture = h_flex()
-        .gap_5()
-        .p_3()
-        .rounded(px(4.0))
-        .bg(rgb(WELL_FILL))
-        .justify_center()
-        .when_some(concept.gate.as_ref(), |row, kind| {
-            row.child(crate::parts_bay::part_icon(kind, size(px(88.0), px(56.0))))
-        })
-        .when_some(concept.table.as_ref(), |row, t| row.child(truth_table(t)));
-    let has_picture = concept.gate.is_some() || concept.table.is_some();
+    let translation = translation_for(&spec.id);
+    // The predict exercise is the card's picture when the level has a small truth table;
+    // otherwise the gate glyph alone.
+    let picture = match concept.table.as_ref() {
+        Some(t) => predict(t, concept.gate.as_ref(), translation.as_ref(), &key, cx),
+        None => match concept.gate.as_ref() {
+            Some(kind) => h_flex()
+                .p_3()
+                .rounded(px(4.0))
+                .bg(rgb(WELL_FILL))
+                .justify_center()
+                .child(crate::parts_bay::part_icon(kind, size(px(88.0), px(56.0)))),
+            None => div(),
+        },
+    };
+    let translator = translation
+        .as_ref()
+        .map(|t| translator(t, guide(cx, &key).phrasebook, &key, cx));
 
-    let lesson = learn_more.then(|| {
-        div()
-            .id("guide-lesson")
-            .flex_1()
-            .min_h_0()
-            .max_h(px(240.0))
-            .overflow_y_scroll()
-            .pr_1()
-            .child(lesson_panel::render_markdown(&spec.lesson_markdown))
-    });
+    let lesson = learn_more.then(|| lesson_panel::render_markdown(&spec.lesson_markdown));
 
     // "The mission": what we're trying to make happen, in plain words, then the story that explains
     // what the board's switches and lamps are (e.g. who holds KEY 1).
@@ -620,38 +618,46 @@ pub fn render_concept(
                 }
             }
         }))
-        .children(story)
         .child(
+            // Everything above the buttons scrolls, so "Start building" stays in reach on short windows.
             div()
+                .id("guide-concept-body")
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap_1p5()
+                .gap_4()
+                .pr_1()
+                .children(story)
                 .child(
                     div()
-                        .text_size(px(theme::T13))
-                        .text_color(rgb(theme::INK_3))
-                        .child("The idea"),
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(section_label("The idea"))
+                        .child(
+                            div()
+                                .font_family(theme::FONT_DISPLAY)
+                                .text_size(px(theme::T28))
+                                .line_height(px(32.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(concept.headline.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::T15))
+                                .line_height(px(22.0))
+                                .text_color(rgb(theme::INK_2))
+                                .child(concept.idea.clone()),
+                        ),
                 )
-                .child(
-                    div()
-                        .font_family(theme::FONT_DISPLAY)
-                        .text_size(px(theme::T28))
-                        .line_height(px(32.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(concept.headline.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::T15))
-                        .line_height(px(22.0))
-                        .text_color(rgb(theme::INK_2))
-                        .child(concept.idea.clone()),
-                ),
+                .children(translator)
+                .child(picture)
+                .children(lesson),
         )
-        .when(has_picture, |c| c.child(picture))
-        .children(lesson)
         .child(
             h_flex()
+                .flex_shrink_0()
                 .gap_2()
                 .child(
                     ghost_btn(
@@ -694,48 +700,385 @@ pub fn render_concept(
         .into_any_element()
 }
 
-fn truth_table(t: &ConceptTable) -> Div {
-    const CELL_W: f32 = 52.0;
-    let cell = |text: String, col: usize, header: bool| {
-        let is_out = col >= t.first_output;
-        let color = if header {
-            theme::INK_3
-        } else if text == "1" {
-            theme::SIG_ONE
-        } else if text == "0" {
-            theme::COPPER_HI
-        } else {
-            theme::INK
-        };
+fn section_label(text: &'static str) -> Div {
+    div()
+        .text_size(px(theme::T13))
+        .text_color(rgb(theme::INK_3))
+        .child(text)
+}
+
+/// "From words to logic": the goal sentence with its logic words marked, what each word becomes,
+/// then the rewrite down to gates. The reusable phrase list sits behind "How to read goals".
+fn translator(t: &Translation, open: bool, key: &str, cx: &mut Context<BitLevelApp>) -> Div {
+    let mark = HighlightStyle {
+        color: Some(rgb(theme::INK).into()),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        background_color: Some(rgb(theme::STEEL_600).into()),
+        ..Default::default()
+    };
+    let chip = |word: &'static str, gate: &'static str| {
+        h_flex()
+            .gap_1()
+            .h(px(22.0))
+            .px_1p5()
+            .rounded(px(3.0))
+            .bg(rgb(theme::STEEL_700))
+            .text_size(px(theme::T13))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(word))
+            .child(div().text_color(rgb(theme::INK_3)).child("→"))
+            .child(div().font_family(theme::FONT_MONO).child(gate))
+    };
+    let last = t.steps.len() - 1;
+    let rewrite = v_flex().gap_1().children(t.steps.iter().enumerate().skip(1).map(|(i, line)| {
+        h_flex()
+            .items_start()
+            .gap_2()
+            .text_size(px(theme::T13))
+            .line_height(px(19.0))
+            .child(div().text_color(rgb(theme::INK_3)).child("→"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(if i == last { theme::INK } else { theme::INK_2 }))
+                    .when(i == last, |d| d.font_weight(FontWeight::MEDIUM))
+                    .child(*line),
+            )
+    }));
+    let phrases = open.then(|| {
+        v_flex()
+            .gap_1()
+            .p_2p5()
+            .rounded(px(4.0))
+            .bg(rgb(WELL_FILL))
+            .text_size(px(theme::T13))
+            .line_height(px(19.0))
+            .children(PHRASEBOOK.iter().map(|(phrase, logic, example)| {
+                h_flex()
+                    .items_start()
+                    .gap_3()
+                    .child(div().w(px(128.0)).flex_shrink_0().child(*phrase))
+                    .child(
+                        div()
+                            .w(px(104.0))
+                            .flex_shrink_0()
+                            .font_family(theme::FONT_MONO)
+                            .child(*logic),
+                    )
+                    .child(div().flex_1().min_w_0().text_color(rgb(theme::INK_3)).child(*example))
+            }))
+    });
+    v_flex()
+        .gap_2()
+        .child(
+            h_flex()
+                .child(section_label("From words to logic"))
+                .child(div().flex_1())
+                .child(
+                    ghost_btn(
+                        "guide-phrasebook",
+                        if open { "Hide phrases" } else { "How to read goals" },
+                    )
+                    .on_click(cx.listener({
+                        let key = key.to_string();
+                        move |_, _, _, cx| {
+                            let g = guide(cx, &key);
+                            g.phrasebook = !g.phrasebook;
+                            cx.notify();
+                        }
+                    })),
+                ),
+        )
+        .children(phrases)
+        .child(
+            div()
+                .text_size(px(theme::T15))
+                .line_height(px(22.0))
+                .text_color(rgb(theme::INK_2))
+                .child(StyledText::new(t.steps[0]).with_highlights(t.highlights().into_iter().map(|r| (r, mark)))),
+        )
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_1p5()
+                .children(t.words.iter().map(|(w, g)| chip(w, g))),
+        )
+        .child(rewrite)
+}
+
+/// "Try it, then predict": a live preview (switches → gate → lamps) beside the truth table whose
+/// output cells start hidden. The player guesses each one, then "Check" marks them right or wrong.
+fn predict(
+    t: &ConceptTable,
+    gate: Option<&SchematicNodeKind>,
+    translation: Option<&Translation>,
+    key: &str,
+    cx: &mut Context<BitLevelApp>,
+) -> Div {
+    let ins = t.first_output;
+    let outs = t.header.len().saturating_sub(ins);
+    let rows = t.rows.len();
+    let (inputs, guesses, checked) = {
+        let g = guide(cx, key);
+        g.try_inputs.resize(ins, false);
+        g.guesses.resize(rows * outs, None);
+        (g.try_inputs.clone(), g.guesses.clone(), g.checked)
+    };
+    let bit = |on: bool| if on { "1" } else { "0" };
+    let active_row = t.rows.iter().position(|r| {
+        r.iter().zip(&inputs).all(|(cell, on)| cell == bit(*on))
+    });
+    let is_right = |r: usize, o: usize| guesses[r * outs + o].map(bit) == Some(t.rows[r][ins + o].as_str());
+
+    // Live preview: flip a switch, the lamp follows the table row it selects.
+    let switches = v_flex().gap_1().children((0..ins).map(|i| {
         div()
-            .w(px(CELL_W))
+            .id(("guide-try", i))
+            .h_flex()
+            .gap_2()
+            .h(px(24.0))
+            .px_1p5()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme::STEEL_700)))
+            .active(|s| s.bg(rgb(theme::STEEL_950)))
+            .child(switch_glyph(inputs[i]))
+            .child(signal_label(t.header[i].clone()))
+            .on_click(cx.listener({
+                let key = key.to_string();
+                move |_, _, _, cx| {
+                    if let Some(on) = guide(cx, &key).try_inputs.get_mut(i) {
+                        *on = !*on;
+                    }
+                    cx.notify();
+                }
+            }))
+    }));
+    let lamps = v_flex().gap_1().children((0..outs).map(|o| {
+        let value = active_row.map_or("–", |r| t.rows[r][ins + o].as_str());
+        h_flex()
+            .gap_2()
+            .h(px(24.0))
+            .child(
+                div()
+                    .size(px(14.0))
+                    .rounded_full()
+                    .bg(rgb(if value == "1" { theme::SIG_ONE } else { theme::STEEL_500 })),
+            )
+            .child(signal_label(t.header[ins + o].clone()))
+            .child(bit_text(value))
+    }));
+    let middle = match gate {
+        Some(kind) if outs == 1 => crate::parts_bay::part_icon(kind, size(px(56.0), px(36.0))),
+        _ => Icon::new(IconName::ArrowRight)
+            .size(px(16.0))
+            .text_color(rgb(theme::INK_3))
+            .into_any_element(),
+    };
+    let preview = h_flex().gap_3().child(switches).child(middle).child(lamps);
+
+    // Truth table, one column per signal so every column fits its label.
+    let cell = || {
+        div()
+            .h(px(22.0))
+            .px_2()
             .flex()
+            .items_center()
             .justify_center()
-            // One meaningful line: it splits inputs from outputs.
-            .when(is_out && col == t.first_output, |d| {
-                d.border_l_1().border_color(rgb(theme::STEEL_500))
-            })
+            .gap_1()
             .font_family(theme::FONT_MONO)
-            .text_size(px(if header { theme::T11 } else { theme::T13 }))
-            .text_color(rgb(color))
+            .text_size(px(theme::T13))
             .whitespace_nowrap()
-            .child(text)
+    };
+    let table = h_flex().items_start().children((0..t.header.len()).map(|c| {
+        let column = v_flex()
+            .min_w(px(36.0))
+            // One meaningful line: it splits inputs from outputs.
+            .when(c == ins, |d| d.border_l_1().border_color(rgb(theme::STEEL_500)))
+            .child(
+                cell()
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::INK_3))
+                    .child(t.header[c].clone()),
+            );
+        column.children((0..rows).map(|r| {
+            let base = cell().when(Some(r) == active_row, |d| d.bg(rgb(theme::STEEL_700)));
+            if c < ins {
+                return base.child(bit_text(&t.rows[r][c])).into_any_element();
+            }
+            let o = c - ins;
+            let idx = r * outs + o;
+            if checked {
+                let right = is_right(r, o);
+                return base
+                    .when(!right, |d| d.bg(theme::rgba_hex(theme::SIG_X, 0.16)))
+                    .child(if right {
+                        bit_text(&t.rows[r][c])
+                    } else {
+                        div().text_color(rgb(theme::SIG_X)).child(t.rows[r][c].clone())
+                    })
+                    .child(
+                        Icon::new(if right { IconName::Check } else { IconName::Close })
+                            .size(px(11.0))
+                            .text_color(rgb(if right { theme::SIG_ONE } else { theme::SIG_X })),
+                    )
+                    .into_any_element();
+            }
+            base.id(("guide-guess", idx))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(theme::STEEL_600)))
+                .child(match guesses[idx] {
+                    Some(on) => bit_text(bit(on)),
+                    None => div().text_color(rgb(theme::AMBER)).child("?"),
+                })
+                .on_click(cx.listener({
+                    let key = key.to_string();
+                    move |_, _, _, cx| {
+                        if let Some(g) = guide(cx, &key).guesses.get_mut(idx) {
+                            // ? → 0 → 1 → 0 …
+                            *g = Some(*g == Some(false));
+                        }
+                        cx.notify();
+                    }
+                }))
+                .into_any_element()
+        }))
+    }));
+
+    let filled = guesses.iter().all(Option::is_some);
+    let status = if checked {
+        let cells = (0..rows).flat_map(|r| (0..outs).map(move |o| (r, o)));
+        let total = rows * outs;
+        let right = cells.clone().filter(|&(r, o)| is_right(r, o)).count();
+        let (headline, why) = match cells.clone().find(|&(r, o)| !is_right(r, o)) {
+            None => (format!("All {total} right."), "Every row matches. Now build it.".to_string()),
+            Some((r, o)) => (
+                format!("{right} of {total} right."),
+                translation.map_or_else(
+                    || format!("Row {}: {} is {}.", r + 1, t.header[ins + o], t.rows[r][ins + o]),
+                    |tr| tr.explain(t, r, ins + o),
+                ),
+            ),
+        };
+        h_flex()
+            .items_start()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .text_size(px(theme::T13))
+                    .line_height(px(19.0))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(headline))
+                    .child(div().text_color(rgb(theme::INK_2)).child(why)),
+            )
+            .when(right < total, |row| {
+                row.child(ghost_btn("guide-retry", "Try again").on_click(cx.listener({
+                    let key = key.to_string();
+                    let wrong: Vec<usize> = cells
+                        .filter(|&(r, o)| !is_right(r, o))
+                        .map(|(r, o)| r * outs + o)
+                        .collect();
+                    move |_, _, _, cx| {
+                        let g = guide(cx, &key);
+                        g.checked = false;
+                        // Keep the right guesses; only the wrong ones go back to "?".
+                        for &i in &wrong {
+                            if let Some(slot) = g.guesses.get_mut(i) {
+                                *slot = None;
+                            }
+                        }
+                        cx.notify();
+                    }
+                })))
+            })
+    } else {
+        h_flex()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(theme::T13))
+                    .text_color(rgb(theme::INK_3))
+                    .child(if filled {
+                        "Ready when you are."
+                    } else {
+                        "Flip the switches to try it. Then click each ? to guess 0 or 1."
+                    }),
+            )
+            .child(
+                secondary_btn("guide-check", "Check", filled).when(filled, |b| {
+                    b.on_click(cx.listener({
+                        let key = key.to_string();
+                        move |_, _, _, cx| {
+                            guide(cx, &key).checked = true;
+                            cx.notify();
+                        }
+                    }))
+                }),
+            )
+    };
+
+    v_flex()
+        .gap_2()
+        .child(section_label("Try it, then predict"))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap_6()
+                .p_3()
+                .rounded(px(4.0))
+                .bg(rgb(WELL_FILL))
+                .child(preview)
+                .child(table),
+        )
+        .child(status)
+}
+
+fn signal_label(text: String) -> Div {
+    div()
+        .text_size(px(theme::T13))
+        .text_color(rgb(theme::INK_2))
+        .whitespace_nowrap()
+        .child(text)
+}
+
+/// A signal value: green 1, copper 0, plain otherwise.
+fn bit_text(value: &str) -> Div {
+    let color = match value {
+        "1" => theme::SIG_ONE,
+        "0" => theme::COPPER_HI,
+        _ => theme::INK_3,
     };
     div()
-        .flex()
-        .flex_col()
-        .gap_0p5()
+        .font_family(theme::FONT_MONO)
+        .text_size(px(theme::T13))
+        .text_color(rgb(color))
+        .child(value.to_string())
+}
+
+/// A tiny toggle switch: the lever sits right and lights when on.
+fn switch_glyph(on: bool) -> Div {
+    h_flex()
+        .flex_shrink_0()
+        .w(px(22.0))
+        .h(px(12.0))
+        .p(px(2.0))
+        .when(on, |d| d.justify_end())
+        .rounded(px(6.0))
+        .bg(rgb(theme::STEEL_600))
         .child(
-            h_flex().pb_1().children(
-                t.header
-                    .iter()
-                    .enumerate()
-                    .map(|(c, h)| cell(h.clone(), c, true)),
-            ),
+            div()
+                .size(px(8.0))
+                .rounded_full()
+                .bg(rgb(if on { theme::SIG_ONE } else { theme::COPPER_HI })),
         )
-        .children(t.rows.iter().map(|row| {
-            h_flex().children(row.iter().enumerate().map(|(c, v)| cell(v.clone(), c, false)))
-        }))
 }
 
 // ---------------------------------------------------------------------------
@@ -841,6 +1184,32 @@ fn ghost_btn(id: &'static str, label: &'static str) -> Stateful<Div> {
         .hover(|s| s.bg(rgb(theme::STEEL_700)).text_color(rgb(theme::INK)))
         .active(|s| s.bg(rgb(theme::STEEL_900)))
         .focus_ring()
+        .child(label)
+}
+
+/// Flat steel fill one step above the card; dimmed and inert while `enabled` is false.
+fn secondary_btn(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h_flex()
+        .flex_shrink_0()
+        .h(px(28.0))
+        .px_3()
+        .rounded(px(4.0))
+        .bg(rgb(theme::STEEL_700))
+        .text_size(px(theme::T13))
+        .font_weight(FontWeight::MEDIUM)
+        .map(|b| {
+            if enabled {
+                b.text_color(rgb(theme::INK))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::STEEL_600)))
+                    .active(|s| s.bg(rgb(theme::STEEL_900)))
+                    .focus_ring()
+            } else {
+                b.text_color(rgb(theme::INK_3)).opacity(0.6)
+            }
+        })
         .child(label)
 }
 
