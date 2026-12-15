@@ -10,6 +10,7 @@ pub mod controller;
 pub mod external_editor;
 pub mod fonts;
 pub mod gate_shapes;
+pub mod guide_steps;
 pub mod hardware_displays;
 pub mod inspector_panel;
 pub mod lesson_panel;
