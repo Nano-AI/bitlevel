@@ -22,16 +22,16 @@ use std::path::PathBuf;
 const CAPSTONE_NETLIST_GROUP: &str = "asic_capstone_v1";
 const TOTAL_TILES: usize = TINY_TAPEOUT_COLS * TINY_TAPEOUT_ROWS; // 32 tiles
 
-// Audited silicon-die data visualization palette (raster/vector die layer colors)
-const DIE_COMB_CYAN: u32 = theme::ACCENT_PRIMARY;
-const DIE_FF_EMERALD: u32 = theme::SUCCESS;
-const DIE_PIO_AMBER: u32 = theme::WARNING;
-const DIE_SRAM_VIOLET: u32 = theme::SIG_Z;
-const DIE_FREE_SILICON: u32 = theme::BG_SURFACE;
-const DIE_SUBSTRATE: u32 = theme::BG_VOID;
-const DIE_CORE_BED: u32 = theme::BG_CANVAS;
-const DIE_PAD_GOLD: u32 = theme::MEDAL_GOLD;
-const DIE_TRACE_SLATE: u32 = theme::BORDER_DEFAULT;
+// Anodized Silicon Bench die layer palette (matte silicon wafer, gold bond pads, amber/emerald/copper/brass macros)
+const DIE_COMB_AMBER: u32 = theme::ACCENT_AMBER; // #E89B2D
+const DIE_FF_EMERALD: u32 = theme::SIG_HIGH; // #3EE67B
+const DIE_PIO_COPPER: u32 = 0xD47B4A; // Burnished copper oxide
+const DIE_SRAM_BRASS: u32 = theme::PIN_GOLD; // #D4A955 anodized brass
+const DIE_FREE_SILICON: u32 = theme::BG_SURFACE; // #1A1D22 unallocated tile
+const DIE_SUBSTRATE: u32 = theme::BG_RECESSED; // #111316 matte silicon wafer
+const DIE_CORE_BED: u32 = theme::BG_CANVAS; // #16181B
+const DIE_PAD_GOLD: u32 = theme::PIN_GOLD; // #D4A955 gold bond pads
+const DIE_TRACE_GRAPHITE: u32 = theme::BORDER_RIM;
 const DIE_TILE_BORDER: u32 = theme::BORDER_SUBTLE;
 
 thread_local! {
@@ -51,10 +51,10 @@ pub(crate) enum MacroKind {
 impl MacroKind {
     const fn color_hex(self) -> u32 {
         match self {
-            Self::Combinational => DIE_COMB_CYAN,
+            Self::Combinational => DIE_COMB_AMBER,
             Self::FlipFlops => DIE_FF_EMERALD,
-            Self::BitPioControl => DIE_PIO_AMBER,
-            Self::InstructionSram => DIE_SRAM_VIOLET,
+            Self::BitPioControl => DIE_PIO_COPPER,
+            Self::InstructionSram => DIE_SRAM_BRASS,
             Self::Free => DIE_FREE_SILICON,
         }
     }
@@ -267,7 +267,7 @@ const PROTOCOL_SPECS: &[ProtocolBadgeSpec] = &[
     },
 ];
 
-/// Render the Tiny Tapeout 8×4 Silicon Die Floorplan, 32K Budget Gauge,
+/// Render the pop-out Tiny Tapeout 8×4 Silicon Die Floorplan, 32K Budget Gauge,
 /// Single-Netlist Multi-Protocol Lock Card, and One-Click Bundle Exporter.
 pub fn render(
     app: &mut BitLevelApp,
@@ -280,20 +280,93 @@ pub fn render(
     let tile_map = budget.build_tile_map();
     let over_budget = !metrics.fits_budget();
 
-    let header = theme::section_header("TINY TAPEOUT ASIC — IHP 130nm (8×4 DIE)").child(
-        theme::badge(
-            if over_budget {
-                "✕ Over budget"
-            } else {
-                "✓ Silicon-ready"
-            },
-            if over_budget {
-                rgb(theme::DANGER)
-            } else {
-                rgb(theme::SUCCESS)
-            },
-        ),
-    );
+    let close_btn = div()
+        .id("asic-close-btn")
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.0))
+        .rounded_sm()
+        .cursor(CursorStyle::Arrow)
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(theme::TEXT_MUTED))
+        .hover(|s| {
+            s.bg(rgb(theme::BG_HOVER))
+                .text_color(rgb(theme::TEXT_PRIMARY))
+        })
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.active_popout = None;
+            app.show_asic_floorplan = false;
+            cx.notify();
+        }))
+        .child("×");
+
+    let header = div()
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .h(px(36.0))
+        .px_3()
+        .bg(rgb(theme::BG_CHROME))
+        .border_b_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(6.0)).rounded_full().bg(rgb(DIE_PAD_GOLD)))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child("SILICON DIE & TINY TAPEOUT BUDGET (130nm · 8×4 TILES)"),
+                ),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(theme::badge(
+                    if over_budget {
+                        "✕ Over budget"
+                    } else {
+                        "✓ Silicon-ready"
+                    },
+                    if over_budget {
+                        rgb(theme::DANGER)
+                    } else {
+                        rgb(theme::SIG_HIGH)
+                    },
+                ))
+                .child(close_btn),
+        );
+
+    let explainer_banner = div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py(px(7.0))
+        .bg(rgb(theme::BG_SURFACE))
+        .border_b_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .child(
+            div()
+                .w(px(2.5))
+                .h(px(14.0))
+                .rounded_full()
+                .bg(rgb(theme::ACCENT_AMBER)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child("Your chip's real silicon area budget (32,000 cells ≈ 1 mm² on 130nm Tiny Tapeout) — swap firmware, keep one fixed netlist."),
+        );
 
     let die_card = render_die_floorplan_card(&budget, tile_map, over_budget, &mono);
     let budget_card = render_cell_budget_gauge(metrics, &budget, &mono);
@@ -306,8 +379,9 @@ pub fn render(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(rgb(theme::BG_PANEL))
+        .bg(rgb(theme::BG_CHROME))
         .child(header)
+        .child(explainer_banner)
         .child(
             div()
                 .id("asic-floorplan-scroll")
@@ -316,7 +390,8 @@ pub fn render(
                 .min_w_0()
                 .min_h_0()
                 .gap_2()
-                .p_2()
+                .p_3()
+                .bg(rgb(theme::BG_RECESSED))
                 .overflow_y_scroll()
                 .child(die_card)
                 .child(budget_card)
@@ -348,10 +423,10 @@ fn render_die_floorplan_card(
         .justify_between()
         .gap_1()
         .pt(px(2.0))
-        .child(legend_chip("Comb", budget.comb_cells, DIE_COMB_CYAN, mono))
+        .child(legend_chip("Comb", budget.comb_cells, DIE_COMB_AMBER, mono))
         .child(legend_chip("FFs", budget.ff_cells, DIE_FF_EMERALD, mono))
-        .child(legend_chip("BitPIO", budget.pio_ctrl_cells, DIE_PIO_AMBER, mono))
-        .child(legend_chip("SRAM", budget.sram_rom_cells, DIE_SRAM_VIOLET, mono))
+        .child(legend_chip("BitPIO", budget.pio_ctrl_cells, DIE_PIO_COPPER, mono))
+        .child(legend_chip("SRAM", budget.sram_rom_cells, DIE_SRAM_BRASS, mono))
         .child(legend_chip(
             "Free",
             budget.budget_limit.saturating_sub(budget.total_cells),
@@ -369,13 +444,13 @@ fn render_die_floorplan_card(
                 .justify_between()
                 .font_family(mono.clone())
                 .text_xs()
-                .child(div().text_color(rgb(DIE_COMB_CYAN)).child("▲ ui_in[0..7]"))
+                .child(div().text_color(rgb(DIE_COMB_AMBER)).child("▲ ui_in[0..7]"))
                 .child(
                     div()
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child("1.0 mm² • 32 tiles"),
                 )
-                .child(div().text_color(rgb(DIE_SRAM_VIOLET)).child("uio[0..7] ▶")),
+                .child(div().text_color(rgb(DIE_SRAM_BRASS)).child("uio[0..7] ▶")),
         )
         .child(
             div()
@@ -447,7 +522,7 @@ fn paint_silicon_die(
         BorderStyle::Solid,
     ));
 
-    // 3. Bond-pad pin headers on all 4 sides
+    // 3. Gold bond-pad pin headers on all 4 sides
     let top_step = core_w / 8.0;
     for i in 0..8 {
         let px_center = core_x + top_step * (i as f32 + 0.5);
@@ -459,9 +534,9 @@ fn paint_silicon_die(
             origin: point(px(px_center - 1.0), px(y0 + 10.0)),
             size: size(px(2.0), px(6.0)),
         };
-        window.paint_quad(fill(pad, rgb(DIE_COMB_CYAN)));
-        window.paint_quad(outline(pad, rgb(DIE_PAD_GOLD), BorderStyle::Solid));
-        window.paint_quad(fill(trace, rgb(DIE_TRACE_SLATE)));
+        window.paint_quad(fill(pad, rgb(DIE_PAD_GOLD)));
+        window.paint_quad(outline(pad, rgb(DIE_COMB_AMBER), BorderStyle::Solid));
+        window.paint_quad(fill(trace, rgb(DIE_TRACE_GRAPHITE)));
     }
 
     for i in 0..8 {
@@ -474,9 +549,9 @@ fn paint_silicon_die(
             origin: point(px(px_center - 1.0), px(core_y + core_h)),
             size: size(px(2.0), px(6.0)),
         };
-        window.paint_quad(fill(pad, rgb(DIE_FF_EMERALD)));
-        window.paint_quad(outline(pad, rgb(DIE_PAD_GOLD), BorderStyle::Solid));
-        window.paint_quad(fill(trace, rgb(DIE_TRACE_SLATE)));
+        window.paint_quad(fill(pad, rgb(DIE_PAD_GOLD)));
+        window.paint_quad(outline(pad, rgb(DIE_FF_EMERALD), BorderStyle::Solid));
+        window.paint_quad(fill(trace, rgb(DIE_TRACE_GRAPHITE)));
     }
 
     let side_step = core_h / 8.0;
@@ -490,15 +565,15 @@ fn paint_silicon_die(
             origin: point(px(core_x + core_w), px(py_center - 1.0)),
             size: size(px(7.0), px(2.0)),
         };
-        window.paint_quad(fill(pad, rgb(DIE_SRAM_VIOLET)));
-        window.paint_quad(outline(pad, rgb(DIE_PAD_GOLD), BorderStyle::Solid));
-        window.paint_quad(fill(trace, rgb(DIE_TRACE_SLATE)));
+        window.paint_quad(fill(pad, rgb(DIE_PAD_GOLD)));
+        window.paint_quad(outline(pad, rgb(DIE_PIO_COPPER), BorderStyle::Solid));
+        window.paint_quad(fill(trace, rgb(DIE_TRACE_GRAPHITE)));
     }
 
     let left_colors = [
         DIE_PAD_GOLD,
         theme::DANGER,
-        DIE_COMB_CYAN,
+        DIE_COMB_AMBER,
         DIE_FF_EMERALD,
         theme::TEXT_MUTED,
     ];
@@ -514,7 +589,7 @@ fn paint_silicon_die(
             size: size(px(7.0), px(2.0)),
         };
         window.paint_quad(fill(pad, rgb(col)));
-        window.paint_quad(fill(trace, rgb(DIE_TRACE_SLATE)));
+        window.paint_quad(fill(trace, rgb(DIE_TRACE_GRAPHITE)));
     }
 
     // 4. Inner 8 columns × 4 rows = 32 silicon standard-cell tiles

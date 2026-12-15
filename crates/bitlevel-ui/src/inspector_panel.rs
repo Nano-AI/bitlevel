@@ -126,7 +126,7 @@ fn mutate_inspector_state(f: impl FnOnce(&mut InspectorUiState)) {
     INSPECTOR_STATE.with(|cell| f(&mut cell.borrow_mut()));
 }
 
-/// Render the right-docked Unified Hardware State Inspector.
+/// Render the pop-out Hardware State Inspector drawer (`BL-16 CPU` | `BitPIO SM` | `Netlist & Timing`).
 pub fn render(
     app: &mut BitLevelApp,
     _window: &mut Window,
@@ -136,13 +136,70 @@ pub fn render(
     let (active_tab, ui) =
         sync_and_read_inspector_state(app.controller.active_tab, app.controller.bl16_cpu.as_ref());
 
-    let header = theme::section_header("HARDWARE INSPECTOR").child(
-        div()
-            .font_family(mono.clone())
-            .text_xs()
-            .text_color(rgb(theme::TEXT_MUTED))
-            .child(format!("Lvl {}", app.controller.active_level_id)),
-    );
+    let close_btn = div()
+        .id("insp-close-btn")
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.0))
+        .rounded_sm()
+        .cursor(CursorStyle::Arrow)
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(theme::TEXT_MUTED))
+        .hover(|s| {
+            s.bg(rgb(theme::BG_HOVER))
+                .text_color(rgb(theme::TEXT_PRIMARY))
+        })
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.active_popout = None;
+            app.show_inspector_dock = false;
+            cx.notify();
+        }))
+        .child("×");
+
+    let header = div()
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .h(px(34.0))
+        .px_3()
+        .bg(rgb(theme::BG_CHROME))
+        .border_b_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(theme::ACCENT_AMBER)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child("HARDWARE INSPECTOR"),
+                ),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(format!("Lvl {}", app.controller.active_level_id)),
+                )
+                .child(close_btn),
+        );
 
     let mode_tabs = render_mode_tabs(active_tab, cx);
 
@@ -158,9 +215,7 @@ pub fn render(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(rgb(theme::BG_PANEL))
-        .border_l_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .bg(rgb(theme::BG_CHROME))
         .child(header)
         .child(mode_tabs)
         .child(
@@ -171,6 +226,7 @@ pub fn render(
                 .min_w_0()
                 .min_h_0()
                 .overflow_y_scroll()
+                .bg(rgb(theme::BG_RECESSED))
                 .p_2()
                 .gap_2()
                 .child(body),
@@ -183,13 +239,13 @@ fn render_mode_tabs(active: InspectorTab, cx: &mut Context<BitLevelApp>) -> Div 
     let tabs = [
         (InspectorTab::Bl16Cpu, "BL-16 CPU", "insp-tab-cpu"),
         (InspectorTab::BitPioSm, "BitPIO SM", "insp-tab-pio"),
-        (InspectorTab::NetlistMetrics, "Netlist", "insp-tab-netlist"),
+        (InspectorTab::NetlistMetrics, "Netlist & Timing", "insp-tab-netlist"),
     ];
 
     div()
         .px_2()
         .py(px(6.0))
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::BG_CHROME))
         .border_b_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
@@ -205,7 +261,7 @@ fn render_mode_tabs(active: InspectorTab, cx: &mut Context<BitLevelApp>) -> Div 
                 .children(tabs.into_iter().map(|(tab, label, id)| {
                     let is_active = tab == active;
                     let (bg, fg) = if is_active {
-                        (rgb(theme::BG_ACTIVE), rgb(theme::TEXT_PRIMARY))
+                        (rgb(theme::BG_ACTIVE), rgb(theme::ACCENT_AMBER))
                     } else {
                         (rgba(0x00000000), rgb(theme::TEXT_SECONDARY))
                     };
@@ -220,6 +276,7 @@ fn render_mode_tabs(active: InspectorTab, cx: &mut Context<BitLevelApp>) -> Div 
                         .px_1()
                         .py(px(3.0))
                         .rounded_sm()
+                        .cursor(CursorStyle::Arrow)
                         .bg(bg)
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -591,9 +648,9 @@ fn render_reg_tile(idx: usize, val: u16, changed: bool, mono: &SharedString) -> 
         rgb(theme::BORDER_SUBTLE)
     };
     let bg_col = if changed {
-        rgb(theme::BG_ACTIVE)
+        theme::rgba_hex(theme::ACCENT_AMBER, 0.14)
     } else {
-        rgb(theme::BG_SURFACE)
+        rgb(theme::BG_RECESSED)
     };
 
     div()
@@ -1097,7 +1154,7 @@ fn render_ram_hex_rows(
         .gap(px(2.0))
         .p(px(5.0))
         .rounded_sm()
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::BG_RECESSED))
         .font_family(mono.clone())
         .text_xs()
         .children((0..row_count).map(|r| {
@@ -1305,7 +1362,7 @@ fn render_bitpio_sm_view(
                 .px_2()
                 .py(px(4.0))
                 .rounded_sm()
-                .bg(rgb(theme::BG_SURFACE))
+                .bg(rgb(theme::BG_RECESSED))
                 .border_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
                 .font_family(mono.clone())
@@ -1313,7 +1370,7 @@ fn render_bitpio_sm_view(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_color(rgb(theme::ACCENT_PRIMARY))
+                .text_color(rgb(theme::ACCENT_AMBER))
                 .child(format!("▶ {current_instr_str}")),
         )
         .child(
