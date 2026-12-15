@@ -1,20 +1,21 @@
-//! Clean, Minimal Split-Screen & Pop-Out Code Editor (`Verilog`, `BL-16`, `BitPIO`, `Tiny-C`)
-//! with real built-in VIM modal keybindings (via `.capture_key_down(...)`), inline 148px live
-//! Register / BitPIO strip, toggleable Tiny-C 3-Pane (`Tiny-C | IR | ASM`), and slim single-line
-//! Vim status / diagnostics bar.
+//! Embedded Split-Screen & Pop-Out Code Editor (`Verilog`, `BL-16`, `BitPIO`, `Tiny-C`)
+//! with VIM modal keybindings (`.capture_key_down(...)`), live Verilog -> Hardware telemetry,
+//! synth hazard banner, bidirectional source-line <-> gate highlighting, inline Register / BitPIO
+//! rail, Tiny-C 3-Pane (`Tiny-C | IR | ASM`), and single-line status / diagnostics tray.
 //!
-//! Styled in BitLevel's **Anodized Silicon Bench** palette (`BG_CHROME #1D2025`, `BG_RECESSED #111316`,
-//! Signal Amber-Copper `#E89B2D`, Phosphor Lime-Mint `#3EE67B`, Vermilion `#F25C54`).
+//! Styled in BitLevel's **Solder-Mask Flight Bench** palette (`STEEL_950..STEEL_500`,
+//! `AMBER`, `SIG_ONE`, `SIG_X`, bundled `Barlow Condensed` + `JetBrains Mono`, >= 11px floor).
 
 use crate::app::{BitLevelApp, CenterViewMode, CodeSplitMode};
-use crate::controller::{AppScreen, EditorTab};
+use crate::controller::{AppScreen, BenchMode, EditorTab};
+use crate::materials::{self, LampState};
 use crate::theme;
 use crate::vim_editor::{self, VimCommandAction, VimMode};
 use bitlevel_asm::{bitpio_firmware, MAX_BITPIO_INSTRUCTIONS};
-use bitlevel_core::{Diagnostic, LevelMode, PlayMode, ProtocolKind, Severity, TierId};
+use bitlevel_core::{Diagnostic, LevelMode, NodeId, PlayMode, ProtocolKind, Severity, TierId};
 use bitlevel_sim::{BitPioMachine, Bl16Cpu};
 use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
+use gpui_kit::component::{RopeExt as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::RefCell;
@@ -30,6 +31,7 @@ struct CodeEditorUiState {
     last_cpu_cycle: u64,
     last_cpu_regs: [u16; 8],
     changed_regs_mask: u8,
+    last_synced_selected_node: Option<NodeId>,
 }
 
 impl Default for CodeEditorUiState {
@@ -42,6 +44,7 @@ impl Default for CodeEditorUiState {
             last_cpu_cycle: 0,
             last_cpu_regs: [0; 8],
             changed_regs_mask: 0,
+            last_synced_selected_node: None,
         }
     }
 }
@@ -139,11 +142,11 @@ const PIO_PRESETS: &[PioFirmwarePreset] = &[
 /// Render the embedded syntax-highlighted code editor workspace for the active [`EditorTab`].
 pub fn render(
     app: &mut BitLevelApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
     let ui = read_and_sync_ui_state(app.controller.bl16_cpu.as_ref());
-    let mono = cx.theme().mono_font_family.clone();
+    let mono: SharedString = theme::FONT_MONO.into();
     let active_tab = app.controller.active_tab;
     let effective_tab = match active_tab {
         EditorTab::Schematic => EditorTab::Verilog,
@@ -151,7 +154,39 @@ pub fn render(
         other => other,
     };
 
+    // Live Verilog -> Hardware sync: pull edits into controller (triggers 250ms debounce)
+    // and keep cursor line <-> board gate highlights synchronized in both directions.
+    if effective_tab == EditorTab::Verilog {
+        let current_text = app.verilog_editor.read(cx).value().to_string();
+        if current_text != app.controller.verilog_source {
+            app.controller
+                .set_code_for_tab(EditorTab::Verilog, current_text);
+        }
+
+        // Gate -> Line: if player selected a new synthesized gate on the board, jump editor cursor there
+        let sel_node = app.controller.selected_node;
+        if app.controller.bench_mode == BenchMode::VerilogHw
+            && sel_node != ui.last_synced_selected_node
+        {
+            mutate_ui_state(|s| s.last_synced_selected_node = sel_node);
+            if let Some(target_line) = app.controller.selected_node_verilog_line() {
+                jump_editor_to_line(&app.verilog_editor, target_line, window, cx);
+                app.controller
+                    .set_highlighted_verilog_line(Some(target_line));
+            }
+        } else {
+            // Line -> Gate: reflect active cursor line onto synthesized nodes
+            let cursor_line = (app.verilog_editor.read(cx).cursor_position().line + 1) as usize;
+            if app.controller.highlighted_verilog_line != Some(cursor_line) {
+                app.controller
+                    .set_highlighted_verilog_line(Some(cursor_line));
+            }
+        }
+    }
+
     let header_bar = render_header_bar(app, effective_tab, &ui, &mono, cx);
+    let verilog_telemetry = render_verilog_telemetry_strip(app, effective_tab, &mono, cx);
+    let synth_hazard = render_verilog_hazard_banner(app, effective_tab);
     let pio_strip = render_pio_preset_strip(app, effective_tab, &mono, cx);
     let main_body = render_editor_body(app, effective_tab, &ui, &mono, cx);
     let status_bar = render_bottom_status_bar(app, effective_tab, &ui, &mono, cx);
@@ -162,8 +197,10 @@ pub fn render(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(rgb(theme::BG_RECESSED))
+        .bg(rgb(theme::STEEL_900))
         .child(header_bar)
+        .children(verilog_telemetry)
+        .children(synth_hazard)
         .children(pio_strip)
         .child(
             div()
@@ -175,6 +212,230 @@ pub fn render(
         )
         .child(status_bar)
         .into_any_element()
+}
+
+/// Move the embedded [`EditorState`] cursor to the start of 1-based `line`.
+fn jump_editor_to_line(
+    editor: &Entity<EditorState>,
+    line_1based: usize,
+    window: &mut Window,
+    cx: &mut Context<BitLevelApp>,
+) {
+    editor.update(cx, |ed, cx| {
+        let text = ed.value().to_string();
+        let target_0based = line_1based.saturating_sub(1);
+        let mut offset = 0usize;
+        for (idx, seg) in text.split_inclusive('\n').enumerate() {
+            if idx == target_0based {
+                break;
+            }
+            offset += seg.len();
+        }
+        let pos = ed.text().offset_to_position(offset.min(text.len()));
+        ed.set_cursor_position(pos, window, cx);
+    });
+}
+
+/// Derive a clean `.v` file tab stem from the active mission, sandbox, or level ID.
+fn verilog_file_tab_name(app: &BitLevelApp) -> String {
+    if let Some(m) = &app.controller.active_mission {
+        let stem: String = m
+            .codename
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean = stem.trim_matches('_');
+        if !clean.is_empty() {
+            return format!("{clean}.v");
+        }
+    }
+    if app.controller.screen == AppScreen::Sandbox
+        && let Some(idx) = app.controller.active_sandbox_idx
+        && let Some(preset) = app.controller.sandbox_presets.get(idx)
+    {
+        return format!("{}.v", preset.id.trim_start_matches("sandbox_"));
+    }
+    format!(
+        "mission_{}.v",
+        app.controller.active_level_id.0.replace('.', "_")
+    )
+}
+
+/// Verilog telemetry strip: file tab, `CELLS · DEPTH · SYNTH ms`, live source-line <-> gate
+/// sync link, and 5-segment synth state bar (`Green`=ok, `Amber`=pending, `Red`=halted).
+fn render_verilog_telemetry_strip(
+    app: &BitLevelApp,
+    effective_tab: EditorTab,
+    mono: &SharedString,
+    cx: &mut Context<BitLevelApp>,
+) -> Option<Div> {
+    if effective_tab != EditorTab::Verilog {
+        return None;
+    }
+
+    let file_name = verilog_file_tab_name(app);
+    let cells = app.controller.cell_metrics.standard_cells;
+    let depth = app
+        .controller
+        .synth_layout
+        .as_ref()
+        .map(|l| l.depth)
+        .unwrap_or(0);
+    let truncated = app
+        .controller
+        .synth_layout
+        .as_ref()
+        .is_some_and(|l| l.truncated);
+    let synth_ms = app.controller.last_synth_ms;
+
+    let telemetry_text = if truncated {
+        format!("WORD-LEVEL VIEW · {cells} CELLS · DEPTH {depth}")
+    } else {
+        format!("CELLS {cells} · DEPTH {depth} · SYNTH {synth_ms} ms")
+    };
+
+    let (bar_lit, bar_state) = if app.controller.synth_error.is_some() {
+        (5usize, LampState::Red)
+    } else if app.controller.verilog_dirty_at.is_some() {
+        (3usize, LampState::Amber)
+    } else if app.controller.synth_layout.is_some() {
+        (5usize, LampState::Green)
+    } else {
+        (0usize, LampState::Off)
+    };
+
+    // Bidirectional Source-Line <-> Gate Highlight badge
+    let selected_gate_line = app.controller.selected_node_verilog_line();
+    let linked_count = app.controller.highlighted_synth_nodes.len();
+    let active_line = app.controller.highlighted_verilog_line;
+
+    let link_badge: Option<AnyElement> = if let Some(gate_ln) = selected_gate_line {
+        Some(
+            div()
+                .id("ce-gate-line-jump")
+                .h_flex()
+                .items_center()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(2.0))
+                .cursor(CursorStyle::Arrow)
+                .bg(theme::rgba_hex(theme::AMBER, 0.18))
+                .border_1()
+                .border_color(rgb(theme::AMBER))
+                .font_family(mono.clone())
+                .text_size(px(theme::T11))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme::AMBER))
+                .hover(|s| s.bg(theme::rgba_hex(theme::AMBER, 0.28)))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    jump_editor_to_line(&app.verilog_editor, gate_ln, window, cx);
+                    app.controller.set_highlighted_verilog_line(Some(gate_ln));
+                    cx.notify();
+                }))
+                .child(format!("GATE -> L{gate_ln}"))
+                .into_any_element(),
+        )
+    } else if let Some(ln) = active_line
+        && linked_count > 0
+    {
+        Some(
+            div()
+                .h_flex()
+                .items_center()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(2.0))
+                .bg(theme::rgba_hex(theme::SIG_ONE, 0.14))
+                .border_1()
+                .border_color(rgb(theme::SIG_ONE))
+                .font_family(mono.clone())
+                .text_size(px(theme::T11))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::SIG_ONE))
+                .child(format!(
+                    "L{ln} -> {linked_count} GATE{}",
+                    if linked_count == 1 { "" } else { "S" }
+                ))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    Some(
+        div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .h(px(28.0))
+            .w_full()
+            .px_2()
+            .gap_2()
+            .bg(rgb(theme::STEEL_800))
+            .border_b_1()
+            .border_color(rgb(theme::STEEL_500))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(theme::STEEL_900))
+                            .border_1()
+                            .border_color(rgb(theme::STEEL_500))
+                            .font_family(mono.clone())
+                            .text_size(px(theme::T11))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::INK))
+                            .whitespace_nowrap()
+                            .child(file_name),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(theme::T11))
+                            .text_color(rgb(theme::INK_3))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(telemetry_text),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .children(link_badge)
+                    .child(materials::bar_graph(5, bar_lit, bar_state)),
+            ),
+    )
+}
+
+/// Crisp amber hazard bar rendered above the Verilog editor when synthesis is halted.
+fn render_verilog_hazard_banner(app: &BitLevelApp, effective_tab: EditorTab) -> Option<Div> {
+    if effective_tab != EditorTab::Verilog {
+        return None;
+    }
+    let err = app.controller.synth_error.as_ref()?;
+    Some(materials::hazard_bar(err.clone()).w_full())
 }
 
 /// Filter visible language tabs to those relevant to the active level (or all 4 in Sandbox).
@@ -282,16 +543,16 @@ fn render_header_bar(
         .items_center()
         .gap(px(2.0))
         .p(px(2.0))
-        .rounded_sm()
-        .bg(rgb(theme::BG_VOID))
+        .rounded(px(3.0))
+        .bg(rgb(theme::STEEL_950))
         .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .children(lang_tabs.into_iter().map(|(tab, label, id)| {
             let is_active = tab == effective_tab;
             let (bg, fg) = if is_active {
-                (rgb(theme::BG_ACTIVE), rgb(theme::TEXT_PRIMARY))
+                (rgb(theme::STEEL_600), rgb(theme::INK))
             } else {
-                (rgba(0x00000000), rgb(theme::TEXT_SECONDARY))
+                (rgba(0x00000000), rgb(theme::INK_2))
             };
 
             div()
@@ -302,22 +563,22 @@ fn render_header_bar(
                 .whitespace_nowrap()
                 .px_2()
                 .py(px(2.0))
-                .rounded(px(3.0))
+                .rounded(px(2.0))
                 .cursor(CursorStyle::Arrow)
                 .bg(bg)
-                .text_xs()
+                .font_family(theme::FONT_DISPLAY)
+                .text_size(px(theme::T13))
                 .font_weight(if is_active {
-                    FontWeight::SEMIBOLD
+                    FontWeight::BOLD
                 } else {
-                    FontWeight::MEDIUM
+                    FontWeight::SEMIBOLD
                 })
                 .text_color(fg)
                 .hover(move |s| {
                     if is_active {
                         s
                     } else {
-                        s.bg(rgb(theme::BG_HOVER))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
+                        s.bg(rgb(theme::STEEL_700)).text_color(rgb(theme::INK))
                     }
                 })
                 .on_click(cx.listener(move |app, _, _window, cx| {
@@ -357,10 +618,10 @@ fn render_header_bar(
     let vim_active = app.vim_enabled;
     let vim_mode = app.vim_state.mode;
     let vim_accent = match vim_mode {
-        VimMode::Normal => theme::ACCENT_AMBER,
-        VimMode::Insert => theme::SIG_HIGH,
+        VimMode::Normal => theme::AMBER,
+        VimMode::Insert => theme::SIG_ONE,
         VimMode::Visual { .. } => theme::MEDAL_GOLD,
-        VimMode::Command => theme::ACCENT_AMBER,
+        VimMode::Command => theme::AMBER,
     };
 
     let vim_pill = div()
@@ -370,36 +631,36 @@ fn render_header_bar(
         .gap_1()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .h(px(22.0))
+        .h(px(24.0))
         .px_2()
-        .rounded_sm()
+        .rounded(px(3.0))
         .cursor(CursorStyle::Arrow)
         .bg(if vim_active {
             theme::rgba_hex(vim_accent, 0.16)
         } else {
-            rgb(theme::BG_SURFACE)
+            rgb(theme::STEEL_700)
         })
         .border_1()
         .border_color(if vim_active {
             rgb(vim_accent)
         } else {
-            rgb(theme::BORDER_SUBTLE)
+            rgb(theme::STEEL_500)
         })
         .font_family(mono.clone())
-        .text_size(px(10.0))
+        .text_size(px(theme::T11))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(if vim_active {
             rgb(vim_accent)
         } else {
-            rgb(theme::TEXT_MUTED)
+            rgb(theme::INK_2)
         })
         .hover(move |s| {
             if vim_active {
                 s.bg(theme::rgba_hex(vim_accent, 0.24))
             } else {
-                s.bg(rgb(theme::BG_HOVER))
-                    .border_color(rgb(theme::BORDER_RIM))
-                    .text_color(rgb(theme::TEXT_PRIMARY))
+                s.bg(rgb(theme::STEEL_600))
+                    .border_color(rgb(theme::STEEL_RIM_HI))
+                    .text_color(rgb(theme::INK))
             }
         })
         .on_click(cx.listener(move |app, _, window, cx| {
@@ -416,8 +677,8 @@ fn render_header_bar(
                     .px(px(4.0))
                     .rounded(px(2.0))
                     .bg(rgb(vim_accent))
-                    .text_color(rgb(theme::TEXT_INVERSE))
-                    .text_size(px(9.0))
+                    .text_color(rgb(theme::STEEL_950))
+                    .text_size(px(theme::T11))
                     .font_weight(FontWeight::BOLD)
                     .child(vim_mode.badge_label()),
             )
@@ -450,10 +711,10 @@ fn render_header_bar(
         .items_center()
         .gap(px(1.0))
         .p(px(2.0))
-        .rounded_sm()
-        .bg(rgb(theme::BG_VOID))
+        .rounded(px(3.0))
+        .bg(rgb(theme::STEEL_950))
         .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .children(layout_modes.into_iter().map(|(mode, legacy, label, id)| {
             let active = app.code_layout == mode;
             div()
@@ -464,30 +725,30 @@ fn render_header_bar(
                 .whitespace_nowrap()
                 .px(px(6.0))
                 .py(px(1.5))
-                .rounded(px(3.0))
+                .rounded(px(2.0))
                 .cursor(CursorStyle::Arrow)
                 .bg(if active {
-                    rgb(theme::BG_ACTIVE)
+                    rgb(theme::STEEL_600)
                 } else {
                     rgba(0x00000000)
                 })
-                .text_size(px(10.5))
+                .font_family(theme::FONT_DISPLAY)
+                .text_size(px(theme::T11))
                 .font_weight(if active {
-                    FontWeight::SEMIBOLD
+                    FontWeight::BOLD
                 } else {
-                    FontWeight::MEDIUM
+                    FontWeight::SEMIBOLD
                 })
                 .text_color(if active {
-                    rgb(theme::ACCENT_AMBER)
+                    rgb(theme::AMBER)
                 } else {
-                    rgb(theme::TEXT_MUTED)
+                    rgb(theme::INK_3)
                 })
                 .hover(move |s| {
                     if active {
                         s
                     } else {
-                        s.bg(rgb(theme::BG_HOVER))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
+                        s.bg(rgb(theme::STEEL_700)).text_color(rgb(theme::INK))
                     }
                 })
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -506,34 +767,41 @@ fn render_header_bar(
         .gap_1()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .h(px(22.0))
+        .h(px(24.0))
         .px(px(7.0))
-        .rounded_sm()
+        .rounded(px(3.0))
         .cursor(CursorStyle::Arrow)
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::STEEL_700))
         .border_1()
         .border_color(if is_watching {
-            rgb(theme::SIG_HIGH)
+            rgb(theme::SIG_ONE)
         } else {
-            rgb(theme::BORDER_SUBTLE)
+            rgb(theme::STEEL_500)
         })
-        .text_size(px(11.0))
-        .font_weight(FontWeight::MEDIUM)
+        .font_family(theme::FONT_DISPLAY)
+        .text_size(px(theme::T11))
+        .font_weight(FontWeight::BOLD)
         .text_color(if is_watching {
-            rgb(theme::SIG_HIGH)
+            rgb(theme::SIG_ONE)
         } else {
-            rgb(theme::TEXT_SECONDARY)
+            rgb(theme::INK_2)
         })
         .hover(|s| {
-            s.bg(rgb(theme::BG_HOVER))
-                .border_color(rgb(theme::BORDER_RIM))
-                .text_color(rgb(theme::TEXT_PRIMARY))
+            s.bg(rgb(theme::STEEL_600))
+                .border_color(rgb(theme::STEEL_RIM_HI))
+                .text_color(rgb(theme::INK))
         })
         .on_click(cx.listener(|app, _, _, cx| {
             app.open_active_in_external_editor(cx);
         }))
         .when(is_watching, |el| {
-            el.child(div().size(px(5.0)).rounded_full().bg(rgb(theme::SIG_HIGH)))
+            el.child(
+                div()
+                    .w(px(4.0))
+                    .h(px(10.0))
+                    .rounded(px(1.0))
+                    .bg(rgb(theme::SIG_ONE)),
+            )
         })
         .child(ext_name);
 
@@ -545,20 +813,21 @@ fn render_header_bar(
         .gap_1()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .h(px(22.0))
+        .h(px(24.0))
         .px_2()
-        .rounded_sm()
+        .rounded(px(3.0))
         .cursor(CursorStyle::Arrow)
-        .bg(rgb(theme::SIG_HIGH))
-        .text_size(px(11.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(theme::TEXT_INVERSE))
+        .bg(rgb(theme::SIG_ONE))
+        .font_family(theme::FONT_DISPLAY)
+        .text_size(px(theme::T13))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(theme::STEEL_950))
         .hover(|s| s.opacity(0.90))
         .active(|s| s.opacity(0.78))
         .on_click(cx.listener(move |app, _, _window, cx| {
             compile_and_run_active(app, effective_tab, cx);
         }))
-        .child("▶ Run");
+        .child("▶ RUN");
 
     // Close × button
     let close_btn = div()
@@ -567,16 +836,13 @@ fn render_header_bar(
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .size(px(22.0))
-        .rounded_sm()
+        .size(px(24.0))
+        .rounded(px(3.0))
         .cursor(CursorStyle::Arrow)
-        .text_xs()
+        .text_size(px(theme::T13))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(theme::TEXT_MUTED))
-        .hover(|s| {
-            s.bg(rgb(theme::BG_HOVER))
-                .text_color(rgb(theme::TEXT_PRIMARY))
-        })
+        .text_color(rgb(theme::INK_3))
+        .hover(|s| s.bg(rgb(theme::STEEL_600)).text_color(rgb(theme::INK)))
         .on_click(cx.listener(|app, _, window, cx| {
             app.pull_active_editor_into_controller(cx);
             app.code_layout = CodeSplitMode::Hidden;
@@ -592,13 +858,13 @@ fn render_header_bar(
         .h_flex()
         .items_center()
         .justify_between()
-        .h(px(32.0))
+        .h(px(34.0))
         .w_full()
         .px_2()
         .gap_2()
-        .bg(rgb(theme::BG_CHROME))
+        .bg(rgb(theme::STEEL_800))
         .border_b_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
                 .h_flex()
@@ -631,15 +897,15 @@ fn compact_toggle_pill(
 ) -> Stateful<Div> {
     let (bg, border, fg) = if active {
         (
-            theme::rgba_hex(theme::ACCENT_AMBER, 0.14),
-            rgb(theme::ACCENT_AMBER),
-            rgb(theme::ACCENT_AMBER),
+            theme::rgba_hex(theme::AMBER, 0.16),
+            rgb(theme::AMBER),
+            rgb(theme::AMBER),
         )
     } else {
         (
-            rgb(theme::BG_SURFACE),
-            rgb(theme::BORDER_SUBTLE),
-            rgb(theme::TEXT_MUTED),
+            rgb(theme::STEEL_700),
+            rgb(theme::STEEL_500),
+            rgb(theme::INK_2),
         )
     };
 
@@ -649,20 +915,18 @@ fn compact_toggle_pill(
         .items_center()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .h(px(22.0))
+        .h(px(24.0))
         .px(px(7.0))
-        .rounded_sm()
+        .rounded(px(3.0))
         .cursor(CursorStyle::Arrow)
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(10.5))
-        .font_weight(FontWeight::MEDIUM)
+        .font_family(theme::FONT_DISPLAY)
+        .text_size(px(theme::T11))
+        .font_weight(FontWeight::BOLD)
         .text_color(fg)
-        .hover(|s| {
-            s.bg(rgb(theme::BG_HOVER))
-                .text_color(rgb(theme::TEXT_PRIMARY))
-        })
+        .hover(|s| s.bg(rgb(theme::STEEL_600)).text_color(rgb(theme::INK)))
         .on_click(on_click)
         .child(label)
 }
@@ -696,12 +960,12 @@ fn render_pio_preset_strip(
             .h_flex()
             .items_center()
             .justify_between()
-            .h(px(28.0))
+            .h(px(30.0))
             .px_2()
             .gap_2()
-            .bg(rgb(theme::BG_SURFACE))
+            .bg(rgb(theme::STEEL_800))
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
+            .border_color(rgb(theme::STEEL_500))
             .child(
                 div()
                     .h_flex()
@@ -712,10 +976,11 @@ fn render_pio_preset_strip(
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Firmware:"),
+                            .font_family(theme::FONT_DISPLAY)
+                            .text_size(px(theme::T11))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::INK_3))
+                            .child("FIRMWARE"),
                     )
                     .children(PIO_PRESETS.iter().copied().map(|preset| {
                         let is_active = current_protocol == preset.protocol
@@ -749,7 +1014,7 @@ fn render_pio_preset_strip(
                 div()
                     .flex_shrink_0()
                     .font_family(mono.clone())
-                    .text_size(px(10.5))
+                    .text_size(px(theme::T11))
                     .text_color(rgb(words_col))
                     .child(format!("IRAM {words}/{MAX_BITPIO_INSTRUCTIONS}")),
             ),
@@ -767,7 +1032,7 @@ fn render_vim_wrapped_editor(
         .size_full()
         .min_w_0()
         .min_h_0()
-        .bg(rgb(theme::BG_RECESSED))
+        .bg(rgb(theme::STEEL_900))
         .capture_key_down(cx.listener(move |app, ev: &KeyDownEvent, window, cx| {
             let (consumed, action) = vim_editor::handle_editor_key_down(
                 &mut app.vim_state,
@@ -778,10 +1043,20 @@ fn render_vim_wrapped_editor(
                 cx,
             );
             if !consumed {
+                if effective_tab == EditorTab::Verilog
+                    && app.controller.bench_mode == BenchMode::VerilogHw
+                {
+                    app.controller.mark_verilog_dirty();
+                }
                 return;
             }
             cx.stop_propagation();
             window.prevent_default();
+
+            if effective_tab == EditorTab::Verilog {
+                let updated = ed_for_keys.read(cx).value().to_string();
+                app.controller.set_code_for_tab(EditorTab::Verilog, updated);
+            }
 
             match action {
                 VimCommandAction::None => {}
@@ -934,16 +1209,16 @@ fn render_inline_bl16_rail(
                     .justify_between()
                     .px(px(6.0))
                     .py(px(3.0))
-                    .rounded_sm()
-                    .bg(rgb(theme::BG_RECESSED))
+                    .rounded(px(2.0))
+                    .bg(rgb(theme::STEEL_900))
                     .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .border_color(rgb(theme::STEEL_500))
                     .font_family(mono.clone())
-                    .text_size(px(10.5))
+                    .text_size(px(theme::T11))
                     .child(
                         div()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::ACCENT_AMBER))
+                            .text_color(rgb(theme::AMBER))
                             .child(format!("PC {:04X}", cpu.pc)),
                     )
                     .child(
@@ -973,20 +1248,20 @@ fn render_inline_bl16_rail(
                             .justify_between()
                             .px(px(6.0))
                             .py(px(2.0))
-                            .rounded(px(3.0))
+                            .rounded(px(2.0))
                             .bg(if changed {
-                                theme::rgba_hex(theme::ACCENT_AMBER, 0.16)
+                                theme::rgba_hex(theme::AMBER, 0.16)
                             } else {
-                                rgb(theme::BG_RECESSED)
+                                rgb(theme::STEEL_900)
                             })
                             .border_1()
                             .border_color(if changed {
-                                rgb(theme::ACCENT_AMBER)
+                                rgb(theme::AMBER)
                             } else {
-                                rgb(theme::BORDER_SUBTLE)
+                                rgb(theme::STEEL_500)
                             })
                             .font_family(mono.clone())
-                            .text_size(px(10.5))
+                            .text_size(px(theme::T11))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1034,13 +1309,13 @@ fn render_inline_bl16_rail(
     } else {
         div()
             .p_2()
-            .rounded_sm()
-            .bg(rgb(theme::BG_RECESSED))
+            .rounded(px(2.0))
+            .bg(rgb(theme::STEEL_900))
             .border_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .text_size(px(10.5))
-            .text_color(rgb(theme::TEXT_MUTED))
-            .child("Press ▶ Run or :w to assemble & live-step registers.")
+            .border_color(rgb(theme::STEEL_500))
+            .text_size(px(theme::T11))
+            .text_color(rgb(theme::INK_3))
+            .child("Press ▶ RUN or :w to assemble and step registers.")
     };
 
     div()
@@ -1048,25 +1323,25 @@ fn render_inline_bl16_rail(
         .w(px(148.0))
         .flex_shrink_0()
         .h_full()
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::STEEL_800))
         .border_l_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .h(px(24.0))
+                .h(px(26.0))
                 .px_2()
-                .bg(rgb(theme::BG_CHROME))
+                .bg(rgb(theme::STEEL_700))
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(theme::STEEL_500))
                 .child(
                     div()
-                        .font_family(mono.clone())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::ACCENT_AMBER))
+                        .font_family(theme::FONT_DISPLAY)
+                        .text_size(px(theme::T11))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::AMBER))
                         .child("BL-16 REGS"),
                 ),
         )
@@ -1154,7 +1429,7 @@ fn render_inline_bitpio_rail(
             .v_flex()
             .gap(px(4.0))
             .font_family(mono.clone())
-            .text_size(px(10.5))
+            .text_size(px(theme::T11))
             .child(
                 div()
                     .h_flex()
@@ -1162,44 +1437,44 @@ fn render_inline_bitpio_rail(
                     .justify_between()
                     .px(px(6.0))
                     .py(px(3.0))
-                    .rounded_sm()
-                    .bg(rgb(theme::BG_RECESSED))
+                    .rounded(px(2.0))
+                    .bg(rgb(theme::STEEL_900))
                     .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .border_color(rgb(theme::STEEL_500))
                     .child(
                         div()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::ACCENT_AMBER))
+                            .text_color(rgb(theme::AMBER))
                             .child(format!("PC {:02}", sm.pc)),
                     )
                     .child(
                         div()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::INK_3))
                             .child(format!("c{}", sm.cycle)),
                     ),
             )
-            .child(rail_kv("X", format!("{:08X}", sm.x), theme::ACCENT_AMBER))
+            .child(rail_kv("X", format!("{:08X}", sm.x), theme::AMBER))
             .child(rail_kv("Y", format!("{:08X}", sm.y), theme::PIN_GOLD))
-            .child(rail_shift_bar("OSR", sm.osr, osr_rem, theme::ACCENT_AMBER))
-            .child(rail_shift_bar("ISR", sm.isr, isr_fill, theme::SIG_HIGH))
-            .child(rail_fifo_dots("TX FIFO", tx_len, theme::ACCENT_AMBER))
-            .child(rail_fifo_dots("RX FIFO", rx_len, theme::SIG_HIGH))
+            .child(rail_shift_bar("OSR", sm.osr, osr_rem, theme::AMBER))
+            .child(rail_shift_bar("ISR", sm.isr, isr_fill, theme::SIG_ONE))
+            .child(rail_fifo_slots("TX FIFO", tx_len, theme::AMBER))
+            .child(rail_fifo_slots("RX FIFO", rx_len, theme::SIG_ONE))
             .child(
                 div()
                     .v_flex()
                     .gap(px(3.0))
                     .pt(px(3.0))
                     .border_t_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .border_color(rgb(theme::STEEL_500))
                     .child(
                         div()
                             .h_flex()
                             .justify_between()
-                            .text_size(px(10.0))
-                            .child(div().text_color(rgb(theme::TEXT_MUTED)).child("uo_out"))
+                            .text_size(px(theme::T11))
+                            .child(div().text_color(rgb(theme::INK_3)).child("uo_out"))
                             .child(
                                 div()
-                                    .text_color(rgb(theme::SIG_HIGH))
+                                    .text_color(rgb(theme::SIG_ONE))
                                     .child(format!("0x{uo_out:02X}")),
                             ),
                     )
@@ -1210,18 +1485,19 @@ fn render_inline_bitpio_rail(
                             .children((0..8).rev().map(|bit| {
                                 let high = ((uo_out >> bit) & 1) != 0;
                                 div()
-                                    .size(px(11.0))
-                                    .rounded_full()
+                                    .w(px(11.0))
+                                    .h(px(14.0))
+                                    .rounded(px(2.0))
                                     .bg(if high {
-                                        rgb(theme::SIG_HIGH)
+                                        rgb(theme::SIG_ONE)
                                     } else {
-                                        rgb(theme::BG_RECESSED)
+                                        rgb(theme::LAMP_OFF)
                                     })
                                     .border_1()
                                     .border_color(if high {
-                                        rgb(theme::SIG_HIGH_CORE)
+                                        rgb(theme::SIG_ONE_CORE)
                                     } else {
-                                        rgb(theme::BORDER_SUBTLE)
+                                        rgb(theme::STEEL_500)
                                     })
                             })),
                     ),
@@ -1229,13 +1505,13 @@ fn render_inline_bitpio_rail(
     } else {
         div()
             .p_2()
-            .rounded_sm()
-            .bg(rgb(theme::BG_RECESSED))
+            .rounded(px(2.0))
+            .bg(rgb(theme::STEEL_900))
             .border_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .text_size(px(10.5))
-            .text_color(rgb(theme::TEXT_MUTED))
-            .child("Pick a firmware preset or press ▶ Run to start BitPIO.")
+            .border_color(rgb(theme::STEEL_500))
+            .text_size(px(theme::T11))
+            .text_color(rgb(theme::INK_3))
+            .child("Pick a firmware preset or press ▶ RUN to start BitPIO.")
     };
 
     div()
@@ -1243,25 +1519,25 @@ fn render_inline_bitpio_rail(
         .w(px(148.0))
         .flex_shrink_0()
         .h_full()
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::STEEL_800))
         .border_l_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .h(px(24.0))
+                .h(px(26.0))
                 .px_2()
-                .bg(rgb(theme::BG_CHROME))
+                .bg(rgb(theme::STEEL_700))
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(theme::STEEL_500))
                 .child(
                     div()
-                        .font_family(mono.clone())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::ACCENT_AMBER))
+                        .font_family(theme::FONT_DISPLAY)
+                        .text_size(px(theme::T11))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::AMBER))
                         .child("BITPIO SM0"),
                 ),
         )
@@ -1286,11 +1562,11 @@ fn rail_micro_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let (bg, border, fg) = match accent {
-        Some(col) => (rgb(col), rgb(col), rgb(theme::TEXT_INVERSE)),
+        Some(col) => (rgb(col), rgb(col), rgb(theme::STEEL_950)),
         None => (
-            rgb(theme::BG_ELEVATED),
-            rgb(theme::BORDER_SUBTLE),
-            rgb(theme::TEXT_SECONDARY),
+            rgb(theme::STEEL_700),
+            rgb(theme::STEEL_500),
+            rgb(theme::INK_2),
         ),
     };
     div()
@@ -1299,21 +1575,21 @@ fn rail_micro_btn(
         .h_flex()
         .items_center()
         .justify_center()
-        .h(px(20.0))
+        .h(px(22.0))
         .rounded(px(3.0))
         .cursor(CursorStyle::Arrow)
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(10.0))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_family(theme::FONT_DISPLAY)
+        .text_size(px(theme::T11))
+        .font_weight(FontWeight::BOLD)
         .text_color(fg)
         .hover(move |s| {
             if accent.is_some() {
                 s.opacity(0.90)
             } else {
-                s.bg(rgb(theme::BG_HOVER))
-                    .text_color(rgb(theme::TEXT_PRIMARY))
+                s.bg(rgb(theme::STEEL_600)).text_color(rgb(theme::INK))
             }
         })
         .on_click(on_click)
@@ -1327,25 +1603,25 @@ fn mini_flag_pip(label: &'static str, active: bool, active_hex: u32, mono: &Shar
         .items_center()
         .justify_center()
         .py(px(2.0))
-        .rounded(px(3.0))
+        .rounded(px(2.0))
         .bg(if active {
             rgb(active_hex)
         } else {
-            rgb(theme::BG_RECESSED)
+            rgb(theme::LAMP_OFF)
         })
         .border_1()
         .border_color(if active {
             rgb(active_hex)
         } else {
-            rgb(theme::BORDER_SUBTLE)
+            rgb(theme::STEEL_500)
         })
         .font_family(mono.clone())
-        .text_size(px(10.0))
+        .text_size(px(theme::T11))
         .font_weight(FontWeight::BOLD)
         .text_color(if active {
-            rgb(theme::TEXT_INVERSE)
+            rgb(theme::STEEL_950)
         } else {
-            rgb(theme::TEXT_MUTED)
+            rgb(theme::INK_3)
         })
         .child(label)
 }
@@ -1357,17 +1633,17 @@ fn rail_kv(label: &'static str, value: String, accent: u32) -> Div {
         .justify_between()
         .px(px(6.0))
         .py(px(2.0))
-        .rounded(px(3.0))
-        .bg(rgb(theme::BG_RECESSED))
+        .rounded(px(2.0))
+        .bg(rgb(theme::STEEL_900))
         .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(accent))
                 .child(label),
         )
-        .child(div().text_color(rgb(theme::TEXT_PRIMARY)).child(value))
+        .child(div().text_color(rgb(theme::INK)).child(value))
 }
 
 fn rail_shift_bar(label: &'static str, val: u32, bits: u8, accent: u32) -> Div {
@@ -1377,10 +1653,10 @@ fn rail_shift_bar(label: &'static str, val: u32, bits: u8, accent: u32) -> Div {
         .gap(px(2.0))
         .px(px(6.0))
         .py(px(3.0))
-        .rounded(px(3.0))
-        .bg(rgb(theme::BG_RECESSED))
+        .rounded(px(2.0))
+        .bg(rgb(theme::STEEL_900))
         .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
                 .h_flex()
@@ -1393,36 +1669,36 @@ fn rail_shift_bar(label: &'static str, val: u32, bits: u8, accent: u32) -> Div {
                 )
                 .child(
                     div()
-                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .text_color(rgb(theme::INK_2))
                         .child(format!("{:04X} ({bits}b)", val & 0xFFFF)),
                 ),
         )
         .child(
             div()
                 .w_full()
-                .h(px(3.0))
-                .rounded_full()
-                .bg(rgb(theme::BG_VOID))
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(rgb(theme::STEEL_950))
                 .overflow_hidden()
                 .child(div().h_full().w(relative(frac)).bg(rgb(accent))),
         )
 }
 
-fn rail_fifo_dots(label: &'static str, count: usize, accent: u32) -> Div {
+fn rail_fifo_slots(label: &'static str, count: usize, accent: u32) -> Div {
     div()
         .h_flex()
         .items_center()
         .justify_between()
         .px(px(6.0))
         .py(px(3.0))
-        .rounded(px(3.0))
-        .bg(rgb(theme::BG_RECESSED))
+        .rounded(px(2.0))
+        .bg(rgb(theme::STEEL_900))
         .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
-                .text_size(px(10.0))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_size(px(theme::T11))
+                .text_color(rgb(theme::INK_3))
                 .child(label),
         )
         .child(div().h_flex().gap(px(3.0)).children((0..4).map(|slot| {
@@ -1433,13 +1709,13 @@ fn rail_fifo_dots(label: &'static str, count: usize, accent: u32) -> Div {
                 .bg(if filled {
                     rgb(accent)
                 } else {
-                    rgb(theme::BG_SURFACE)
+                    rgb(theme::LAMP_OFF)
                 })
                 .border_1()
                 .border_color(if filled {
                     rgb(accent)
                 } else {
-                    rgb(theme::BORDER_SUBTLE)
+                    rgb(theme::STEEL_500)
                 })
         })))
 }
@@ -1467,13 +1743,13 @@ fn render_tiny_c_three_pane_split(
         .w_1_4()
         .min_w_0()
         .h_full()
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::STEEL_800))
         .border_l_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(pane_mini_header(
             "IR",
             format!("{} ln", ir_lines.len()),
-            theme::ACCENT_AMBER,
+            theme::AMBER,
             mono,
         ))
         .child(
@@ -1545,15 +1821,15 @@ fn render_tiny_c_three_pane_split(
         .w_1_4()
         .min_w_0()
         .h_full()
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::STEEL_800))
         .border_l_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(pane_mini_header(
             "ASM",
             compiled
                 .map(|c| format!("{}w", c.program.words.len()))
                 .unwrap_or_else(|| "0w".into()),
-            theme::SIG_HIGH,
+            theme::SIG_ONE,
             mono,
         ))
         .child(
@@ -1639,8 +1915,8 @@ fn render_tiny_c_three_pane_split(
                 .w_1_2()
                 .min_w_0()
                 .h_full()
-                .bg(rgb(theme::BG_RECESSED))
-                .child(pane_mini_header("Tiny-C", ".c", theme::SIG_HIGH, mono))
+                .bg(rgb(theme::STEEL_900))
+                .child(pane_mini_header("Tiny-C", ".c", theme::SIG_ONE, mono))
                 .child(
                     div()
                         .flex_1()
@@ -1679,11 +1955,11 @@ fn render_verilog_with_mirror(
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .bg(rgb(theme::BG_RECESSED))
+                .bg(rgb(theme::STEEL_900))
                 .child(pane_mini_header(
                     "Verilog RTL",
                     "Editable",
-                    theme::ACCENT_AMBER,
+                    theme::AMBER,
                     mono,
                 ))
                 .child(
@@ -1705,9 +1981,9 @@ fn render_verilog_with_mirror(
                 .w_1_3()
                 .min_w_0()
                 .h_full()
-                .bg(rgb(theme::BG_SURFACE))
+                .bg(rgb(theme::STEEL_800))
                 .border_l_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(theme::STEEL_500))
                 .child(pane_mini_header(
                     "Board Mirror",
                     format!("{} ln", mirror_lines.len()),
@@ -1763,30 +2039,37 @@ fn pane_mini_header(
         .h_flex()
         .items_center()
         .justify_between()
-        .h(px(24.0))
+        .h(px(26.0))
         .px_2()
-        .bg(rgb(theme::BG_CHROME))
+        .bg(rgb(theme::STEEL_800))
         .border_b_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
                 .h_flex()
                 .items_center()
-                .gap(px(5.0))
-                .child(div().size(px(5.0)).rounded_full().bg(rgb(accent)))
+                .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .w(px(3.0))
+                        .h(px(12.0))
+                        .rounded(px(1.0))
+                        .bg(rgb(accent)),
+                )
+                .child(
+                    div()
+                        .font_family(theme::FONT_DISPLAY)
+                        .text_size(px(theme::T11))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::INK_2))
                         .child(title),
                 ),
         )
         .child(
             div()
                 .font_family(mono.clone())
-                .text_size(px(10.0))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_size(px(theme::T11))
+                .text_color(rgb(theme::INK_3))
                 .child(right.into()),
         )
 }
@@ -1838,27 +2121,27 @@ fn render_bottom_status_bar(
             )
             .child(
                 div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::INK_3))
                     .child("(:w compile · :q close · :wq both)"),
             )
     } else {
         let mode_badge = if app.vim_enabled {
             let (lbl, col_hex) = match app.vim_state.mode {
-                VimMode::Normal => ("NORMAL", theme::ACCENT_AMBER),
-                VimMode::Insert => ("INSERT", theme::SIG_HIGH),
+                VimMode::Normal => ("NORMAL", theme::AMBER),
+                VimMode::Insert => ("INSERT", theme::SIG_ONE),
                 VimMode::Visual { .. } => ("VISUAL", theme::MEDAL_GOLD),
-                VimMode::Command => ("COMMAND", theme::ACCENT_AMBER),
+                VimMode::Command => ("COMMAND", theme::AMBER),
             };
             Some(
                 div()
                     .px(px(5.0))
                     .py(px(1.0))
-                    .rounded(px(3.0))
+                    .rounded(px(2.0))
                     .bg(theme::rgba_hex(col_hex, 0.18))
                     .border_1()
                     .border_color(rgb(col_hex))
-                    .text_size(px(10.0))
+                    .text_size(px(theme::T11))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(col_hex))
                     .child(lbl),
@@ -1869,14 +2152,14 @@ fn render_bottom_status_bar(
 
         let pending_badge = app.vim_state.pending_key.map(|k| {
             div()
-                .text_color(rgb(theme::ACCENT_AMBER))
+                .text_color(rgb(theme::AMBER))
                 .font_weight(FontWeight::BOLD)
                 .child(format!("{k}…"))
         });
 
         let msg = app.vim_state.status_message.as_ref().map(|m| {
             div()
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_color(rgb(theme::INK_2))
                 .child(m.clone())
         });
 
@@ -1885,11 +2168,11 @@ fn render_bottom_status_bar(
             .items_center()
             .gap_2()
             .font_family(mono.clone())
-            .text_size(px(10.5))
+            .text_size(px(theme::T11))
             .children(mode_badge)
             .child(
                 div()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::INK_3))
                     .child(format!("Ln {ln}, Col {col}")),
             )
             .children(pending_badge)
@@ -1932,25 +2215,31 @@ fn render_bottom_status_bar(
             .items_center()
             .gap_2()
             .font_family(mono.clone())
-            .text_size(px(10.5))
+            .text_size(px(theme::T11))
             .when(!extra.is_empty(), |el| {
-                el.child(div().text_color(rgb(theme::TEXT_MUTED)).child(extra))
+                el.child(div().text_color(rgb(theme::INK_3)).child(extra))
             })
             .child(
                 div()
                     .h_flex()
                     .items_center()
                     .gap_1()
-                    .text_color(rgb(theme::SIG_HIGH))
-                    .child(div().size(px(5.0)).rounded_full().bg(rgb(theme::SIG_HIGH)))
+                    .text_color(rgb(theme::SIG_ONE))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(10.0))
+                            .rounded(px(1.0))
+                            .bg(rgb(theme::SIG_ONE)),
+                    )
                     .child("0 errors"),
             )
             .into_any_element()
     } else {
         let summary_col = if errors > 0 {
-            theme::DANGER
+            theme::SIG_X
         } else {
-            theme::WARNING
+            theme::AMBER
         };
         let summary_text = if errors > 0 && warnings > 0 {
             format!("✕ {errors} err · ▲ {warnings} warn")
@@ -1967,13 +2256,13 @@ fn render_bottom_status_bar(
             .gap_1()
             .px_2()
             .py(px(1.0))
-            .rounded(px(3.0))
+            .rounded(px(2.0))
             .cursor(CursorStyle::Arrow)
             .bg(theme::rgba_hex(summary_col, 0.14))
             .border_1()
             .border_color(rgb(summary_col))
             .font_family(mono.clone())
-            .text_size(px(10.5))
+            .text_size(px(theme::T11))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(summary_col))
             .hover(move |s| s.bg(theme::rgba_hex(summary_col, 0.22)))
@@ -1992,10 +2281,10 @@ fn render_bottom_status_bar(
         .h_flex()
         .items_center()
         .justify_between()
-        .h(px(24.0))
+        .h(px(26.0))
         .px_2p5()
         .gap_2()
-        .bg(rgb(theme::BG_CHROME))
+        .bg(rgb(theme::STEEL_800))
         .border_t_1()
         .border_color(rgb(top_border))
         .child(left_status)
@@ -2014,9 +2303,9 @@ fn render_bottom_status_bar(
                 .v_flex()
                 .max_h(px(124.0))
                 .overflow_y_scroll()
-                .bg(rgb(theme::BG_SURFACE))
+                .bg(rgb(theme::STEEL_900))
                 .border_t_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(theme::STEEL_500))
                 .p_2()
                 .gap(px(4.0))
                 .children(rows),
@@ -2044,10 +2333,10 @@ fn render_diagnostic_row(diag: &Diagnostic, mono: &SharedString) -> Div {
         .gap(px(2.0))
         .px_2()
         .py(px(4.0))
-        .rounded_sm()
-        .bg(rgb(theme::BG_RECESSED))
+        .rounded(px(2.0))
+        .bg(rgb(theme::STEEL_950))
         .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
             div()
                 .h_flex()

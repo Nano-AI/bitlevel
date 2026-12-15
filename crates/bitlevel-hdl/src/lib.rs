@@ -1237,4 +1237,88 @@ mod tests {
         let bad_lit = lex("8'h");
         assert!(bad_lit.diagnostics.iter().any(|d| d.code == "HDL-E004"));
     }
+
+    #[test]
+    fn synthesis_records_accurate_cell_spans_for_gates_mux_adder_dff_and_submodules() {
+        let src = "\
+module half_add(input a, input b, output s, output c);
+    assign s = a ^ b;
+    assign c = a & b;
+endmodule
+
+module demo(
+    input clk,
+    input rst,
+    input sel,
+    input [3:0] a,
+    input [3:0] b,
+    output [3:0] y,
+    output reg [3:0] q,
+    output hs,
+    output hc
+);
+    wire [3:0] sum_val;
+    assign sum_val = a + b;
+    assign y = sel ? sum_val : a;
+    half_add u0(.a(a[0]), .b(b[0]), .s(hs), .c(hc));
+    always @(posedge clk or posedge rst) begin
+        if (rst)
+            q <= 4'd0;
+        else
+            q <= y;
+    end
+endmodule
+";
+        let res = synthesize_verilog_with_options(
+            "demo",
+            src,
+            SynthOptions {
+                lower_arithmetic_to_gates: false,
+                run_linter: false,
+            },
+        );
+        let nl = res.netlist.expect("demo should synthesize");
+        assert!(!nl.cells.is_empty());
+        // Every cell has a valid 1-based source span
+        for cell in &nl.cells {
+            let span = res
+                .cell_spans
+                .get(&cell.id)
+                .unwrap_or_else(|| panic!("missing span for cell {} ({:?})", cell.name, cell.kind));
+            assert!(span.line >= 1, "cell {} had invalid line 0", cell.name);
+        }
+
+        // Line 18: `assign sum_val = a + b;` -> Add cell
+        let add_cell = nl
+            .cells
+            .iter()
+            .find(|c| c.kind == CellKind::Add)
+            .expect("Add cell");
+        assert_eq!(res.cell_spans[&add_cell.id].line, 18);
+
+        // Line 19: `assign y = sel ? sum_val : a;` -> Mux cell
+        let mux_cell = nl
+            .cells
+            .iter()
+            .find(|c| matches!(c.kind, CellKind::Mux { .. }))
+            .expect("Mux cell");
+        assert_eq!(res.cell_spans[&mux_cell.id].line, 19);
+
+        // Line 20: flattened `half_add u0(...)` cells map to instantiation line 20
+        let sub_xor = nl
+            .cells
+            .iter()
+            .find(|c| c.name.starts_with("u0_") && c.kind == CellKind::Xor)
+            .expect("flattened submodule XOR cell");
+        assert_eq!(res.cell_spans[&sub_xor.id].line, 20);
+
+        // Lines 21..26: `always @(posedge clk ...)` -> Dff cell
+        let dff_cell = nl
+            .cells
+            .iter()
+            .find(|c| matches!(c.kind, CellKind::Dff { .. }))
+            .expect("Dff cell");
+        let dff_span = res.cell_spans[&dff_cell.id];
+        assert!((21..=26).contains(&dff_span.line), "dff_span={dff_span:?}");
+    }
 }

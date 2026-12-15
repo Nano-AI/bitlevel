@@ -222,3 +222,113 @@ pub fn sandbox_presets() -> Vec<SandboxPreset> {
         },
     ]
 }
+
+/// Dedicated **Verilog Studio** sandbox preset (`Verilog -> Hardware` split mode).
+///
+/// Wires switches (`sw[7:0]`, `btn[3:0]`), 8 output lamps (`led[7:0]`), a 2-digit 7-seg readout
+/// (`hex[7:0]`), and the 16x16 RGB pixel screen (`px_x`, `px_y`, `px_color`, `px_we`) to a ready
+/// starter Verilog module that synthesizes onto the board immediately.
+pub fn verilog_studio_preset() -> SandboxPreset {
+    let studio_ports = vec![
+        PortDef::input("clk", 1),
+        PortDef::input("rst", 1),
+        PortDef::input("sw", 8),
+        PortDef::input("btn", 4),
+        PortDef::output("led", 8),
+        PortDef::output("hex", 8),
+        PortDef::output("px_x", 4),
+        PortDef::output("px_y", 4),
+        PortDef::output("px_color", 4),
+        PortDef::output("px_we", 1),
+    ];
+
+    let starter_verilog = "\
+// VERILOG STUDIO · Live Hardware Bench
+// Edit any assign or always block and watch real hardware update on the board.
+module verilog_studio(
+  input clk,
+  input rst,
+  input [7:0] sw,
+  input [3:0] btn,
+  output [7:0] led,
+  output [7:0] hex,
+  output [3:0] px_x,
+  output [3:0] px_y,
+  output [3:0] px_color,
+  output px_we
+);
+  wire [7:0] offset = {4'h0, btn};
+  assign led = sw ^ offset;
+  assign hex = sw + offset;
+  assign px_x = sw[3:0];
+  assign px_y = sw[7:4];
+  assign px_color = btn;
+  assign px_we = |btn;
+endmodule
+";
+
+    SandboxPreset {
+        id: "sandbox_verilog_studio".into(),
+        title: "Verilog Studio".into(),
+        subtitle: "Live Verilog to Hardware Bench".into(),
+        description: "Write any Verilog module and watch gates, adders, and registers render onto the live board with 8 switches, 8 lamps, a 7-seg readout, and a 16x16 pixel screen.".into(),
+        mode: LevelMode::Verilog,
+        cell_budget: None,
+        ports: studio_ports.clone(),
+        starters: StarterTemplates {
+            starter_schematic: Some(crate::catalog::starter_schematic_from_ports(
+                "verilog_studio",
+                &studio_ports,
+            )),
+            starter_verilog: Some(starter_verilog.into()),
+            ..Default::default()
+        },
+        included_reference_ics: vec![
+            "NOT".into(),
+            "AND".into(),
+            "OR".into(),
+            "XOR".into(),
+            "MUX2".into(),
+            "MUX4".into(),
+            "ADD8".into(),
+            "ALU8".into(),
+            "DFF".into(),
+            "REG8".into(),
+            "CNT8".into(),
+            "FIFO_8x8".into(),
+        ],
+    }
+}
+
+/// All open-ended sandbox presets, including [`verilog_studio_preset`] at index `3`.
+pub fn all_sandbox_presets() -> Vec<SandboxPreset> {
+    let mut presets = sandbox_presets();
+    presets.push(verilog_studio_preset());
+    presets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verilog_studio_preset_has_expected_ports_and_starter() {
+        let studio = verilog_studio_preset();
+        assert_eq!(studio.id, "sandbox_verilog_studio");
+        assert_eq!(studio.mode, LevelMode::Verilog);
+        for required in ["clk", "rst", "sw", "btn", "led", "hex", "px_x", "px_y", "px_color", "px_we"]
+        {
+            assert!(
+                studio.ports.iter().any(|p| p.name == required),
+                "missing port {required}"
+            );
+        }
+        let verilog = studio
+            .starters
+            .starter_verilog
+            .as_deref()
+            .expect("starter_verilog");
+        assert!(verilog.contains("module verilog_studio"));
+        assert_eq!(all_sandbox_presets().len(), 4);
+    }
+}

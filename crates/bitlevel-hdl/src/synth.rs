@@ -42,7 +42,9 @@ pub struct SynthesisResult {
     pub hash: Option<NetlistHash>,
     pub diagnostics: Vec<Diagnostic>,
     /// Source span that produced each cell (flattened submodule cells map to their instantiation).
-    /// Empty until synthesis records spans where cells are created.
+    /// Every cell of a successful synthesis has an entry; the innermost statement wins, so a gate
+    /// built for `assign y = a & b;` points at that assign and the MUX merging an `if` points at
+    /// the `if`.
     pub cell_spans: BTreeMap<CellId, Span>,
 }
 
@@ -157,7 +159,7 @@ pub fn synthesize_verilog_with_options(
             metrics: Some(metrics),
             hash: Some(hash),
             diagnostics,
-            cell_spans: BTreeMap::new(),
+            cell_spans: ctx.cell_spans,
         }
     }
 }
@@ -178,6 +180,8 @@ struct SynthContext<'a> {
     next_tmp: u32,
     next_cell: u32,
     diagnostics: Vec<Diagnostic>,
+    /// Source span per created cell (innermost construct wins; see [`Self::claim_spans`]).
+    cell_spans: BTreeMap<CellId, Span>,
 }
 
 impl<'a> SynthContext<'a> {
@@ -200,6 +204,20 @@ impl<'a> SynthContext<'a> {
             next_tmp: 0,
             next_cell: 0,
             diagnostics: Vec::new(),
+            cell_spans: BTreeMap::new(),
+        }
+    }
+
+    /// Attribute every cell created since index `start` that has no span yet to `span`.
+    ///
+    /// Constructs call this after synthesizing their children, so nested statements claim their
+    /// cells first and the enclosing `always` / `assign` only picks up what is left.
+    fn claim_spans(&mut self, start: usize, span: Span) {
+        if span.line == 0 {
+            return;
+        }
+        for idx in start..self.netlist.cells.len() {
+            self.cell_spans.entry(CellId(idx as u32)).or_insert(span);
         }
     }
 
@@ -478,6 +496,15 @@ impl<'a> SynthContext<'a> {
         // 3. Synthesize inline net initializers, continuous assigns, gates, submodules, always blocks
         let base_env = self.signals.clone();
         for item in &self.module.items {
+            let start = self.netlist.cells.len();
+            let item_span = match item {
+                ModuleItem::Net(n) => Some(n.span),
+                ModuleItem::Assign(ca) => Some(ca.span),
+                ModuleItem::GateInst(gate) => Some(gate.span),
+                ModuleItem::ModuleInst(inst) => Some(inst.span),
+                ModuleItem::Always(ab) => Some(ab.span),
+                ModuleItem::Param(_) | ModuleItem::Port(_) => None,
+            };
             match item {
                 ModuleItem::Net(n) => {
                     if let Some(init) = &n.init
@@ -505,9 +532,13 @@ impl<'a> SynthContext<'a> {
                 }
                 ModuleItem::Param(_) | ModuleItem::Port(_) => {}
             }
+            if let Some(span) = item_span {
+                self.claim_spans(start, span);
+            }
         }
 
         // 4. Finalize any partially-driven buses (`assign y[0] = ...; assign y[1] = ...;`)
+        let partial_start = self.netlist.cells.len();
         let partials = std::mem::take(&mut self.partial_drivers);
         for (name, slots) in partials {
             if let Some(&dst) = self.signals.get(&name) {
@@ -520,6 +551,9 @@ impl<'a> SynthContext<'a> {
                 self.drive_net(dst, assembled);
             }
         }
+        // Bus assembly cells belong to no single statement; point them at the module header.
+        let module_span = self.module.span;
+        self.claim_spans(partial_start, module_span);
     }
 
     fn synth_continuous_assign(&mut self, ca: &ContinuousAssign, env: &BTreeMap<String, NetId>) {
@@ -1163,6 +1197,17 @@ impl<'a> SynthContext<'a> {
         env: &mut BTreeMap<String, NetId>,
         int_vars: &mut HashMap<String, i64>,
     ) {
+        let start = self.netlist.cells.len();
+        self.exec_comb_stmt_inner(stmt, env, int_vars);
+        self.claim_spans(start, stmt_span(stmt));
+    }
+
+    fn exec_comb_stmt_inner(
+        &mut self,
+        stmt: &Stmt,
+        env: &mut BTreeMap<String, NetId>,
+        int_vars: &mut HashMap<String, i64>,
+    ) {
         match stmt {
             Stmt::Empty(_) => {}
             Stmt::Block { stmts, .. } => {
@@ -1229,6 +1274,7 @@ impl<'a> SynthContext<'a> {
 
                 // Fold case items from last to first so earlier branches have priority
                 for item in items.iter().rev() {
+                    let item_start = self.netlist.cells.len();
                     let mut branch_env = env.clone();
                     let mut branch_ints = int_vars.clone();
                     self.exec_comb_stmt(&item.stmt, &mut branch_env, &mut branch_ints);
@@ -1239,6 +1285,7 @@ impl<'a> SynthContext<'a> {
                         let prev = acc_env.clone();
                         self.merge_envs(match_cond, &branch_env, &prev, &mut acc_env);
                     }
+                    self.claim_spans(item_start, item.span);
                 }
                 *env = acc_env;
             }
@@ -1282,6 +1329,18 @@ impl<'a> SynthContext<'a> {
     }
 
     fn exec_seq_stmt(
+        &mut self,
+        stmt: &Stmt,
+        read_env: &BTreeMap<String, NetId>,
+        next_env: &mut BTreeMap<String, NetId>,
+        int_vars: &mut HashMap<String, i64>,
+    ) {
+        let start = self.netlist.cells.len();
+        self.exec_seq_stmt_inner(stmt, read_env, next_env, int_vars);
+        self.claim_spans(start, stmt_span(stmt));
+    }
+
+    fn exec_seq_stmt_inner(
         &mut self,
         stmt: &Stmt,
         read_env: &BTreeMap<String, NetId>,
@@ -1353,6 +1412,7 @@ impl<'a> SynthContext<'a> {
                 }
 
                 for item in items.iter().rev() {
+                    let item_start = self.netlist.cells.len();
                     let mut branch_env = next_env.clone();
                     let mut branch_ints = int_vars.clone();
                     self.exec_seq_stmt(&item.stmt, read_env, &mut branch_env, &mut branch_ints);
@@ -1368,6 +1428,7 @@ impl<'a> SynthContext<'a> {
                         let prev = acc_env.clone();
                         self.merge_envs(match_cond, &branch_env, &prev, &mut acc_env);
                     }
+                    self.claim_spans(item_start, item.span);
                 }
                 *next_env = acc_env;
             }
@@ -1587,6 +1648,19 @@ impl<'a> SynthContext<'a> {
         env: &BTreeMap<String, NetId>,
         int_vars: &HashMap<String, i64>,
     ) -> Option<NetId> {
+        let start = self.netlist.cells.len();
+        let res = self.synth_expr_with_ints_inner(expr, width_hint, env, int_vars);
+        self.claim_spans(start, expr.span);
+        res
+    }
+
+    fn synth_expr_with_ints_inner(
+        &mut self,
+        expr: &Expr,
+        width_hint: Option<usize>,
+        env: &BTreeMap<String, NetId>,
+        int_vars: &HashMap<String, i64>,
+    ) -> Option<NetId> {
         let mut merged_params = self.params.clone();
         merged_params.extend(int_vars.iter().map(|(k, v)| (k.clone(), *v)));
 
@@ -1632,8 +1706,10 @@ impl<'a> SynthContext<'a> {
                 };
                 Some(self.add_const(vec))
             }
-            ExprKind::SystemCall { .. } => {
-                if let Some(val) = eval_const_i64(expr, &merged_params) {
+            ExprKind::SystemCall { name, args } => {
+                if matches!(name.trim_start_matches('$'), "signed" | "unsigned") && args.len() == 1 {
+                    self.synth_expr_with_ints(&args[0], width_hint, env, int_vars)
+                } else if let Some(val) = eval_const_i64(expr, &merged_params) {
                     let w = width_hint.unwrap_or(32).max(1);
                     Some(self.add_const(LogicVec::from_i64(val, w)))
                 } else {
@@ -2191,6 +2267,18 @@ fn cell_prefix(kind: &CellKind) -> &'static str {
         CellKind::Lt => "lt",
         CellKind::Ltu => "ltu",
         _ => "cell",
+    }
+}
+
+/// Source span of a procedural statement.
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::Block { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::Case { span, .. }
+        | Stmt::For { span, .. } => *span,
+        Stmt::Empty(span) => *span,
     }
 }
 

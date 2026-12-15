@@ -12,17 +12,17 @@ use bitlevel_core::{
     ProtocolKind, SchematicGraph, SchematicNodeKind, SourceKind, TestResult, Vec2,
     VerificationReport, Viewport, WaveformTrace, WireId, TINY_TAPEOUT_CELL_BUDGET,
 };
-use crate::verilog_layout::SynthLayout;
+use crate::verilog_layout::{netlist_to_schematic_with_spans, LayoutOptions, SynthLayout};
 use bitlevel_curriculum::{
     available_components_for_level, compute_campaign_summary, default_campaign_levels,
-    is_level_unlocked, level_by_id, mission_for, record_level_completion,
-    reference_component_by_id, reference_library_components, reference_library_entries,
-    sandbox_presets, CampaignSummary, LevelSpec, MissionBrief, ProgressStore, ReferenceIcEntry,
-    SandboxPreset, SaveBundle, VerificationSpec,
+    fast_track::all_sandbox_presets, is_level_unlocked, level_by_id, mission_for,
+    record_level_completion, reference_component_by_id, reference_library_components,
+    reference_library_entries, CampaignSummary, LevelSpec, MissionBrief, ProgressStore,
+    ReferenceIcEntry, SandboxPreset, SaveBundle, VerificationSpec,
 };
 use bitlevel_hdl::{
     emit_verilog_from_schematic, evaluate_mutants, export_tiny_tapeout_bundle, synthesize_verilog,
-    MutationConfig, TinyTapeoutConfig,
+    synthesize_verilog_with_options, MutationConfig, SynthOptions, TinyTapeoutConfig,
 };
 use bitlevel_sim::{
     compile_schematic, decode_i2c, decode_mystery, decode_pwm, decode_spi, decode_uart,
@@ -35,6 +35,10 @@ use bitlevel_sim::{
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Idle debounce duration before live Verilog synthesis + layout runs while typing.
+const VERILOG_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// Top-level application screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,6 +210,14 @@ pub struct GameController {
     pub synth_error: Option<String>,
     /// Bumped on every input change; cache key for the mission bar checks.
     pub input_generation: u64,
+    /// Timestamp of the last uncompiled edit in `BenchMode::VerilogHw` (debounced ~250ms).
+    pub verilog_dirty_at: Option<Instant>,
+    /// Elapsed wall time (ms) of the last successful Verilog synthesis + layout.
+    pub last_synth_ms: u32,
+    /// Active 1-based Verilog source line for bidirectional source-line <-> gate highlighting.
+    pub highlighted_verilog_line: Option<usize>,
+    /// Synthesized schematic nodes produced by `highlighted_verilog_line`.
+    pub highlighted_synth_nodes: Vec<NodeId>,
 }
 
 impl GameController {
@@ -219,7 +231,7 @@ impl GameController {
         let save_bundle = progress_store.load().unwrap_or_default();
         let catalog = default_campaign_levels();
         let reference_library = reference_library_entries();
-        let presets = sandbox_presets();
+        let presets = all_sandbox_presets();
 
         // Canvas-first startup: launch straight into the first uncompleted core level (defaults to 1.01).
         let startup_level_id = catalog
@@ -235,11 +247,13 @@ impl GameController {
             })
             .map(|lvl| lvl.id.clone())
             .unwrap_or_else(|| LevelId::new("1.01"));
-        let startup_tab = catalog
-            .iter()
-            .find(|l| l.id == startup_level_id)
-            .map(|l| default_tab_for_mode(l.mode))
+        let startup_level = catalog.iter().find(|l| l.id == startup_level_id);
+        let startup_tab = startup_level
+            .map(default_tab_for_level)
             .unwrap_or(EditorTab::Schematic);
+        let startup_bench_mode = startup_level
+            .map(default_bench_mode_for_level)
+            .unwrap_or(BenchMode::Build);
 
         let mut controller = Self {
             catalog,
@@ -286,11 +300,15 @@ impl GameController {
             active_protocol_hint: ProtocolKind::Uart,
             hardware_displays: HardwareDisplayState::default(),
             pulse_tick: 0,
-            bench_mode: BenchMode::Build,
+            bench_mode: startup_bench_mode,
             active_mission: None,
             synth_layout: None,
             synth_error: None,
             input_generation: 0,
+            verilog_dirty_at: None,
+            last_synth_ms: 0,
+            highlighted_verilog_line: None,
+            highlighted_synth_nodes: Vec::new(),
         };
 
         controller.active_mission = mission_for(&controller.active_level_id);
@@ -357,10 +375,14 @@ impl GameController {
         self.bench_mode = BenchMode::Build;
         self.synth_layout = None;
         self.synth_error = None;
+        self.verilog_dirty_at = None;
+        self.highlighted_verilog_line = None;
+        self.highlighted_synth_nodes.clear();
         self.active_mission = mission_for(&self.active_level_id);
 
         if let Some(level) = self.active_level().cloned() {
-            self.active_tab = default_tab_for_mode(level.mode);
+            self.active_tab = default_tab_for_level(&level);
+            self.bench_mode = default_bench_mode_for_level(&level);
             if let VerificationSpec::ProtocolAsic { suites, .. } = &level.verification_spec
                 && let Some(first) = suites.first()
             {
@@ -392,6 +414,9 @@ impl GameController {
         self.bench_mode = BenchMode::Build;
         self.synth_layout = None;
         self.synth_error = None;
+        self.verilog_dirty_at = None;
+        self.highlighted_verilog_line = None;
+        self.highlighted_synth_nodes.clear();
         self.active_mission = self
             .sandbox_presets
             .get(idx)
@@ -399,6 +424,7 @@ impl GameController {
 
         if let Some(preset) = self.sandbox_presets.get(idx).cloned() {
             self.active_tab = default_tab_for_mode(preset.mode);
+            self.bench_mode = default_bench_mode_for_mode(preset.mode);
             self.schematic = preset
                 .starters
                 .starter_schematic
@@ -414,6 +440,17 @@ impl GameController {
         }
 
         self.sync_and_simulate();
+    }
+
+    /// Open the dedicated **Verilog Studio** sandbox directly in `BenchMode::VerilogHw`.
+    pub fn select_verilog_studio(&mut self) {
+        if let Some(idx) = self
+            .sandbox_presets
+            .iter()
+            .position(|p| p.id == "sandbox_verilog_studio")
+        {
+            self.select_sandbox(idx);
+        }
     }
 
     /// Reveal the next progressive hint tier (clamped to `0..=4`).
@@ -442,12 +479,24 @@ impl GameController {
     /// Replace the source text for a given [`EditorTab`].
     pub fn set_code_for_tab(&mut self, tab: EditorTab, content: String) {
         match tab {
-            EditorTab::Verilog => self.verilog_source = content,
+            EditorTab::Verilog => {
+                if self.verilog_source != content {
+                    self.verilog_source = content;
+                    if self.bench_mode == BenchMode::VerilogHw {
+                        self.mark_verilog_dirty();
+                    }
+                }
+            }
             EditorTab::Bl16Asm => self.asm_source = content,
             EditorTab::BitPioAsm => self.pio_source = content,
             EditorTab::TinyC => self.tiny_c_source = content,
             EditorTab::Schematic | EditorTab::TinyCIr => {}
         }
+    }
+
+    /// Flag the Verilog buffer as edited so `poll_debounced_compile()` synthesizes it after ~250ms.
+    pub fn mark_verilog_dirty(&mut self) {
+        self.verilog_dirty_at = Some(Instant::now());
     }
 
     /// Load starter schematic and starter code buffers for the active campaign level.
@@ -933,20 +982,41 @@ impl GameController {
     }
 
     /// Refresh 7-Segment LED, 16×16 RGB Pixel Framebuffer, and Phosphor Serial CRT Terminal
-    /// from the live schematic simulator, BL-16 CPU MMIO bus, and decoded BitPIO protocol frames.
+    /// from the live schematic/Verilog simulator, BL-16 CPU MMIO bus, and decoded BitPIO frames.
     pub fn refresh_hardware_displays(&mut self) {
-        // 1. 7-Segment LED: read primary multi-bit numeric output port (width >= 4) or BL-16 R1
+        // 1. 7-Segment LED: prefer `hex` port (Verilog Studio), else primary multi-bit output (>= 4b)
         let mut seven_seg: Option<u8> = None;
         if let Some(engine) = &self.sim_engine {
-            for node in &self.schematic.nodes {
-                if let SchematicNodeKind::OutputPort { name, width } = &node.kind
-                    && *width >= 4
-                    && let Some(val) = engine.get_output(name)
-                    && let Some(n) = val.to_u64()
-                {
-                    seven_seg = Some((n & 0xFF) as u8);
-                    break;
+            if let Some(val) = engine.get_output("hex")
+                && let Some(n) = val.to_u64()
+            {
+                seven_seg = Some((n & 0xFF) as u8);
+            }
+            if seven_seg.is_none() {
+                for node in &self.board_graph().nodes {
+                    if let SchematicNodeKind::OutputPort { name, width } = &node.kind
+                        && *width >= 4
+                        && let Some(val) = engine.get_output(name)
+                        && let Some(n) = val.to_u64()
+                    {
+                        seven_seg = Some((n & 0xFF) as u8);
+                        break;
+                    }
                 }
+            }
+            // Verilog Studio direct 16×16 pixel plot (`px_x`, `px_y`, `px_color`, `px_we`)
+            if let (Some(we), Some(px_x), Some(px_y), Some(px_col)) = (
+                engine.get_output("px_we").and_then(|v| v.to_u64()),
+                engine.get_output("px_x").and_then(|v| v.to_u64()),
+                engine.get_output("px_y").and_then(|v| v.to_u64()),
+                engine.get_output("px_color").and_then(|v| v.to_u64()),
+            ) && (we & 1) != 0
+            {
+                let x = (px_x & 0x0F) as usize;
+                let y = (px_y & 0x0F) as usize;
+                self.hardware_displays.pixel_fb[y * 16 + x] =
+                    palette_color_4bit((px_col & 0x0F) as u8);
+                self.hardware_displays.pixel_fb_dirty = true;
             }
         }
         if seven_seg.is_none()
@@ -1111,9 +1181,9 @@ impl GameController {
     }
 
     /// Toggle an interactive input port node (`0 <-> 1` for 1-bit, increment mod `2^W` for multi-bit)
-    /// and re-evaluate live signals immediately.
+    /// and re-evaluate live signals immediately (works in both Build and Verilog -> Hardware modes).
     pub fn toggle_input_pin(&mut self, node_id: NodeId) {
-        let target = self.schematic.node(node_id).and_then(|n| match &n.kind {
+        let target = self.board_graph().node(node_id).and_then(|n| match &n.kind {
             SchematicNodeKind::InputPort { name, width }
             | SchematicNodeKind::InOutPort { name, width, .. } => Some((name.clone(), *width)),
             _ => None,
@@ -1171,22 +1241,106 @@ impl GameController {
             .unwrap_or_else(|| port.to_string())
     }
 
-    /// Switch bench position. The contract stub only records the choice; the Verilog worktree adds
-    /// the tab switch and synthesis.
+    /// Switch bench position when unlocked, updating `active_tab` and compiling the target view.
     pub fn set_bench_mode(&mut self, mode: BenchMode) {
+        let allowed = self.allowed_bench_modes();
+        let is_locked = allowed
+            .iter()
+            .find(|(m, _)| *m == mode)
+            .is_some_and(|(_, reason)| reason.is_some());
+        if is_locked {
+            return;
+        }
+
         self.bench_mode = mode;
+        self.verilog_dirty_at = None;
+        self.selected_node = None;
+        self.wiring_from_pin = None;
+
+        match mode {
+            BenchMode::Build => {
+                self.active_tab = EditorTab::Schematic;
+                self.highlighted_verilog_line = None;
+                self.highlighted_synth_nodes.clear();
+                self.sync_and_simulate();
+            }
+            BenchMode::VerilogHw => {
+                self.active_tab = EditorTab::Verilog;
+                if self.verilog_source.trim().is_empty() {
+                    self.verilog_source = self.build_verilog_starter_stub();
+                }
+                self.compile_verilog_buffer();
+                self.refresh_hardware_displays();
+            }
+            BenchMode::Firmware => {
+                let target_tab = self
+                    .active_level()
+                    .map(|lvl| match lvl.mode {
+                        LevelMode::TinyC => EditorTab::TinyC,
+                        LevelMode::AsicProtocol => EditorTab::BitPioAsm,
+                        _ => EditorTab::Bl16Asm,
+                    })
+                    .unwrap_or(EditorTab::Bl16Asm);
+                self.active_tab = target_tab;
+                self.sync_and_simulate();
+            }
+        }
     }
 
     /// Every bench position with its lock reason (`None` means unlocked).
-    /// Contract stub: only `Build` is open.
+    ///
+    /// Rules:
+    /// - Sandbox / Verilog Studio: all bench positions open.
+    /// - Forced-Verilog missions (`LevelMode::Verilog`, Tier 3 HDL): `Build` locked.
+    /// - Replay-in-Verilog: `VerilogHw` unlocked across all Tier 1-4 & Tier 6 missions so players
+    ///   can write Verilog immediately and watch it render as live hardware.
+    /// - Firmware: opens in Tier 4+ (or any firmware-mode mission / sandbox).
     pub fn allowed_bench_modes(&self) -> Vec<(BenchMode, Option<&'static str>)> {
+        if self.screen == AppScreen::Sandbox
+            || self.save_bundle.progress.play_mode == PlayMode::Sandbox
+        {
+            return vec![
+                (BenchMode::Build, None),
+                (BenchMode::VerilogHw, None),
+                (BenchMode::Firmware, None),
+            ];
+        }
+
+        let Some(level) = self.active_level() else {
+            return vec![
+                (BenchMode::Build, None),
+                (BenchMode::VerilogHw, None),
+                (BenchMode::Firmware, Some("Firmware opens in Tier 4")),
+            ];
+        };
+
+        let build_lock = if is_forced_verilog_level(level) {
+            Some("This mission is Verilog only")
+        } else if matches!(level.mode, LevelMode::Assembly | LevelMode::TinyC) {
+            Some("This mission runs BL-16 firmware")
+        } else {
+            None
+        };
+
+        let verilog_lock = match level.mode {
+            LevelMode::Assembly | LevelMode::TinyC => Some("This mission is firmware only"),
+            _ => None,
+        };
+
+        let firmware_lock = if (level.tier as u8) >= 4
+            || matches!(
+                level.mode,
+                LevelMode::Assembly | LevelMode::TinyC | LevelMode::AsicProtocol
+            ) {
+            None
+        } else {
+            Some("Firmware opens in Tier 4")
+        };
+
         vec![
-            (BenchMode::Build, None),
-            (
-                BenchMode::VerilogHw,
-                Some("Clear 1.01 to replay it in Verilog"),
-            ),
-            (BenchMode::Firmware, Some("Firmware opens in Tier 4")),
+            (BenchMode::Build, build_lock),
+            (BenchMode::VerilogHw, verilog_lock),
+            (BenchMode::Firmware, firmware_lock),
         ]
     }
 
@@ -1204,10 +1358,71 @@ impl GameController {
         self.bench_mode != BenchMode::VerilogHw
     }
 
-    /// Run a pending debounced Verilog compile. Returns `true` when the board changed.
-    /// Contract stub: nothing is ever pending.
+    /// Run a pending debounced Verilog compile (~250ms idle). Returns `true` when the board updated.
     pub fn poll_debounced_compile(&mut self) -> bool {
-        false
+        if self.bench_mode != BenchMode::VerilogHw && self.active_tab != EditorTab::Verilog {
+            return false;
+        }
+        let Some(dirty_at) = self.verilog_dirty_at else {
+            return false;
+        };
+        if dirty_at.elapsed() < VERILOG_DEBOUNCE {
+            return false;
+        }
+        self.verilog_dirty_at = None;
+        self.compile_verilog_buffer();
+        self.refresh_hardware_displays();
+        true
+    }
+
+    /// Sync the active 1-based Verilog line (from cursor or hover) with highlighted board nodes.
+    pub fn set_highlighted_verilog_line(&mut self, line: Option<usize>) {
+        self.highlighted_verilog_line = line;
+        self.highlighted_synth_nodes = match (line, &self.synth_layout) {
+            (Some(ln), Some(layout)) => layout.nodes_for_line(ln).to_vec(),
+            _ => Vec::new(),
+        };
+    }
+
+    /// Return the 1-based Verilog source line for the currently selected node on the board.
+    pub fn selected_node_verilog_line(&self) -> Option<usize> {
+        let node_id = self.selected_node?;
+        self.synth_layout.as_ref()?.line_for_node(node_id)
+    }
+
+    /// Generate a clean pre-declared Verilog starter stub for the active level or schematic.
+    fn build_verilog_starter_stub(&self) -> String {
+        if let Some(spec) = self.active_level() {
+            let mod_name = self
+                .active_mission
+                .as_ref()
+                .map(|m| sanitize_verilog_ident(&m.codename))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("mission_{}", sanitize_verilog_ident(&spec.id.0)));
+            let header = if let Some(m) = &self.active_mission {
+                format!("// MISSION {} · {}\n// {}\n", spec.id.0, m.codename, m.goal)
+            } else {
+                format!("// MISSION {} · {}\n", spec.id.0, spec.title)
+            };
+            let mut ports_str = Vec::new();
+            for p in &spec.ports {
+                let dir = match p.dir {
+                    PortDir::Input => "input",
+                    PortDir::Output => "output",
+                    PortDir::InOut => "inout",
+                };
+                if p.width > 1 {
+                    ports_str.push(format!("{dir} [{}:0] {}", p.width - 1, p.name));
+                } else {
+                    ports_str.push(format!("{dir} {}", p.name));
+                }
+            }
+            return format!(
+                "{header}module {mod_name}({});\n  // your logic here\nendmodule\n",
+                ports_str.join(", ")
+            );
+        }
+        emit_verilog_from_schematic(&self.schematic)
     }
 
     /// Query the live 4-state signal value on any schematic pin (respecting active `scrub_cycle`).
@@ -1328,22 +1543,75 @@ impl GameController {
     }
 
     fn compile_verilog_buffer(&mut self) {
-        let mod_name = self
-            .active_level()
-            .map(|l| l.id.0.replace('.', "_"))
-            .unwrap_or_else(|| "top".into());
+        let started = Instant::now();
+        let mod_name = if self.screen == AppScreen::Sandbox {
+            String::new()
+        } else {
+            self.active_level()
+                .map(|l| l.id.0.replace('.', "_"))
+                .unwrap_or_default()
+        };
+
+        // 1. Full gate-lowered + linted synthesis for metrics, hash, diagnostics & verification
         let synth = synthesize_verilog(&mod_name, &self.verilog_source);
         self.diagnostics = synth.diagnostics;
 
-        if let Some(nl) = synth.netlist {
+        if let Some(verify_nl) = synth.netlist {
+            self.synth_error = None;
             self.cell_metrics = synth
                 .metrics
-                .unwrap_or_else(|| CellMetrics::estimate_from_netlist(&nl));
-            self.netlist_hash = synth.hash.or_else(|| Some(nl.structural_hash()));
+                .unwrap_or_else(|| CellMetrics::estimate_from_netlist(&verify_nl));
+            self.netlist_hash = synth.hash.or_else(|| Some(verify_nl.structural_hash()));
+
+            // 2. Word-level display synthesis (shows `ADD` as one chip instead of 40 gates)
+            let disp_synth = synthesize_verilog_with_options(
+                &mod_name,
+                &self.verilog_source,
+                SynthOptions {
+                    lower_arithmetic_to_gates: false,
+                    run_linter: false,
+                },
+            );
+            let (disp_nl, disp_spans) = match disp_synth.netlist {
+                Some(dnl) => (dnl, disp_synth.cell_spans),
+                None => (verify_nl.clone(), synth.cell_spans),
+            };
 
             let lib = self.build_component_library();
+            let layout_res = netlist_to_schematic_with_spans(
+                &disp_nl,
+                &disp_spans,
+                &lib,
+                self.synth_layout.as_ref(),
+                &LayoutOptions::default(),
+            );
+
+            // Preserve existing input switch values and initialize any newly declared ports to 0
+            for port in &disp_nl.ports {
+                if matches!(port.dir, PortDir::Input | PortDir::InOut) {
+                    self.input_port_states
+                        .entry(port.name.clone())
+                        .and_modify(|v| {
+                            if v.width() != port.width {
+                                *v = v.resize_zero(port.width.max(1));
+                            }
+                        })
+                        .or_insert_with(|| LogicVec::zeros(port.width.max(1)));
+                }
+            }
+
+            let sim_nl = match layout_res {
+                Ok(layout) => {
+                    self.pin_to_net = layout.pin_to_net.clone();
+                    self.synth_layout = Some(layout);
+                    self.set_highlighted_verilog_line(self.highlighted_verilog_line);
+                    disp_nl
+                }
+                Err(_) => verify_nl.clone(),
+            };
+
             let mut engine = SimEngine::with_library(
-                nl.clone(),
+                sim_nl,
                 &lib,
                 SimConfig {
                     record_internal_nets: true,
@@ -1354,12 +1622,28 @@ impl GameController {
             engine.eval_comb();
             engine.tick();
             self.waveform = engine.trace().clone();
-            self.netlist = Some(nl);
+            self.netlist = Some(verify_nl);
             self.sim_engine = Some(engine);
+            self.input_generation = self.input_generation.wrapping_add(1);
+            self.last_synth_ms = started.elapsed().as_millis().max(1) as u32;
         } else {
+            // Keep the last good `synth_layout`, `pin_to_net`, and `sim_engine` visible underneath
+            // the hazard banner while invalidating `netlist` so Verify reports the error cleanly.
+            let hazard = self
+                .diagnostics
+                .iter()
+                .find(|d| d.is_error())
+                .map(|d| match d.span {
+                    Some(sp) => format!("SYNTH HALTED · line {} · {}", sp.line, d.message),
+                    None => format!("SYNTH HALTED · {}", d.message),
+                })
+                .unwrap_or_else(|| "SYNTH HALTED · syntax error".into());
+            self.synth_error = Some(hazard);
             self.netlist = None;
             self.netlist_hash = None;
-            self.sim_engine = None;
+            if self.synth_layout.is_none() {
+                self.sim_engine = None;
+            }
         }
     }
 
@@ -1603,6 +1887,12 @@ impl GameController {
     /// Execute the active level's full [`VerificationSpec`], award medals & XP, enforce Tier 6
     /// single-netlist locks & 32K cell ceilings, and atomically save progress on pass.
     pub fn verify_current_level(&mut self) -> VerificationReport {
+        if let Some(spec) = self.active_level()
+            && (self.bench_mode == BenchMode::VerilogHw || is_forced_verilog_level(spec))
+        {
+            self.active_tab = EditorTab::Verilog;
+            self.verilog_dirty_at = None;
+        }
         self.sync_and_simulate();
         let Some(spec) = self.active_level().cloned() else {
             return VerificationReport::empty_pass(self.active_level_id.clone());
@@ -2070,6 +2360,59 @@ fn default_tab_for_mode(mode: LevelMode) -> EditorTab {
         LevelMode::TinyC => EditorTab::TinyC,
         LevelMode::AsicProtocol => EditorTab::BitPioAsm,
         LevelMode::Sandbox => EditorTab::Schematic,
+    }
+}
+
+fn is_forced_verilog_level(level: &LevelSpec) -> bool {
+    level.mode == LevelMode::Verilog || level.tier == bitlevel_core::TierId::Tier3HdlBridge
+}
+
+fn default_tab_for_level(level: &LevelSpec) -> EditorTab {
+    if is_forced_verilog_level(level) {
+        EditorTab::Verilog
+    } else {
+        default_tab_for_mode(level.mode)
+    }
+}
+
+fn default_bench_mode_for_level(level: &LevelSpec) -> BenchMode {
+    if is_forced_verilog_level(level) {
+        BenchMode::VerilogHw
+    } else {
+        default_bench_mode_for_mode(level.mode)
+    }
+}
+
+fn default_bench_mode_for_mode(mode: LevelMode) -> BenchMode {
+    match mode {
+        LevelMode::Verilog | LevelMode::FastTrackTrial => BenchMode::VerilogHw,
+        LevelMode::Assembly | LevelMode::TinyC => BenchMode::Firmware,
+        LevelMode::Schematic
+        | LevelMode::DualMirror
+        | LevelMode::AsicProtocol
+        | LevelMode::Sandbox => BenchMode::Build,
+    }
+}
+
+fn sanitize_verilog_ident(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while out.contains("__") {
+        out = out.replace("__", "_");
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() || trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("m_{trimmed}")
+    } else {
+        trimmed
     }
 }
 
@@ -2852,6 +3195,106 @@ endmodule
         ctrl.compile_code();
         ctrl.run_cycles(300);
         assert_eq!(ctrl.hardware_displays.serial_crt, "Hi");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase6_verilog_hw_mode_forced_tier3_replay_tier1_debounce_hazard_and_studio() {
+        let (mut ctrl, dir) = temp_controller("phase6_vhw");
+
+        // 1. Tier 1 Replay-in-Verilog: 1.01 unlocks VerilogHw immediately
+        ctrl.select_level(LevelId::new("1.01"));
+        assert_eq!(ctrl.bench_mode, BenchMode::Build);
+        let modes_101 = ctrl.allowed_bench_modes();
+        assert!(modes_101.contains(&(BenchMode::Build, None)));
+        assert!(modes_101.contains(&(BenchMode::VerilogHw, None)));
+        assert!(modes_101
+            .iter()
+            .any(|(m, lock)| *m == BenchMode::Firmware && lock.is_some()));
+
+        ctrl.set_bench_mode(BenchMode::VerilogHw);
+        assert_eq!(ctrl.bench_mode, BenchMode::VerilogHw);
+        assert!(!ctrl.board_is_editable());
+        ctrl.set_code_for_tab(
+            EditorTab::Verilog,
+            "module launch_interlock(input a, input b, output y);\n  assign y = ~(a & b);\nendmodule\n"
+                .into(),
+        );
+        assert!(ctrl.verilog_dirty_at.is_some());
+        // Simulate debounce expiry
+        ctrl.verilog_dirty_at = Some(Instant::now() - Duration::from_millis(400));
+        assert!(ctrl.poll_debounced_compile());
+        assert!(ctrl.synth_error.is_none());
+        let (node_a, node_b) = {
+            let layout = ctrl.synth_layout.as_ref().expect("synth_layout populated");
+            assert!(layout.graph.nodes.len() >= 4);
+            assert!(!layout.nodes_for_line(2).is_empty());
+            (layout.port_to_node["a"], layout.port_to_node["b"])
+        };
+
+        // Bidirectional line <-> node highlight sync
+        ctrl.set_highlighted_verilog_line(Some(2));
+        assert!(!ctrl.highlighted_synth_nodes.is_empty());
+        ctrl.selected_node = Some(ctrl.highlighted_synth_nodes[0]);
+        assert_eq!(ctrl.selected_node_verilog_line(), Some(2));
+
+        // Interactive input rocker works on the synthesized board graph
+        ctrl.toggle_input_pin(node_a);
+        assert_eq!(ctrl.input_value("a").and_then(|v| v.to_u64()), Some(1));
+        assert_eq!(ctrl.output_value("y").and_then(|v| v.to_u64()), Some(1));
+        ctrl.toggle_input_pin(node_b);
+        assert_eq!(ctrl.output_value("y").and_then(|v| v.to_u64()), Some(0));
+
+        // Verify passes on synthesized Verilog for Tier 1 level 1.01
+        let report = ctrl.verify_current_level();
+        assert!(report.passed, "1.01 Replay-in-Verilog should pass: {report:?}");
+
+        // Break syntax -> synth_error populated AND last good synth_layout stays visible
+        ctrl.set_code_for_tab(
+            EditorTab::Verilog,
+            "module launch_interlock(input a, input b, output y);\n  assign y = ~(a & b)\nendmodule\n"
+                .into(),
+        );
+        ctrl.verilog_dirty_at = Some(Instant::now() - Duration::from_millis(400));
+        assert!(ctrl.poll_debounced_compile());
+        assert!(
+            ctrl.synth_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("SYNTH HALTED")),
+            "expected SYNTH HALTED banner, got {:?}",
+            ctrl.synth_error
+        );
+        assert!(
+            ctrl.synth_layout.is_some(),
+            "last good schematic must stay visible under hazard bar"
+        );
+
+        // 2. Forced-Verilog Tier 3 level (3.01): starts in VerilogHw and locks Build
+        ctrl.select_level(LevelId::new("3.01"));
+        assert_eq!(ctrl.bench_mode, BenchMode::VerilogHw);
+        let modes_301 = ctrl.allowed_bench_modes();
+        assert!(modes_301
+            .iter()
+            .any(|(m, lock)| *m == BenchMode::Build && lock.is_some()));
+        assert!(modes_301.contains(&(BenchMode::VerilogHw, None)));
+        ctrl.set_bench_mode(BenchMode::Build);
+        assert_eq!(
+            ctrl.bench_mode,
+            BenchMode::VerilogHw,
+            "locked Build mode must not override forced-Verilog mission"
+        );
+
+        // 3. Verilog Studio sandbox: opens directly in VerilogHw with live hardware & displays
+        ctrl.select_verilog_studio();
+        assert_eq!(ctrl.screen, AppScreen::Sandbox);
+        assert_eq!(ctrl.bench_mode, BenchMode::VerilogHw);
+        assert!(ctrl.synth_error.is_none());
+        assert!(ctrl.synth_layout.is_some());
+        ctrl.set_input_value("sw", LogicVec::from_u64(0x23, 8));
+        ctrl.set_input_value("btn", LogicVec::from_u64(0x05, 4));
+        assert_eq!(ctrl.hardware_displays.seven_seg_value, Some(0x28));
+        assert!(ctrl.hardware_displays.pixel_fb_dirty);
 
         let _ = fs::remove_dir_all(&dir);
     }
