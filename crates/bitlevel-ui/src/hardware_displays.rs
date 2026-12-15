@@ -1,37 +1,29 @@
-//! Tangible On-Board Hardware Output Peripherals ("Anodized Silicon Bench"):
+//! Reusable Hardware Output Peripheral Painters and Modules ("Solder-Mask Flight Bench").
 //!
-//! Automatically floats sleek physical hardware modules on the right / bottom-right of the
-//! schematic bench whenever relevant to the active tier/level (hidden on simple Level 1.01–1.05
-//! single-bit gate puzzles for strict progressive disclosure):
+//! Provides canvas painters (`paint_seven_seg_digit`, `paint_seven_seg_display`,
+//! `paint_seven_seg_digits`, `paint_pixel_screen`, `paint_crt_console`, `paint_bar_meter`,
+//! `paint_text_line`) and restyled bench modules for the machine bay (`contraptions.rs`).
 //!
-//! 1. **7-Segment Hex LED Display** (Tier 1 Adder/ALU/Mux, Tier 2 Counters/Registers, Tier 3 Verilog):
-//!    Real vector beveled 7-segment polygons (`a..g` + decimal point via GPUI `PathBuilder`) in
-//!    glowing Signal Amber-Copper (`#E89B2D`) vs dark etched glass (`#25282E`) inside a matte
-//!    black hardware bezel, showing 2 hex digits (`00`–`FF`) plus decimal readout.
-//! 2. **16×16 Live RGB Pixel Screen** (Tier 4–5 BL-16 CPU / ASM / Tiny-C, Tier 6 SPI OLED):
-//!    Recessed hardware OLED bezel painting all 256 pixels of `controller.hardware_displays.pixel_fb`
-//!    via GPUI `canvas(...)` with crisp pixel gaps, phosphor bloom, live step trigger, and an
-//!    interactive Tower of Hanoi / sprite demo pattern switcher.
-//! 3. **Live Phosphor Serial CRT Terminal** (Tier 5–6 UART TX/RX & BL-16 MMIO stdout):
-//!    Recessed miniature phosphor CRT monitor with subtle scanlines, crisp monospace output,
-//!    blinking cursor block, live byte counter, and quick step trigger.
+//! The legacy floating top-right board overlay is retired; [`render`] remains as a compiling
+//! no-op returning `None`.
 
 use crate::app::BitLevelApp;
-use crate::controller::{AppScreen, palette_color_4bit};
+use crate::controller::palette_color_4bit;
+use crate::materials::{self, Elevation, LampState, PlateKind};
 use crate::theme;
-use bitlevel_core::{LevelMode, PortDir, ProtocolKind, TierId};
+use bitlevel_core::{LevelMode, ProtocolKind, TierId};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::*;
 
-const SEG_UNLIT_HEX: u32 = 0x25282E;
-const SEG_LIT_HEX: u32 = theme::ACCENT_AMBER; // #E89B2D Signal Amber-Copper
-const SEG_LIT_CORE_HEX: u32 = 0xFFD588;
-const CRT_BEZEL_BG: u32 = 0x0A0C0E;
+const SEG_UNLIT_HEX: u32 = 0x22262C;
+const SEG_LIT_HEX: u32 = theme::AMBER;
+const SEG_LIT_CORE_HEX: u32 = theme::LAMP_AMBER_TOP;
+const BEZEL_GLASS_HEX: u32 = theme::STEEL_950;
 const CRT_MAX_COLS: usize = 26;
 const CRT_MAX_ROWS: usize = 4;
 
 // ---------------------------------------------------------------------------
-// Transient Demo Switcher State (for Interactive 16×16 OLED Preview)
+// Transient Demo Switcher State (for Interactive 16x16 OLED Preview)
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -40,35 +32,30 @@ struct HardwareDisplayUiState {
 }
 
 // ---------------------------------------------------------------------------
-// Pure Hardware Decoding, Progressive Disclosure & CRT Formatting Helpers
+// Pure Hardware Decoding & CRT Formatting Helpers
 // ---------------------------------------------------------------------------
 
 /// Which physical output peripherals should appear for the active workbench context.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ActiveHardwareModules {
+pub struct ActiveHardwareModules {
     pub seven_seg: bool,
     pub pixel_screen: bool,
     pub serial_crt: bool,
 }
 
 impl ActiveHardwareModules {
+    /// Returns `true` when at least one hardware peripheral is active.
     pub const fn any(self) -> bool {
         self.seven_seg || self.pixel_screen || self.serial_crt
     }
 }
 
-/// Returns `true` for early onboarding single-bit gate levels (`1.01`–`1.05`) where hardware
-/// peripherals stay hidden so the bench remains completely uncluttered.
-pub(crate) fn is_early_single_bit_level(level_id: &str) -> bool {
-    matches!(level_id, "1.01" | "1.02" | "1.03" | "1.04" | "1.05")
-}
-
-/// Determine which hardware output peripherals are relevant for the current level/tier/state.
+/// Determine which hardware output peripherals apply for the active level and tier.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn determine_active_modules(
+pub fn determine_active_modules(
     is_sandbox: bool,
     sandbox_idx: Option<usize>,
-    level_id: Option<&str>,
+    _level_id: Option<&str>,
     tier: Option<TierId>,
     level_mode: Option<LevelMode>,
     has_multibit_output_port: bool,
@@ -77,10 +64,6 @@ pub(crate) fn determine_active_modules(
     pixel_fb_dirty: bool,
     has_crt_output: bool,
 ) -> ActiveHardwareModules {
-    if !is_sandbox && level_id.is_some_and(is_early_single_bit_level) {
-        return ActiveHardwareModules::default();
-    }
-
     let mut mods = ActiveHardwareModules {
         seven_seg: has_seven_seg_val,
         pixel_screen: pixel_fb_dirty,
@@ -108,13 +91,9 @@ pub(crate) fn determine_active_modules(
     }
 
     match tier {
-        Some(TierId::Tier1Logic) => {
-            // Tier 1 ALU / Adder / Mux levels (>= 1.06) with multi-bit outputs get 7-seg
-            if has_multibit_output_port {
-                mods.seven_seg = true;
-            }
-        }
-        Some(TierId::Tier2Sequential) | Some(TierId::Tier3HdlBridge) => {
+        Some(TierId::Tier1Logic)
+        | Some(TierId::Tier2Sequential)
+        | Some(TierId::Tier3HdlBridge) => {
             if has_multibit_output_port {
                 mods.seven_seg = true;
             }
@@ -153,7 +132,7 @@ pub(crate) fn determine_active_modules(
 /// - bit 4 (`0x10`): `e` (bottom-left)
 /// - bit 5 (`0x20`): `f` (top-left)
 /// - bit 6 (`0x40`): `g` (middle)
-pub(crate) const fn seven_seg_bitmask(nibble: u8) -> u8 {
+pub const fn seven_seg_bitmask(nibble: u8) -> u8 {
     const TABLE: [u8; 16] = [
         0x3F, // 0: a b c d e f
         0x06, // 1: b c
@@ -175,9 +154,8 @@ pub(crate) const fn seven_seg_bitmask(nibble: u8) -> u8 {
     TABLE[(nibble & 0x0F) as usize]
 }
 
-/// Wrap raw serial CRT text into fixed-width phosphor terminal lines, keeping the bottom
-/// `max_rows` visible lines scrolled into view.
-pub(crate) fn format_crt_lines(raw: &str, max_cols: usize, max_rows: usize) -> Vec<String> {
+/// Wrap raw serial CRT text into fixed-width lines, keeping the bottom `max_rows` visible.
+pub fn format_crt_lines(raw: &str, max_cols: usize, max_rows: usize) -> Vec<String> {
     let cols = max_cols.max(1);
     let rows = max_rows.max(1);
     let mut lines: Vec<String> = Vec::new();
@@ -211,7 +189,7 @@ pub(crate) fn format_crt_lines(raw: &str, max_cols: usize, max_rows: usize) -> V
 }
 
 /// Format a compact live CRT byte-count label (`0 B`, `14 B`, `1.2 KB`).
-pub(crate) fn format_crt_byte_count(bytes: usize) -> String {
+pub fn format_crt_byte_count(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else {
@@ -219,10 +197,9 @@ pub(crate) fn format_crt_byte_count(bytes: usize) -> String {
     }
 }
 
-/// Paint an interactive hardware demo frame into the 16×16 RGB framebuffer so players can
-/// preview live graphics (Tower of Hanoi pegs/disks, bouncing sprite, or OLED color bars).
-pub(crate) fn render_oled_demo_frame(fb: &mut [u32; 256], step: u8) {
-    fb.fill(theme::BG_RECESSED);
+/// Fill a 16x16 RGB framebuffer with a demo frame (Tower of Hanoi, sprite, or calibration bars).
+pub fn render_oled_demo_frame(fb: &mut [u32; 256], step: u8) {
+    fb.fill(theme::STEEL_900);
     let mode = (step / 4) % 3;
     let phase = (step % 4) as usize;
 
@@ -233,19 +210,15 @@ pub(crate) fn render_oled_demo_frame(fb: &mut [u32; 256], step: u8) {
     };
 
     match mode {
-        // Mode 0: Tower of Hanoi 3-peg live disk animation
         0 => {
-            // Base bench rail
             for x in 1..15 {
                 set_px(fb, x, 14, 13);
             }
-            // Three brass pegs at x = 3, 8, 13
             for peg_x in [3usize, 8, 13] {
                 for y in 4..14 {
                     set_px(fb, peg_x, y, 14);
                 }
             }
-            // Disks shift across pegs with each step
             let (d0_peg, d1_peg, d2_peg) = match phase {
                 0 => (3, 3, 3),
                 1 => (13, 3, 3),
@@ -260,8 +233,8 @@ pub(crate) fn render_oled_demo_frame(fb: &mut [u32; 256], step: u8) {
                     set_px(buf, cx + dx, y, pal);
                 }
             };
-            draw_disk(fb, d2_peg, 13, 2, 2); // Largest disk (Amber)
-            draw_disk(fb, d1_peg, if d1_peg == d2_peg { 11 } else { 13 }, 1, 1); // Mid disk (Emerald)
+            draw_disk(fb, d2_peg, 13, 2, 2);
+            draw_disk(fb, d1_peg, if d1_peg == d2_peg { 11 } else { 13 }, 1, 1);
             let top_y = if d0_peg == d1_peg && d1_peg == d2_peg {
                 9
             } else if d0_peg == d1_peg || d0_peg == d2_peg {
@@ -269,20 +242,16 @@ pub(crate) fn render_oled_demo_frame(fb: &mut [u32; 256], step: u8) {
             } else {
                 13
             };
-            draw_disk(fb, d0_peg, top_y, 0, 4); // Top disk (Quartz Ice)
+            draw_disk(fb, d0_peg, top_y, 0, 4);
         }
-        // Mode 1: Bouncing phosphor sprite with corner trails
         1 => {
             let positions = [(3usize, 4usize), (9, 6), (11, 11), (5, 9)];
             let (cx, cy) = positions[phase];
-            // Frame corners
             for &(x, y) in &[(0, 0), (15, 0), (0, 15), (15, 15)] {
                 set_px(fb, x, y, 6);
             }
-            // Soft trail
             let (px_prev, py_prev) = positions[(phase + 3) % 4];
             set_px(fb, px_prev, py_prev, 10);
-            // 3x3 glowing sprite diamond
             set_px(fb, cx, cy, 15);
             for &(dx, dy) in &[(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
                 let nx = (cx as isize + dx).clamp(0, 15) as usize;
@@ -290,7 +259,6 @@ pub(crate) fn render_oled_demo_frame(fb: &mut [u32; 256], step: u8) {
                 set_px(fb, nx, ny, 1);
             }
         }
-        // Mode 2: Hardware OLED calibration color bars
         _ => {
             let cols = [1u8, 2, 3, 4, 6, 7, 8, 5];
             for y in 1..15 {
@@ -304,10 +272,90 @@ pub(crate) fn render_oled_demo_frame(fb: &mut [u32; 256], step: u8) {
 }
 
 // ---------------------------------------------------------------------------
-// Vector 7-Segment LED Painter (`PathBuilder` Beveled Polygons)
+// Canvas Text & Bezel Primitives
 // ---------------------------------------------------------------------------
 
-/// Paint a single hexagonal beveled horizontal segment centered along `(x0..x1, y)` with italic slant.
+/// Paint a single line of text on a canvas at `origin`, clamping size to at least `theme::T11`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_text_line(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    origin: Point<Pixels>,
+    font_family: &str,
+    font_size: f32,
+    weight: FontWeight,
+    color: Rgba,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let clamped_size = font_size.max(theme::T11);
+    let s: SharedString = text.to_string().into();
+    let run = TextRun {
+        len: s.len(),
+        font: Font {
+            family: font_family.to_string().into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight,
+            style: FontStyle::Normal,
+        },
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .shape_line(s, px(clamped_size), &[run], None);
+    let _ = line.paint(
+        origin,
+        px(clamped_size * 1.2),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// Paint a recessed steel instrument bezel with a dark inner glass well and 1px bottom specular rim.
+fn paint_steel_bezel(window: &mut Window, bounds: Bounds<Pixels>, border_color: Rgba) {
+    materials::paint_recessed_rect(window, bounds, 3.0);
+    window.paint_quad(quad(
+        bounds,
+        px(3.0),
+        rgb(BEZEL_GLASS_HEX),
+        px(1.0),
+        border_color,
+        BorderStyle::Solid,
+    ));
+
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+
+    // Inner top shadow lip and bottom rim reflection for recessed depth.
+    if w > 4.0 && h > 4.0 {
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox + 1.0), px(oy + 1.0)), size(px(w - 2.0), px(1.0))),
+            theme::rgba_hex(theme::SHADOW_INK, 0.85),
+        ));
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(ox + 1.0), px(oy + h - 1.0)),
+                size(px(w - 2.0), px(1.0)),
+            ),
+            theme::rgba_hex(theme::STEEL_RIM_HI, 0.25),
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vector 7-Segment LED Painters (`PathBuilder` Beveled Polygons)
+// ---------------------------------------------------------------------------
+
 #[allow(clippy::too_many_arguments)]
 fn paint_h_segment(
     window: &mut Window,
@@ -335,7 +383,6 @@ fn paint_h_segment(
     ];
 
     if lit {
-        // Warm outer phosphor bloom
         let mut glow_pb = PathBuilder::stroke(px(2.4));
         glow_pb.add_polygon(&poly, true);
         if let Ok(path) = glow_pb.build() {
@@ -353,7 +400,6 @@ fn paint_h_segment(
     }
 
     if lit {
-        // Subtle hot core ridge
         let mut core = PathBuilder::stroke(px(0.9));
         core.move_to(sx(x0 + tip + 1.0, y));
         core.line_to(sx(x1 - tip - 1.0, y));
@@ -363,7 +409,6 @@ fn paint_h_segment(
     }
 }
 
-/// Paint a single hexagonal beveled vertical segment along `(x, y0..y1)` with italic slant.
 #[allow(clippy::too_many_arguments)]
 fn paint_v_segment(
     window: &mut Window,
@@ -417,8 +462,8 @@ fn paint_v_segment(
     }
 }
 
-/// Paint one complete vector 7-segment digit (`a..g` + optional decimal point) inside `rect`.
-fn paint_seven_seg_digit(
+/// Paint one beveled vector 7-segment hex digit (`a..g`) with a square decimal point indicator.
+pub fn paint_seven_seg_digit(
     window: &mut Window,
     origin_x: f32,
     origin_y: f32,
@@ -430,7 +475,7 @@ fn paint_seven_seg_digit(
     let mask = seven_seg_bitmask(nibble);
     let t = (digit_w * 0.165).clamp(3.2, 5.2);
     let gap = 1.6;
-    let slant = 0.095; // Classic subtle 5.4° LED display slant
+    let slant = 0.095;
     let y_ref = origin_y + digit_h * 0.5;
 
     let x_left = origin_x + t * 0.75;
@@ -454,16 +499,30 @@ fn paint_seven_seg_digit(
     // g (middle)
     paint_h_segment(window, x_left + gap, x_right - gap, y_mid, t, slant, y_ref, (mask & 0x40) != 0);
 
-    // Decimal point dot at bottom-right
-    let dp_r = (t * 0.48).max(1.8);
+    // Square decimal point at bottom-right (no circular dot).
+    let dp_half = (t * 0.46).max(1.8);
+    let dp_side = dp_half * 2.0;
     let dp_cx = x_right + t * 1.15;
     let dp_cy = y_bot;
+    if dp_lit {
+        window.paint_quad(quad(
+            Bounds::new(
+                point(px(dp_cx - dp_half - 1.2), px(dp_cy - dp_half - 1.2)),
+                size(px(dp_side + 2.4), px(dp_side + 2.4)),
+            ),
+            px(1.0),
+            theme::rgba_hex(SEG_LIT_HEX, 0.28),
+            px(0.0),
+            transparent_black(),
+            BorderStyle::Solid,
+        ));
+    }
     window.paint_quad(quad(
         Bounds::new(
-            point(px(dp_cx - dp_r), px(dp_cy - dp_r)),
-            size(px(dp_r * 2.0), px(dp_r * 2.0)),
+            point(px(dp_cx - dp_half), px(dp_cy - dp_half)),
+            size(px(dp_side), px(dp_side)),
         ),
-        px(dp_r),
+        px(0.5),
         rgb(if dp_lit { SEG_LIT_HEX } else { SEG_UNLIT_HEX }),
         px(0.0),
         transparent_black(),
@@ -471,169 +530,349 @@ fn paint_seven_seg_digit(
     ));
 }
 
-fn render_seven_seg_module(value: u8) -> Div {
-    let hi = (value >> 4) & 0x0F;
-    let lo = value & 0x0F;
+/// Paint an arbitrary row of 7-segment hex digits inside a recessed beveled steel bezel.
+pub fn paint_seven_seg_digits(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    digits: &[u8],
+    dp_mask: u32,
+) {
+    paint_steel_bezel(window, bounds, rgb(theme::STEEL_500));
+    if digits.is_empty() {
+        return;
+    }
 
-    let display_canvas = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _cx| {
-            // Matte black recessed glass bezel
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+
+    let count = digits.len() as f32;
+    let pad_x = 10.0;
+    let pad_y = 7.0;
+    let digit_gap = 12.0;
+    let digit_h = (h - pad_y * 2.0).max(18.0);
+    let avail_w = (w - pad_x * 2.0 - digit_gap * (count - 1.0)).max(14.0 * count);
+    let digit_w = (avail_w / count).clamp(14.0, 32.0);
+    let total_w = digit_w * count + digit_gap * (count - 1.0);
+    let start_x = ox + (w - total_w) * 0.5;
+
+    for (idx, &nibble) in digits.iter().enumerate() {
+        let dx = start_x + (idx as f32) * (digit_w + digit_gap);
+        let dp_lit = idx < 32 && ((dp_mask >> idx) & 1) != 0;
+        paint_seven_seg_digit(window, dx, oy + pad_y, digit_w, digit_h, nibble, dp_lit);
+    }
+}
+
+/// Paint a 2-digit hexadecimal 7-segment readout (`00`..`FF`) inside a beveled steel bezel.
+pub fn paint_seven_seg_display(window: &mut Window, bounds: Bounds<Pixels>, value: u8) {
+    let digits = [(value >> 4) & 0x0F, value & 0x0F];
+    let dp_mask = if value != 0 { 0b10 } else { 0 };
+    paint_seven_seg_digits(window, bounds, &digits, dp_mask);
+}
+
+// ---------------------------------------------------------------------------
+// 16x16 RGB Pixel Screen Painter
+// ---------------------------------------------------------------------------
+
+fn is_pixel_lit(color_hex: u32) -> bool {
+    color_hex != theme::STEEL_900
+        && color_hex != theme::STEEL_950
+        && color_hex != theme::BG_RECESSED
+        && color_hex != theme::BG_VOID
+        && color_hex != 0
+}
+
+/// Paint a 16x16 RGB pixel framebuffer inside a recessed beveled steel OLED bezel.
+pub fn paint_pixel_screen(window: &mut Window, bounds: Bounds<Pixels>, fb: &[u32; 256]) {
+    paint_steel_bezel(window, bounds, rgb(theme::STEEL_500));
+
+    let pad = 4.0;
+    let inner_w = (bounds.size.width.as_f32() - pad * 2.0).max(16.0);
+    let inner_h = (bounds.size.height.as_f32() - pad * 2.0).max(16.0);
+    let cell_w = inner_w / 16.0;
+    let cell_h = inner_h / 16.0;
+    let gap = 1.2;
+    let ox = bounds.origin.x.as_f32() + pad;
+    let oy = bounds.origin.y.as_f32() + pad;
+
+    for row in 0..16usize {
+        for col_idx in 0..16usize {
+            let color_hex = fb[row * 16 + col_idx];
+            let lit = is_pixel_lit(color_hex);
+
+            let x = ox + (col_idx as f32) * cell_w + gap * 0.5;
+            let y = oy + (row as f32) * cell_h + gap * 0.5;
+            let pw = (cell_w - gap).max(1.0);
+            let ph = (cell_h - gap).max(1.0);
+
+            if lit {
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(x - 0.8), px(y - 0.8)),
+                        size(px(pw + 1.6), px(ph + 1.6)),
+                    ),
+                    px(1.5),
+                    theme::rgba_hex(color_hex, 0.24),
+                    px(0.0),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            }
+
+            let fill_col = if lit {
+                rgb(color_hex)
+            } else {
+                rgb(theme::STEEL_900)
+            };
             window.paint_quad(quad(
-                bounds,
-                px(4.0),
-                rgb(theme::BG_VOID),
+                Bounds::new(point(px(x), px(y)), size(px(pw), px(ph))),
                 px(1.0),
-                rgb(theme::BORDER_SUBTLE),
+                fill_col,
+                px(0.0),
+                transparent_black(),
                 BorderStyle::Solid,
             ));
 
-            let ox = bounds.origin.x.as_f32();
-            let oy = bounds.origin.y.as_f32();
-            let w = bounds.size.width.as_f32();
-            let h = bounds.size.height.as_f32();
+            if lit && ph >= 4.0 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(x + 0.8), px(y + 0.6)),
+                        size(px((pw - 1.6).max(1.0)), px(1.0)),
+                    ),
+                    theme::rgba_hex(0xFFFFFF, 0.20),
+                ));
+            }
+        }
+    }
+}
 
-            let pad_x = 12.0;
-            let pad_y = 7.0;
-            let digit_h = (h - pad_y * 2.0).max(20.0);
-            let digit_w = ((w - pad_x * 2.0 - 18.0) * 0.5).clamp(18.0, 32.0);
-            let left_x = ox + (w - (digit_w * 2.0 + 18.0)) * 0.5;
+// ---------------------------------------------------------------------------
+// Phosphor Serial CRT Console Painter
+// ---------------------------------------------------------------------------
 
-            paint_seven_seg_digit(window, left_x, oy + pad_y, digit_w, digit_h, hi, false);
-            paint_seven_seg_digit(
+/// Paint a recessed phosphor serial CRT console with scanlines, a rectangular lamp, and mono text.
+pub fn paint_crt_console(
+    window: &mut Window,
+    cx: &mut App,
+    bounds: Bounds<Pixels>,
+    serial_crt: &str,
+    cursor_visible: bool,
+) {
+    let is_empty = serial_crt.is_empty();
+    let border_col = if is_empty {
+        rgb(theme::STEEL_500)
+    } else {
+        theme::rgba_hex(theme::SIG_ONE, 0.50)
+    };
+    paint_steel_bezel(window, bounds, border_col);
+
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
+    let w = bounds.size.width.as_f32();
+    let h = bounds.size.height.as_f32();
+
+    // Subtle CRT horizontal scanlines.
+    let mut scan_y = oy + 2.0;
+    while scan_y < oy + h - 1.0 {
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox + 1.0), px(scan_y)), size(px((w - 2.0).max(0.0)), px(1.0))),
+            theme::rgba_hex(theme::SHADOW_INK, 0.28),
+        ));
+        scan_y += 3.0;
+    }
+
+    // Rectangular RX status lamp at top-right inside the CRT bezel (no circular dot).
+    let lamp_w = 10.0;
+    let lamp_h = 5.0;
+    let lamp_bounds = Bounds::new(
+        point(px(ox + w - lamp_w - 6.0), px(oy + 5.0)),
+        size(px(lamp_w), px(lamp_h)),
+    );
+    window.paint_quad(quad(
+        lamp_bounds,
+        px(1.0),
+        rgb(if is_empty {
+            theme::LAMP_OFF
+        } else {
+            theme::SIG_ONE
+        }),
+        px(1.0),
+        rgb(theme::STEEL_500),
+        BorderStyle::Solid,
+    ));
+
+    let pad_x = 8.0;
+    let pad_y = 6.0;
+    let line_h = 14.0;
+    let max_cols = (((w - pad_x * 2.0) / 7.0).floor() as usize).clamp(8, CRT_MAX_COLS);
+    let max_rows = (((h - pad_y * 2.0) / line_h).floor() as usize).clamp(1, CRT_MAX_ROWS);
+
+    if is_empty {
+        let ready = if cursor_visible { "READY ▌" } else { "READY" };
+        paint_text_line(
+            window,
+            cx,
+            ready,
+            point(px(ox + pad_x), px(oy + pad_y)),
+            theme::FONT_MONO,
+            theme::T11,
+            FontWeight::NORMAL,
+            theme::rgba_hex(theme::SIG_ONE, 0.60),
+        );
+    } else {
+        let lines = format_crt_lines(serial_crt, max_cols, max_rows);
+        let last_idx = lines.len().saturating_sub(1);
+        for (idx, line) in lines.iter().enumerate() {
+            let rendered = if idx == last_idx && cursor_visible {
+                format!("{line}█")
+            } else {
+                line.clone()
+            };
+            paint_text_line(
                 window,
-                left_x + digit_w + 14.0,
-                oy + pad_y,
-                digit_w,
-                digit_h,
-                lo,
-                value != 0,
+                cx,
+                &rendered,
+                point(px(ox + pad_x), px(oy + pad_y + (idx as f32) * line_h)),
+                theme::FONT_MONO,
+                theme::T11,
+                FontWeight::NORMAL,
+                rgb(theme::SIG_ONE),
             );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rectangular Bar-Graph Segment Meter Painter
+// ---------------------------------------------------------------------------
+
+/// Paint a rectangular segment bar meter inside `bounds`.
+///
+/// Lit segments fill from the start edge: left-to-right when `vertical` is `false`, or
+/// bottom-to-top when `vertical` is `true`.
+pub fn paint_bar_meter(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    segments: usize,
+    lit: usize,
+    color: Rgba,
+    vertical: bool,
+) {
+    paint_steel_bezel(window, bounds, rgb(theme::STEEL_500));
+    if segments == 0 {
+        return;
+    }
+
+    let lit_clamped = lit.min(segments);
+    let pad = 3.0;
+    let gap = 2.0;
+    let ox = bounds.origin.x.as_f32() + pad;
+    let oy = bounds.origin.y.as_f32() + pad;
+    let inner_w = (bounds.size.width.as_f32() - pad * 2.0).max(2.0);
+    let inner_h = (bounds.size.height.as_f32() - pad * 2.0).max(2.0);
+    let total_gap = gap * (segments.saturating_sub(1) as f32);
+
+    for idx in 0..segments {
+        let is_lit = idx < lit_clamped;
+        let seg_bounds = if vertical {
+            let seg_h = ((inner_h - total_gap) / segments as f32).max(2.0);
+            let y = oy + inner_h - ((idx + 1) as f32) * seg_h - (idx as f32) * gap;
+            Bounds::new(point(px(ox), px(y)), size(px(inner_w), px(seg_h)))
+        } else {
+            let seg_w = ((inner_w - total_gap) / segments as f32).max(2.0);
+            let x = ox + (idx as f32) * (seg_w + gap);
+            Bounds::new(point(px(x), px(oy)), size(px(seg_w), px(inner_h)))
+        };
+
+        let seg_fill = if is_lit { color } else { rgb(theme::LAMP_OFF) };
+        window.paint_quad(quad(
+            seg_bounds,
+            px(1.5),
+            seg_fill,
+            px(0.0),
+            transparent_black(),
+            BorderStyle::Solid,
+        ));
+
+        if is_lit && seg_bounds.size.height.as_f32() >= 4.0 {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(
+                        px(seg_bounds.origin.x.as_f32() + 1.0),
+                        px(seg_bounds.origin.y.as_f32() + 1.0),
+                    ),
+                    size(px((seg_bounds.size.width.as_f32() - 2.0).max(1.0)), px(1.0)),
+                ),
+                theme::rgba_hex(0xFFFFFF, 0.24),
+            ));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restyled Bench Peripheral Modules (for Machine Bay Embedding)
+// ---------------------------------------------------------------------------
+
+/// Render a restyled 7-segment hex display module for embedding inside the machine bay.
+pub fn render_seven_seg_module(value: u8) -> Div {
+    let display_canvas = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _cx| {
+            paint_seven_seg_display(window, bounds, value);
         },
     )
-    .w(px(116.0))
-    .h(px(58.0));
+    .w_full()
+    .h(px(60.0));
 
-    div()
+    materials::panel(Elevation::Raised)
         .v_flex()
-        .gap_1()
+        .gap_1p5()
+        .p_2()
         .child(
             div()
                 .h_flex()
                 .items_center()
                 .justify_between()
+                .child(materials::engraved("7-SEG HEX", theme::T11))
                 .child(
                     div()
-                        .font_family("Menlo")
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("7-SEG HEX"),
-                )
-                .child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(px(9.5))
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(theme::T11))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::ACCENT_AMBER))
+                        .text_color(rgb(theme::AMBER))
                         .child(format!("0x{value:02X} · {value}")),
                 ),
         )
         .child(display_canvas)
 }
 
-// ---------------------------------------------------------------------------
-// 16×16 Live RGB Pixel Screen Module (`canvas(...)` with Pixel Gap & Bloom)
-// ---------------------------------------------------------------------------
-
-fn render_pixel_screen_module(
+/// Render a restyled 16x16 OLED pixel screen module with step and demo controls.
+pub fn render_pixel_screen_module(
     fb: [u32; 256],
-    ui_state: Entity<HardwareDisplayUiState>,
+    window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> Div {
-    let lit_count = fb
-        .iter()
-        .filter(|&&c| c != theme::BG_RECESSED && c != theme::BG_VOID && c != 0)
-        .count();
+    let ui_state = window.use_keyed_state("bitlevel-hw-displays-ui", cx, |_, _| {
+        HardwareDisplayUiState::default()
+    });
+    let lit_count = fb.iter().filter(|&&c| is_pixel_lit(c)).count();
 
     let oled_canvas = canvas(
         |_, _, _| {},
         move |bounds, _, window, _cx| {
-            // Recessed matte OLED glass bezel
-            window.paint_quad(quad(
-                bounds,
-                px(5.0),
-                rgb(CRT_BEZEL_BG),
-                px(1.0),
-                rgb(theme::BORDER_DEFAULT),
-                BorderStyle::Solid,
-            ));
-
-            let pad = 4.0;
-            let inner_w = (bounds.size.width.as_f32() - pad * 2.0).max(16.0);
-            let inner_h = (bounds.size.height.as_f32() - pad * 2.0).max(16.0);
-            let cell_w = inner_w / 16.0;
-            let cell_h = inner_h / 16.0;
-            let gap = 1.2;
-            let ox = bounds.origin.x.as_f32() + pad;
-            let oy = bounds.origin.y.as_f32() + pad;
-
-            for row in 0..16usize {
-                for col_idx in 0..16usize {
-                    let color_hex = fb[row * 16 + col_idx];
-                    let is_lit =
-                        color_hex != theme::BG_RECESSED && color_hex != theme::BG_VOID && color_hex != 0;
-
-                    let x = ox + (col_idx as f32) * cell_w + gap * 0.5;
-                    let y = oy + (row as f32) * cell_h + gap * 0.5;
-                    let pw = (cell_w - gap).max(1.0);
-                    let ph = (cell_h - gap).max(1.0);
-
-                    if is_lit {
-                        // Subtle phosphor bloom halo
-                        window.paint_quad(quad(
-                            Bounds::new(point(px(x - 0.8), px(y - 0.8)), size(px(pw + 1.6), px(ph + 1.6))),
-                            px(2.0),
-                            theme::rgba_hex(color_hex, 0.24),
-                            px(0.0),
-                            transparent_black(),
-                            BorderStyle::Solid,
-                        ));
-                    }
-
-                    // Core OLED sub-pixel
-                    let fill_col = if is_lit { rgb(color_hex) } else { rgb(0x14171C) };
-                    window.paint_quad(quad(
-                        Bounds::new(point(px(x), px(y)), size(px(pw), px(ph))),
-                        px(1.2),
-                        fill_col,
-                        px(0.0),
-                        transparent_black(),
-                        BorderStyle::Solid,
-                    ));
-
-                    if is_lit && ph >= 4.0 {
-                        // Micro specular top glint
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(x + 0.8), px(y + 0.6)),
-                                size(px((pw - 1.6).max(1.0)), px(1.2)),
-                            ),
-                            theme::rgba_hex(0xFFFFFF, 0.20),
-                        ));
-                    }
-                }
-            }
+            paint_pixel_screen(window, bounds, &fb);
         },
     )
-    .w(px(152.0))
-    .h(px(152.0));
+    .w(px(164.0))
+    .h(px(164.0));
 
-    let ui_demo = ui_state.clone();
+    let ui_demo = ui_state;
 
-    div()
+    materials::panel(Elevation::Raised)
         .v_flex()
-        .gap_1()
+        .gap_1p5()
+        .p_2()
         .child(
             div()
                 .h_flex()
@@ -644,23 +883,16 @@ fn render_pixel_screen_module(
                     div()
                         .h_flex()
                         .items_center()
-                        .gap_1()
+                        .gap_1p5()
+                        .child(materials::engraved("16x16 OLED", theme::T11))
                         .child(
                             div()
-                                .font_family("Menlo")
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("16×16 OLED"),
-                        )
-                        .child(
-                            div()
-                                .font_family("Menlo")
-                                .text_size(px(9.0))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::T11))
                                 .text_color(if lit_count > 0 {
-                                    rgb(theme::SIG_HIGH)
+                                    rgb(theme::SIG_ONE)
                                 } else {
-                                    rgb(theme::TEXT_MUTED)
+                                    rgb(theme::INK_3)
                                 })
                                 .child(format!("{lit_count}px")),
                         ),
@@ -669,41 +901,22 @@ fn render_pixel_screen_module(
                     div()
                         .h_flex()
                         .items_center()
-                        .gap(px(3.0))
+                        .gap_1()
                         .child(
-                            div()
-                                .id("hw-oled-step")
-                                .px(px(4.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .cursor(CursorStyle::Arrow)
-                                .bg(rgb(theme::BG_SURFACE))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER_DEFAULT))
-                                .font_family("Menlo")
-                                .text_size(px(9.0))
-                                .text_color(rgb(theme::SIG_HIGH))
-                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                            materials::plate_button("hw-oled-step", "STEP", PlateKind::Secondary, false)
+                                .h(px(22.0))
+                                .px_1p5()
+                                .text_size(px(theme::T11))
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.controller.run_cycles(32);
                                     cx.notify();
-                                }))
-                                .child("▶"),
+                                })),
                         )
                         .child(
-                            div()
-                                .id("hw-oled-demo")
-                                .px(px(4.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .cursor(CursorStyle::Arrow)
-                                .bg(rgb(theme::BG_SURFACE))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER_DEFAULT))
-                                .font_family("Menlo")
-                                .text_size(px(9.0))
-                                .text_color(rgb(theme::ACCENT_AMBER))
-                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                            materials::plate_button("hw-oled-demo", "DEMO", PlateKind::Ghost, false)
+                                .h(px(22.0))
+                                .px_1p5()
+                                .text_size(px(theme::T11))
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     let step = ui_demo.update(cx, |s, _| {
                                         let cur = s.demo_step;
@@ -716,83 +929,42 @@ fn render_pixel_screen_module(
                                     );
                                     app.controller.hardware_displays.pixel_fb_dirty = true;
                                     cx.notify();
-                                }))
-                                .child("◈"),
+                                })),
                         ),
                 ),
         )
-        .child(oled_canvas)
+        .child(div().h_flex().justify_center().child(oled_canvas))
 }
 
-// ---------------------------------------------------------------------------
-// Live Phosphor Serial CRT Terminal Module
-// ---------------------------------------------------------------------------
-
-fn render_serial_crt_module(
+/// Render a restyled serial CRT terminal module with a rectangular status lamp and run plate.
+pub fn render_serial_crt_module(
     serial_crt: &str,
     cursor_visible: bool,
     cx: &mut Context<BitLevelApp>,
 ) -> Div {
     let byte_count = serial_crt.len();
-    let lines = format_crt_lines(serial_crt, CRT_MAX_COLS, CRT_MAX_ROWS);
     let is_empty = serial_crt.is_empty();
+    let crt_text = serial_crt.to_string();
 
-    let scanlines = canvas(
+    let crt_canvas = canvas(
         |_, _, _| {},
-        move |bounds, _, window, _cx| {
-            let ox = bounds.origin.x.as_f32();
-            let oy = bounds.origin.y.as_f32();
-            let w = bounds.size.width.as_f32();
-            let h = bounds.size.height.as_f32();
-            let mut y = oy + 2.0;
-            while y < oy + h {
-                window.paint_quad(fill(
-                    Bounds::new(point(px(ox), px(y)), size(px(w), px(1.0))),
-                    theme::rgba_hex(0x000000, 0.24),
-                ));
-                y += 3.0;
-            }
+        move |bounds, _, window, cx| {
+            paint_crt_console(window, cx, bounds, &crt_text, cursor_visible);
         },
     )
-    .absolute()
-    .inset_0();
+    .w_full()
+    .h(px(74.0));
 
-    let mut text_col = div().v_flex().gap(px(1.0)).w_full();
-    if is_empty {
-        text_col = text_col.child(
-            div()
-                .font_family("Menlo")
-                .text_size(px(10.0))
-                .text_color(theme::rgba_hex(theme::SIG_HIGH, 0.55))
-                .whitespace_nowrap()
-                .child(if cursor_visible { "READY ▌" } else { "READY" }),
-        );
+    let lamp_state = if is_empty {
+        LampState::Off
     } else {
-        let last_idx = lines.len().saturating_sub(1);
-        for (idx, line) in lines.iter().enumerate() {
-            let rendered = if idx == last_idx && cursor_visible {
-                format!("{line}█")
-            } else if line.is_empty() {
-                " ".into()
-            } else {
-                line.clone()
-            };
-            text_col = text_col.child(
-                div()
-                    .font_family("Menlo")
-                    .text_size(px(10.0))
-                    .line_height(px(13.5))
-                    .text_color(rgb(theme::SIG_HIGH))
-                    .whitespace_nowrap()
-                    .child(rendered),
-            );
-        }
-    }
+        LampState::Green
+    };
 
-    div()
+    materials::panel(Elevation::Raised)
         .v_flex()
-        .gap_1()
-        .w(px(214.0))
+        .gap_1p5()
+        .p_2()
         .child(
             div()
                 .h_flex()
@@ -803,188 +975,52 @@ fn render_serial_crt_module(
                     div()
                         .h_flex()
                         .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .size(px(5.5))
-                                .rounded_full()
-                                .bg(if is_empty {
-                                    rgb(theme::SIG_LOW)
-                                } else {
-                                    rgb(theme::SIG_HIGH)
-                                }),
-                        )
-                        .child(
-                            div()
-                                .font_family("Menlo")
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("SERIAL CRT"),
-                        ),
+                        .gap_1p5()
+                        .child(materials::annunciator("RX", lamp_state, 26.0, 16.0))
+                        .child(materials::engraved("SERIAL CRT", theme::T11)),
                 )
                 .child(
                     div()
                         .h_flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap_1p5()
                         .child(
                             div()
-                                .font_family("Menlo")
-                                .text_size(px(9.0))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::T11))
                                 .text_color(if is_empty {
-                                    rgb(theme::TEXT_MUTED)
+                                    rgb(theme::INK_3)
                                 } else {
-                                    rgb(theme::ACCENT_AMBER)
+                                    rgb(theme::AMBER)
                                 })
                                 .child(format_crt_byte_count(byte_count)),
                         )
                         .child(
-                            div()
-                                .id("hw-crt-run")
-                                .px(px(4.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .cursor(CursorStyle::Arrow)
-                                .bg(rgb(theme::BG_SURFACE))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER_DEFAULT))
-                                .font_family("Menlo")
-                                .text_size(px(9.0))
-                                .text_color(rgb(theme::SIG_HIGH))
-                                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                            materials::plate_button("hw-crt-run", "RUN", PlateKind::Secondary, false)
+                                .h(px(22.0))
+                                .px_1p5()
+                                .text_size(px(theme::T11))
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.controller.run_cycles(64);
                                     cx.notify();
-                                }))
-                                .child("▶"),
+                                })),
                         ),
                 ),
         )
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .min_h(px(66.0))
-                .px_2()
-                .py_1p5()
-                .rounded(px(5.0))
-                .overflow_hidden()
-                .bg(rgb(CRT_BEZEL_BG))
-                .border_1()
-                .border_color(if is_empty {
-                    rgb(theme::BORDER_SUBTLE)
-                } else {
-                    theme::rgba_hex(theme::SIG_HIGH, 0.42)
-                })
-                .child(scanlines)
-                .child(text_col),
-        )
+        .child(crt_canvas)
 }
 
 // ---------------------------------------------------------------------------
-// Public Entry Point
+// Retired Floating Overlay Mount (No-op)
 // ---------------------------------------------------------------------------
 
-/// Render the contextual on-board hardware peripheral cluster when active for the current level.
+/// Legacy floating top-right mount point, retired in Phase 6 (displays live in the machine bay).
 pub fn render(
-    app: &mut BitLevelApp,
-    window: &mut Window,
-    cx: &mut Context<BitLevelApp>,
+    _app: &mut BitLevelApp,
+    _window: &mut Window,
+    _cx: &mut Context<BitLevelApp>,
 ) -> Option<AnyElement> {
-    if !app.show_displays {
-        return None;
-    }
-
-    let is_sandbox = app.controller.screen == AppScreen::Sandbox;
-    let level_spec = app.controller.active_level();
-    let has_multibit_output_port = level_spec.is_some_and(|l| {
-        l.ports
-            .iter()
-            .any(|p| p.dir == PortDir::Output && p.width >= 4)
-    });
-
-    let active_mods = determine_active_modules(
-        is_sandbox,
-        app.controller.active_sandbox_idx,
-        level_spec.map(|l| l.id.0.as_str()),
-        level_spec.map(|l| l.tier),
-        level_spec.map(|l| l.mode),
-        has_multibit_output_port,
-        app.controller.active_protocol_hint,
-        app.controller.hardware_displays.seven_seg_value.is_some(),
-        app.controller.hardware_displays.pixel_fb_dirty,
-        !app.controller.hardware_displays.serial_crt.is_empty(),
-    );
-
-    if !active_mods.any() {
-        return None;
-    }
-
-    let ui_state = window.use_keyed_state("bitlevel-hw-displays-ui", cx, |_, _| {
-        HardwareDisplayUiState::default()
-    });
-
-    let seven_seg_val = app.controller.hardware_displays.seven_seg_value.unwrap_or(0);
-    let pixel_fb = app.controller.hardware_displays.pixel_fb;
-    let serial_crt = app.controller.hardware_displays.serial_crt.clone();
-    let cursor_visible = app.pulse_phase < 0.55;
-
-    let mut stack = theme::floating_tray()
-        .id("hardware-displays-rack")
-        .v_flex()
-        .gap_2()
-        .p_2()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .pb_1()
-                .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("BENCH I/O"),
-                )
-                .child(
-                    div()
-                        .id("hw-displays-hide")
-                        .px_1()
-                        .rounded(px(3.0))
-                        .cursor(CursorStyle::Arrow)
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .hover(|s| s.bg(rgb(theme::BG_HOVER)).text_color(rgb(theme::TEXT_PRIMARY)))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.show_displays = false;
-                            cx.notify();
-                        }))
-                        .child("×"),
-                ),
-        );
-
-    if active_mods.seven_seg {
-        stack = stack.child(render_seven_seg_module(seven_seg_val));
-    }
-
-    if active_mods.pixel_screen {
-        stack = stack.child(render_pixel_screen_module(pixel_fb, ui_state, cx));
-    }
-
-    if active_mods.serial_crt {
-        stack = stack.child(render_serial_crt_module(&serial_crt, cursor_visible, cx));
-    }
-
-    Some(stack.into_any_element())
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,13 +1058,12 @@ mod tests {
                 "7-segment mask mismatch for hex digit 0x{nibble:X}"
             );
         }
-        // Upper bits are masked safely
         assert_eq!(seven_seg_bitmask(0xFF), seven_seg_bitmask(0x0F));
     }
 
     #[::core::prelude::v1::test]
-    fn progressive_disclosure_hides_on_early_levels_and_routes_by_tier() {
-        // Level 1.01..1.05 stay completely clean (zero peripherals)
+    fn tier_routing_activates_peripherals_without_hiding_early_levels() {
+        // Early levels no longer suppress active peripherals.
         for early in ["1.01", "1.02", "1.03", "1.04", "1.05"] {
             let mods = determine_active_modules(
                 false,
@@ -1039,12 +1074,12 @@ mod tests {
                 false,
                 ProtocolKind::Uart,
                 true,
-                true,
-                true,
+                false,
+                false,
             );
             assert!(
-                !mods.any(),
-                "Early level {early} must hide hardware peripherals"
+                mods.seven_seg,
+                "Early level {early} should not hide active peripheral state"
             );
         }
 
@@ -1115,12 +1150,10 @@ mod tests {
             format_crt_lines("AB\nHELLO", 26, 4),
             vec!["AB", "HELLO"]
         );
-        // Wraps long lines and scrolls to latest max_rows
         assert_eq!(
             format_crt_lines("1234567890", 4, 2),
             vec!["5678", "90"]
         );
-        // Strips CR and sanitizes non-printable control chars
         assert_eq!(format_crt_lines("HI\r\n\x07OK", 16, 4), vec!["HI", ".OK"]);
 
         assert_eq!(format_crt_byte_count(0), "0 B");
@@ -1130,10 +1163,10 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn oled_demo_frames_render_visible_pixels() {
-        let mut fb = [theme::BG_RECESSED; 256];
+        let mut fb = [theme::STEEL_900; 256];
         for step in [0u8, 4, 8] {
             render_oled_demo_frame(&mut fb, step);
-            let lit = fb.iter().filter(|&&c| c != theme::BG_RECESSED).count();
+            let lit = fb.iter().filter(|&&c| is_pixel_lit(c)).count();
             assert!(lit > 0, "demo step {step} should illuminate OLED pixels");
         }
     }

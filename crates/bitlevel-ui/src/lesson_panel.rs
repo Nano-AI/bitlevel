@@ -1,16 +1,35 @@
-//! Guided Concept Lesson Drawer, Structured Markdown Renderer (headings, truth tables,
-//! bullet lists, code blocks), 4-Tier Progressive Hint Accordion, and Live Verification Matrix.
+//! Guided Concept Lesson Drawer, Structured Markdown Renderer, 4-Tier Progressive Hint
+//! Accordion, and Live Verification Matrix.
 //!
-//! Styled per GPUI Kit Design Guides: flat surface hierarchy separated by 1px hairlines
-//! (avoiding cards nested inside cards), clear primary commit CTA, native arrow cursors,
-//! and calm sentence-case microcopy.
+//! Restyled in the Solder-Mask Flight Bench material system: zero circular dots, bundled
+//! Barlow Condensed headings, JetBrains Mono telemetry, and steel plate controls.
 
 use crate::app::BitLevelApp;
+use crate::materials::{self, Elevation, PlateKind};
 use crate::theme;
 use bitlevel_core::{HintEntry, HintTier, LevelTrack, Medal, VerificationReport};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+fn mono_chip(label: impl Into<SharedString>, fg_col: Rgba, border_col: Rgba) -> Div {
+    div()
+        .h_flex()
+        .items_center()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px_2()
+        .py_0p5()
+        .rounded(px(2.0))
+        .bg(rgb(theme::STEEL_900))
+        .border_1()
+        .border_color(border_col)
+        .font_family(theme::FONT_MONO)
+        .text_size(px(theme::T11))
+        .font_weight(FontWeight::BOLD)
+        .text_color(fg_col)
+        .child(label.into())
+}
 
 /// Render the left-docked Guided Lesson, 4-Tier Progressive Hints, and Verification Results panel.
 pub fn render(
@@ -36,42 +55,42 @@ pub fn render(
         .gap_4();
 
     // -----------------------------------------------------------------------
-    // 1. Level Header & Target Medal Thresholds (flat surface, no nested card)
+    // 1. Level Header & Target Medal Thresholds
     // -----------------------------------------------------------------------
     let mut par_chips: Vec<Div> = Vec::new();
     if let Some(g) = spec.medals.par_gates {
-        par_chips.push(theme::icon_pill(
-            format!("Par ≤ {g} gates"),
-            theme::BG_SURFACE,
-            theme::TEXT_SECONDARY,
+        par_chips.push(mono_chip(
+            format!("PAR <= {g} GATES"),
+            rgb(theme::INK_2),
+            rgb(theme::STEEL_500),
         ));
     }
     if let Some(c) = spec.medals.par_cells {
-        par_chips.push(theme::icon_pill(
-            format!("Par ≤ {c} cells"),
-            theme::BG_SURFACE,
-            theme::TEXT_SECONDARY,
+        par_chips.push(mono_chip(
+            format!("PAR <= {c} CELLS"),
+            rgb(theme::INK_2),
+            rgb(theme::STEEL_500),
         ));
     }
     if let Some(d) = spec.medals.par_delay {
-        par_chips.push(theme::icon_pill(
-            format!("Delay ≤ {d}"),
-            theme::BG_SURFACE,
-            theme::TEXT_SECONDARY,
+        par_chips.push(mono_chip(
+            format!("DELAY <= {d}"),
+            rgb(theme::INK_2),
+            rgb(theme::STEEL_500),
         ));
     }
     if let Some(cy) = spec.medals.par_cycles {
-        par_chips.push(theme::icon_pill(
-            format!("Cycles ≤ {cy}"),
-            theme::BG_SURFACE,
-            theme::TEXT_SECONDARY,
+        par_chips.push(mono_chip(
+            format!("CYCLES <= {cy}"),
+            rgb(theme::INK_2),
+            rgb(theme::STEEL_500),
         ));
     }
     if let Some(max_c) = spec.medals.max_cells {
-        par_chips.push(theme::icon_pill(
-            format!("Max {max_c} cells"),
-            theme::BG_SURFACE,
-            theme::MEDAL_SILICON,
+        par_chips.push(mono_chip(
+            format!("MAX {max_c} CELLS"),
+            rgb(theme::MEDAL_SILICON),
+            rgb(theme::STEEL_500),
         ));
     }
 
@@ -81,26 +100,27 @@ pub fn render(
             .gap_2()
             .pb_3()
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
+            .border_color(rgb(theme::STEEL_500))
             .child(
                 div()
                     .h_flex()
                     .flex_wrap()
                     .items_center()
                     .gap_1p5()
-                    .child(theme::badge(
-                        format!("Tier {} • {}", spec.tier as u8, spec.id),
+                    .child(mono_chip(
+                        format!("TIER {} · {}", spec.tier as u8, spec.id),
+                        tier_accent,
                         tier_accent,
                     ))
-                    .child(theme::icon_pill(
+                    .child(mono_chip(
                         track_label(spec.track),
-                        theme::BG_SURFACE,
-                        theme::TEXT_SECONDARY,
+                        rgb(theme::INK_2),
+                        rgb(theme::STEEL_500),
                     ))
-                    .child(theme::icon_pill(
+                    .child(mono_chip(
                         format!("+{} XP", spec.xp_reward),
-                        theme::BG_SURFACE,
-                        theme::ACCENT_PRIMARY,
+                        rgb(theme::AMBER),
+                        rgb(theme::STEEL_500),
                     )),
             )
             .child(
@@ -109,15 +129,16 @@ pub fn render(
                     .gap_0p5()
                     .child(
                         div()
-                            .text_base()
+                            .font_family(theme::FONT_DISPLAY)
+                            .text_size(px(theme::T20))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .text_color(rgb(theme::INK))
                             .child(spec.title.clone()),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .text_size(px(theme::T13))
+                            .text_color(rgb(theme::INK_2))
                             .child(spec.subtitle.clone()),
                     ),
             )
@@ -131,10 +152,13 @@ pub fn render(
                             div()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(theme::BG_SURFACE))
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .rounded(px(2.0))
+                                .bg(rgb(theme::STEEL_900))
+                                .border_1()
+                                .border_color(rgb(theme::STEEL_600))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::T11))
+                                .text_color(rgb(theme::INK_3))
                                 .child(c.clone())
                         })),
                 )
@@ -149,21 +173,39 @@ pub fn render(
                     .gap_2()
                     .pt_1()
                     .child(
-                        theme::action_btn("lesson-verify-btn", "Verify & submit", Some(theme::SUCCESS))
-                            .flex_1()
-                            .h_8()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(theme::kbd_cap("⌘⏎", true))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.run_verify(window, cx);
-                            })),
+                        materials::plate_button(
+                            "lesson-verify-btn",
+                            "TEST CIRCUIT",
+                            PlateKind::Primary,
+                            false,
+                        )
+                        .flex_1()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_1()
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .bg(theme::rgba_hex(theme::STEEL_950, 0.25))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::T11))
+                                .text_color(rgb(theme::STEEL_950))
+                                .child("⌘⏎"),
+                        )
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.run_verify(window, cx);
+                        })),
                     )
                     .child(
-                        theme::action_btn("lesson-reset-starter", "Reset starter", None)
-                            .h_8()
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.reset_current_level_starter(window, cx);
-                            })),
+                        materials::plate_button(
+                            "lesson-reset-starter",
+                            "RESET STARTER",
+                            PlateKind::Secondary,
+                            false,
+                        )
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.reset_current_level_starter(window, cx);
+                        })),
                     ),
             ),
     );
@@ -184,14 +226,8 @@ pub fn render(
             .gap_2()
             .pb_3()
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("CONCEPT BRIEFING"),
-            )
+            .border_color(rgb(theme::STEEL_500))
+            .child(materials::engraved("CONCEPT BRIEFING", theme::T11))
             .child(render_structured_markdown(&spec.lesson_markdown)),
     );
 
@@ -200,31 +236,33 @@ pub fn render(
     // -----------------------------------------------------------------------
     content = content.child(render_hint_accordion(&spec.hints, revealed, cx));
 
-    div()
+    materials::panel(Elevation::Raised)
         .v_flex()
         .size_full()
-        .bg(rgb(theme::BG_PANEL))
+        .rounded(px(0.0))
+        .border_0()
         .border_r_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .border_color(rgb(theme::STEEL_500))
         .child(
-            theme::section_header("Lesson & hints").child(
-                div()
-                    .id("lesson-collapse-btn")
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .hover(|s| {
-                        s.bg(rgb(theme::BG_HOVER))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                    })
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.show_lesson_drawer = false;
-                        cx.notify();
-                    }))
-                    .child("×"),
-            ),
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .h(px(36.0))
+                .px_3()
+                .bg(rgb(theme::STEEL_800))
+                .border_b_1()
+                .border_color(rgb(theme::STEEL_500))
+                .child(materials::engraved("LESSON AND HINTS", theme::T13))
+                .child(
+                    materials::plate_button("lesson-collapse-btn", "×", PlateKind::Ghost, false)
+                        .h(px(24.0))
+                        .px_2()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.show_lesson_drawer = false;
+                            cx.notify();
+                        })),
+                ),
         )
         .child(content)
         .into_any_element()
@@ -244,13 +282,24 @@ fn render_sandbox_guide(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Any
             )
         });
 
-    div()
+    materials::panel(Elevation::Raised)
         .v_flex()
         .size_full()
-        .bg(rgb(theme::BG_PANEL))
+        .rounded(px(0.0))
+        .border_0()
         .border_r_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .child(theme::section_header("Sandbox"))
+        .border_color(rgb(theme::STEEL_500))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .h(px(36.0))
+                .px_3()
+                .bg(rgb(theme::STEEL_800))
+                .border_b_1()
+                .border_color(rgb(theme::STEEL_500))
+                .child(materials::engraved("SANDBOX", theme::T13)),
+        )
         .child(
             div()
                 .v_flex()
@@ -262,24 +311,30 @@ fn render_sandbox_guide(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Any
                         .gap_1()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(theme::FONT_DISPLAY)
+                                .text_size(px(theme::T20))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::INK))
                                 .child(title),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .text_size(px(theme::T13))
+                                .text_color(rgb(theme::INK_2))
                                 .child(desc),
                         ),
                 )
                 .child(
-                    theme::action_btn("sandbox-back-tree", "Back to campaign", None).on_click(
-                        cx.listener(|app, _, _, cx| {
-                            app.controller.screen = crate::controller::AppScreen::TechTree;
-                            cx.notify();
-                        }),
-                    ),
+                    materials::plate_button(
+                        "sandbox-back-tree",
+                        "BACK TO CAMPAIGN",
+                        PlateKind::Secondary,
+                        false,
+                    )
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.controller.screen = crate::controller::AppScreen::TechTree;
+                        cx.notify();
+                    })),
                 ),
         )
         .into_any_element()
@@ -292,20 +347,23 @@ fn render_verification_card(
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
     let accent = if report.passed {
-        rgb(theme::SUCCESS)
+        rgb(theme::SIG_ONE)
     } else {
-        rgb(theme::DANGER)
+        rgb(theme::SIG_X)
     };
     let headline = if report.passed {
-        format!("Passed ({}/{})", report.passed_tests, report.total_tests)
+        format!("PASSED ({}/{})", report.passed_tests, report.total_tests)
     } else {
         format!(
-            "Failed ({}/{} passed)",
+            "FAILED ({}/{} PASSED)",
             report.passed_tests, report.total_tests
         )
     };
 
-    let mut box_el = theme::card()
+    let mut box_el = materials::panel(Elevation::Flush)
+        .v_flex()
+        .gap_2()
+        .p_3()
         .border_color(accent)
         .child(
             div()
@@ -315,17 +373,26 @@ fn render_verification_card(
                 .gap_2()
                 .child(
                     div()
-                        .text_sm()
+                        .font_family(theme::FONT_DISPLAY)
+                        .text_size(px(theme::T15))
                         .font_weight(FontWeight::BOLD)
                         .text_color(accent)
                         .child(headline),
                 )
                 .when(report.passed && has_next, |row| {
                     row.child(
-                        theme::action_btn("verify-next-lvl", "Next level →", Some(theme::SUCCESS))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.navigate_next_level(window, cx);
-                            })),
+                        materials::plate_button(
+                            "verify-next-lvl",
+                            "NEXT MISSION",
+                            PlateKind::Primary,
+                            false,
+                        )
+                        .h(px(28.0))
+                        .px_2p5()
+                        .text_size(px(theme::T11))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.navigate_next_level(window, cx);
+                        })),
                     )
                 }),
         );
@@ -336,16 +403,14 @@ fn render_verification_card(
                 .h_flex()
                 .flex_wrap()
                 .gap_1()
-                .children(
-                    report
-                        .earned_medals
-                        .iter()
-                        .map(|m| theme::badge(medal_label(*m), theme::medal_color(*m))),
-                )
-                .child(theme::icon_pill(
+                .children(report.earned_medals.iter().map(|m| {
+                    let c = theme::medal_color(*m);
+                    mono_chip(medal_label(*m), c, c)
+                }))
+                .child(mono_chip(
                     format!("+{xp_reward} XP"),
-                    theme::BG_SURFACE,
-                    theme::ACCENT_PRIMARY,
+                    rgb(theme::AMBER),
+                    rgb(theme::STEEL_500),
                 )),
         );
     }
@@ -356,26 +421,22 @@ fn render_verification_card(
             .h_flex()
             .flex_wrap()
             .gap_2()
-            .font_family("Menlo")
-            .text_xs()
-            .text_color(rgb(theme::TEXT_SECONDARY))
-            .child(format!("Gates {}", m.gate_count))
-            .child(format!("Delay {}", m.propagation_delay))
+            .font_family(theme::FONT_MONO)
+            .text_size(px(theme::T11))
+            .text_color(rgb(theme::INK_2))
+            .child(format!("GATES {}", m.gate_count))
+            .child(format!("DELAY {}", m.propagation_delay))
             .child(format!(
-                "Cells {} ({:.1}%)",
+                "CELLS {} ({:.1}%)",
                 m.standard_cells,
                 m.budget_percent()
             ))
-            .child(format!("Cycles {}", report.total_cycles)),
+            .child(format!("CYCLES {}", report.total_cycles)),
     );
 
     if !report.results.is_empty() {
-        let mut table = div()
+        let mut table = materials::well()
             .v_flex()
-            .rounded_sm()
-            .bg(rgb(theme::BG_VOID))
-            .border_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
             .overflow_hidden()
             .child(
                 div()
@@ -383,21 +444,22 @@ fn render_verification_card(
                     .justify_between()
                     .px_2()
                     .py_1()
-                    .bg(rgb(theme::BG_TOOLBAR))
+                    .bg(rgb(theme::STEEL_800))
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Vector")
-                    .child("Expected / actual"),
+                    .border_color(rgb(theme::STEEL_500))
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(theme::T11))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme::INK_3))
+                    .child("VECTOR")
+                    .child("EXPECTED / ACTUAL"),
             );
 
         for res in report.results.iter().take(12) {
             let status_col = if res.passed {
-                rgb(theme::SUCCESS)
+                rgb(theme::SIG_ONE)
             } else {
-                rgb(theme::DANGER)
+                rgb(theme::SIG_X)
             };
             let icon = if res.passed { "✓" } else { "✗" };
             let exp_act = match (&res.expected, &res.actual) {
@@ -413,7 +475,7 @@ fn render_verification_card(
                     .px_2()
                     .py_1()
                     .border_b_1()
-                    .border_color(rgb(theme::BG_SURFACE))
+                    .border_color(rgb(theme::STEEL_700))
                     .child(
                         div()
                             .h_flex()
@@ -427,27 +489,27 @@ fn render_verification_card(
                                     .gap_1p5()
                                     .child(
                                         div()
-                                            .font_family("Menlo")
-                                            .text_xs()
+                                            .font_family(theme::FONT_MONO)
+                                            .text_size(px(theme::T11))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(status_col)
                                             .child(icon),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .text_size(px(theme::T13))
+                                            .text_color(rgb(theme::INK))
                                             .child(res.name.clone()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .font_family("Menlo")
-                                    .text_xs()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(theme::T11))
                                     .text_color(if res.passed {
-                                        rgb(theme::TEXT_MUTED)
+                                        rgb(theme::INK_3)
                                     } else {
-                                        rgb(theme::WARNING)
+                                        rgb(theme::AMBER)
                                     })
                                     .child(exp_act),
                             ),
@@ -455,8 +517,8 @@ fn render_verification_card(
                     .when(!res.passed, |row| {
                         row.child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .text_size(px(theme::T13))
+                                .text_color(rgb(theme::INK_2))
                                 .child(res.detail.clone()),
                         )
                     }),
@@ -468,8 +530,9 @@ fn render_verification_card(
                 div()
                     .px_2()
                     .py_1()
-                    .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::INK_3))
                     .child(format!("… +{} more test vectors", report.results.len() - 12)),
             );
         }
@@ -500,22 +563,24 @@ fn render_hint_accordion(
                 .h_flex()
                 .justify_between()
                 .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(format!("HINTS ({revealed}/4)")),
-                )
+                .child(materials::engraved(format!("HINTS ({revealed}/4)"), theme::T11))
                 .when(revealed < 4, |row| {
                     row.child(
-                        theme::action_btn("hint-reveal-next", "Reveal next hint", None)
-                            .border_color(rgb(theme::WARNING))
-                            .text_color(rgb(theme::WARNING))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.controller.reveal_next_hint();
-                                cx.notify();
-                            })),
+                        materials::plate_button(
+                            "hint-reveal-next",
+                            "REVEAL NEXT HINT",
+                            PlateKind::Secondary,
+                            false,
+                        )
+                        .h(px(26.0))
+                        .px_2()
+                        .border_color(rgb(theme::AMBER))
+                        .text_size(px(theme::T11))
+                        .text_color(rgb(theme::AMBER))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.controller.reveal_next_hint();
+                            cx.notify();
+                        })),
                     )
                 }),
         );
@@ -526,17 +591,14 @@ fn render_hint_accordion(
         let entry = hints.iter().find(|h| h.tier == tier);
         let row_id: SharedString = format!("hint-tier-{step_num}").into();
 
-        let mut item = div()
+        let mut item = materials::well()
             .v_flex()
             .gap_1p5()
             .p_2p5()
-            .rounded_sm()
-            .bg(rgb(theme::BG_SURFACE))
-            .border_1()
             .border_color(if is_open {
-                rgb(theme::BORDER_DEFAULT)
+                rgb(theme::AMBER)
             } else {
-                rgb(theme::BORDER_SUBTLE)
+                rgb(theme::STEEL_600)
             })
             .child(
                 div()
@@ -544,6 +606,7 @@ fn render_hint_accordion(
                     .h_flex()
                     .justify_between()
                     .items_center()
+                    .cursor(CursorStyle::Arrow)
                     .on_click(cx.listener(move |app, _, _, cx| {
                         if app.controller.revealed_hints < step_num {
                             app.controller.revealed_hints = step_num;
@@ -554,20 +617,22 @@ fn render_hint_accordion(
                     }))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(theme::FONT_DISPLAY)
+                            .text_size(px(theme::T15))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(if is_open {
-                                rgb(theme::TEXT_PRIMARY)
+                                rgb(theme::INK)
                             } else {
-                                rgb(theme::TEXT_SECONDARY)
+                                rgb(theme::INK_2)
                             })
                             .child(label),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(if is_open { "▾" } else { "Reveal ▸" }),
+                            .font_family(theme::FONT_MONO)
+                            .text_size(px(theme::T11))
+                            .text_color(rgb(theme::INK_3))
+                            .child(if is_open { "▾" } else { "REVEAL ▸" }),
                     ),
             );
 
@@ -575,9 +640,10 @@ fn render_hint_accordion(
             item = item
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::ACCENT_PRIMARY))
+                        .font_family(theme::FONT_DISPLAY)
+                        .text_size(px(theme::T15))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::AMBER))
                         .child(h.title.clone()),
                 )
                 .child(render_structured_markdown(&h.markdown));
@@ -598,15 +664,23 @@ fn render_hint_accordion(
             .pt_1()
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_size(px(theme::T13))
+                    .text_color(rgb(theme::INK_3))
                     .child("Need a working example?"),
             )
             .child(
-                theme::action_btn("apply-ref-solution", "Apply reference solution", None)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.apply_reference_solution(window, cx);
-                    })),
+                materials::plate_button(
+                    "apply-ref-solution",
+                    "APPLY REFERENCE",
+                    PlateKind::Secondary,
+                    false,
+                )
+                .h(px(28.0))
+                .px_2p5()
+                .text_size(px(theme::T11))
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.apply_reference_solution(window, cx);
+                })),
             ),
     );
 
@@ -660,9 +734,10 @@ fn render_structured_markdown(markdown: &str) -> Div {
         if let Some(h1) = trimmed.strip_prefix("# ") {
             out = out.child(
                 div()
-                    .text_sm()
+                    .font_family(theme::FONT_DISPLAY)
+                    .text_size(px(theme::T20))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .text_color(rgb(theme::INK))
                     .pt_1()
                     .child(strip_inline_markers(h1)),
             );
@@ -672,9 +747,10 @@ fn render_structured_markdown(markdown: &str) -> Div {
         if let Some(h2) = trimmed.strip_prefix("## ") {
             out = out.child(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::ACCENT_PRIMARY))
+                    .font_family(theme::FONT_DISPLAY)
+                    .text_size(px(theme::T15))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme::AMBER))
                     .pt_1()
                     .child(strip_inline_markers(h2)),
             );
@@ -684,9 +760,10 @@ fn render_structured_markdown(markdown: &str) -> Div {
         if let Some(h3) = trimmed.strip_prefix("### ") {
             out = out.child(
                 div()
-                    .text_xs()
+                    .font_family(theme::FONT_DISPLAY)
+                    .text_size(px(theme::T15))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .text_color(rgb(theme::INK))
                     .child(strip_inline_markers(h3)),
             );
             i += 1;
@@ -705,15 +782,15 @@ fn render_structured_markdown(markdown: &str) -> Div {
                     .pl_1()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(theme::ACCENT_PRIMARY))
-                            .child("•"),
+                            .text_size(px(theme::T13))
+                            .text_color(rgb(theme::AMBER))
+                            .child("▸"),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .text_size(px(theme::T13))
+                            .text_color(rgb(theme::INK_2))
                             .child(strip_inline_markers(item)),
                     ),
             );
@@ -741,8 +818,8 @@ fn render_structured_markdown(markdown: &str) -> Div {
         let joined = para.join(" ");
         out = out.child(
             div()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_SECONDARY))
+                .text_size(px(theme::T13))
+                .text_color(rgb(theme::INK_2))
                 .child(strip_inline_markers(&joined)),
         );
     }
@@ -751,30 +828,24 @@ fn render_structured_markdown(markdown: &str) -> Div {
 }
 
 fn render_code_block(code: &str) -> Div {
-    div()
+    materials::well()
         .v_flex()
         .gap_0p5()
         .p_2()
-        .rounded_sm()
-        .bg(rgb(theme::BG_VOID))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .bg(rgb(theme::STEEL_950))
         .children(code.lines().map(|line| {
             div()
-                .text_xs()
-                .font_family("Menlo")
+                .font_family(theme::FONT_MONO)
+                .text_size(px(theme::T11))
                 .text_color(rgb(theme::SIG_BUS))
                 .child(line.to_string())
         }))
 }
 
 fn render_markdown_table(rows: &[&str]) -> Div {
-    let mut table = div()
+    let mut table = materials::well()
         .v_flex()
-        .rounded_sm()
-        .bg(rgb(theme::BG_VOID))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .bg(rgb(theme::STEEL_950))
         .overflow_hidden();
 
     let mut logical_row = 0usize;
@@ -801,26 +872,26 @@ fn render_markdown_table(rows: &[&str]) -> Div {
                 .px_2()
                 .py_1()
                 .bg(if is_header {
-                    rgb(theme::BG_TOOLBAR)
+                    rgb(theme::STEEL_800)
                 } else {
-                    rgb(theme::BG_VOID)
+                    rgb(theme::STEEL_950)
                 })
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(theme::STEEL_600))
                 .children(cells.into_iter().map(|cell| {
                     div()
                         .flex_1()
-                        .text_xs()
-                        .font_family("Menlo")
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(theme::T11))
                         .font_weight(if is_header {
                             FontWeight::BOLD
                         } else {
                             FontWeight::NORMAL
                         })
                         .text_color(if is_header {
-                            rgb(theme::ACCENT_PRIMARY)
+                            rgb(theme::AMBER)
                         } else {
-                            rgb(theme::TEXT_PRIMARY)
+                            rgb(theme::INK)
                         })
                         .child(cell)
                 })),
@@ -836,18 +907,18 @@ fn strip_inline_markers(text: &str) -> String {
 
 fn track_label(track: LevelTrack) -> &'static str {
     match track {
-        LevelTrack::CoreSpine => "Core spine",
-        LevelTrack::SideQuest => "Side-quest",
-        LevelTrack::PlacementTrial => "Fast-track trial",
-        LevelTrack::StretchBoss => "Stretch boss",
+        LevelTrack::CoreSpine => "CORE SPINE",
+        LevelTrack::SideQuest => "SIDE-QUEST",
+        LevelTrack::PlacementTrial => "FAST-TRACK TRIAL",
+        LevelTrack::StretchBoss => "STRETCH BOSS",
     }
 }
 
 fn medal_label(medal: Medal) -> &'static str {
     match medal {
-        Medal::Cleared => "Bronze: Cleared",
-        Medal::EfficiencyStar => "Silver: Area par",
-        Medal::SpeedStar => "Gold: Speed par",
-        Medal::ArchitectCrown => "Silicon: Crown",
+        Medal::Cleared => "BRONZE: CLEARED",
+        Medal::EfficiencyStar => "SILVER: AREA PAR",
+        Medal::SpeedStar => "GOLD: SPEED PAR",
+        Medal::ArchitectCrown => "SILICON: CROWN",
     }
 }
