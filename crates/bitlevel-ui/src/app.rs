@@ -1,17 +1,18 @@
-//! Root GPUI application view (`BitLevelApp`) implementing BitLevel's 85%+ canvas-first minimal
-//! shell: ONE 38px unified top HUD bar, progressive pop-out overlays (`Map`, `Guide`, `Waveform`,
-//! `AsicDie`, `Inspector`), seamless Split/Float/Full Code Editor (`Cmd+B`), unobtrusive visual
-//! micro-coachmark, celebratory Victory Hardware Stamp, and live hardware peripherals.
+//! Root GPUI application view (`BitLevelApp`) implementing BitLevel's Solder-Mask Flight Bench:
+//! 72px avionics Mission Bar, 56px+240px KSP-style Parts Bay (responsive flyout < 1180px),
+//! 40px Bench-Mode Selector (`BUILD` / `VERILOG -> HARDWARE` / `FIRMWARE`), live PCB Canvas +
+//! resizable Code Editor, 300px Machine Bay (248px < 1320px), docked 120px Test Panel, and
+//! floating overlays (`Payoff`, `Brief`, `Map`, `Waveform`, `AsicDie`, `Inspector`, status toast).
 
 use crate::asic_floorplan;
 use crate::campaign_map;
 use crate::coachmarks;
 use crate::code_editor;
 use crate::contraptions;
-use crate::controller::{AppScreen, EditorTab, GameController};
+use crate::controller::{AppScreen, BenchMode, EditorTab, GameController};
 use crate::external_editor::ExternalEditorBridge;
-use crate::hardware_displays;
 use crate::inspector_panel;
+use crate::materials::{self, Elevation, PlateKind};
 use crate::mission_bar;
 use crate::parts_bay::{self, PartCategory};
 use crate::payoff;
@@ -22,9 +23,9 @@ use crate::truth_table_strip;
 use crate::vim_editor::VimState;
 use crate::waveform_view;
 use bitlevel_core::{LevelId, LevelMode, SchematicNodeKind, TierId};
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::input::EditorState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
@@ -36,6 +37,9 @@ gpui_kit::actions!(
         ViewCampaignTree,
         ViewWorkbench,
         ViewAsicDie,
+        SelectModeBuild,
+        SelectModeVerilogHw,
+        SelectModeFirmware,
         ToggleCodeSplit,
         ToggleWaveform,
         ToggleGuide,
@@ -50,9 +54,9 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-enter", VerifyLevel, Some("BitLevelApp")),
         KeyBinding::new("ctrl-enter", VerifyLevel, Some("BitLevelApp")),
         KeyBinding::new("cmd-m", ViewCampaignTree, Some("BitLevelApp")),
-        KeyBinding::new("cmd-1", ViewCampaignTree, Some("BitLevelApp")),
-        KeyBinding::new("cmd-2", ViewWorkbench, Some("BitLevelApp")),
-        KeyBinding::new("cmd-3", ViewAsicDie, Some("BitLevelApp")),
+        KeyBinding::new("cmd-1", SelectModeBuild, Some("BitLevelApp")),
+        KeyBinding::new("cmd-2", SelectModeVerilogHw, Some("BitLevelApp")),
+        KeyBinding::new("cmd-3", SelectModeFirmware, Some("BitLevelApp")),
         KeyBinding::new("cmd-b", ToggleCodeSplit, Some("BitLevelApp")),
         KeyBinding::new("cmd-k", ToggleCodeSplit, Some("BitLevelApp")),
         KeyBinding::new("cmd-w", ToggleWaveform, Some("BitLevelApp")),
@@ -267,8 +271,8 @@ impl BitLevelApp {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        // Background task: polls external editor saves (250ms) and advances live signal pulse phase
-        // ONLY when active signals are flowing on the board.
+        // Background task: polls external editor saves (240ms) and debounced Verilog compiles.
+        // Idle boards never call `cx.notify()` so static circuits consume zero animation frames.
         cx.spawn_in(window, async move |this, cx| {
             let mut tick_count: u64 = 0;
             loop {
@@ -284,14 +288,6 @@ impl BitLevelApp {
                                 app.poll_external_editor(window, cx);
                             }
                             if app.controller.poll_debounced_compile() {
-                                cx.notify();
-                            }
-                            if app.controller.screen != AppScreen::TechTree
-                                && app.active_popout.is_none()
-                                && app.controller.has_active_signals()
-                            {
-                                app.controller.advance_pulse();
-                                app.pulse_phase = (app.pulse_phase + 0.035) % 1.0;
                                 cx.notify();
                             }
                         })
@@ -435,6 +431,62 @@ impl BitLevelApp {
         cx.notify();
     }
 
+    /// Toggle the mission brief sheet (`BRIEF` button and `?` shortcut).
+    pub fn toggle_brief(&mut self, cx: &mut Context<Self>) {
+        self.brief_open = !self.brief_open;
+        if self.brief_open {
+            self.active_popout = None;
+        }
+        cx.notify();
+    }
+
+    /// Switch bench position (`BUILD` / `VERILOG -> HARDWARE` / `FIRMWARE`), respecting lock rules.
+    pub fn switch_bench_mode(
+        &mut self,
+        mode: BenchMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, Some(reason))) = self
+            .controller
+            .allowed_bench_modes()
+            .into_iter()
+            .find(|(m, _)| *m == mode)
+        {
+            self.set_status(reason, true, cx);
+            return;
+        }
+
+        self.pull_active_editor_into_controller(cx);
+        self.controller.set_bench_mode(mode);
+        self.checks_cache = None;
+
+        match mode {
+            BenchMode::Build => {
+                self.code_layout = CodeSplitMode::Hidden;
+                self.center_view_mode = CenterViewMode::Schematic;
+                if self.parts_category == PartCategory::Snippets {
+                    self.parts_category = PartCategory::Gates;
+                }
+                self.parts_bay_open = true;
+            }
+            BenchMode::VerilogHw => {
+                self.code_layout = CodeSplitMode::Split;
+                self.center_view_mode = CenterViewMode::SplitSchematicCode;
+                self.parts_category = PartCategory::Snippets;
+                self.parts_bay_open = false;
+            }
+            BenchMode::Firmware => {
+                self.code_layout = CodeSplitMode::Split;
+                self.center_view_mode = CenterViewMode::Code;
+                self.parts_bay_open = false;
+            }
+        }
+
+        self.sync_editors_from_controller(window, cx);
+        cx.notify();
+    }
+
     /// Toggle Split-Screen Code Editor (`Hidden <-> Split`, or close from `Float`/`Full`).
     pub fn toggle_code_split(&mut self, cx: &mut Context<Self>) {
         self.pull_active_editor_into_controller(cx);
@@ -453,17 +505,21 @@ impl BitLevelApp {
             }
         }
         self.controller.sync_and_simulate();
+        self.checks_cache = None;
         cx.notify();
     }
 
-    /// Select a campaign level, reset pop-outs cleanly, adapt code split to level mode, and refresh editors.
+    /// Select a campaign level, reset overlays cleanly, adapt layout to level mode, and refresh editors.
     pub fn select_level(&mut self, id: LevelId, window: &mut Window, cx: &mut Context<Self>) {
         let is_tier6 = id.0.starts_with("6.") || id.0 == "T6-SKIP";
         self.controller.select_level(id);
         self.active_popout = None;
+        self.brief_open = false;
         self.dock_drag = None;
         self.coachmark_dismissed = false;
         self.show_victory_stamp = false;
+        self.payoff = None;
+        self.checks_cache = None;
         self.show_asic_floorplan = is_tier6;
 
         let mode = self
@@ -473,6 +529,12 @@ impl BitLevelApp {
             .unwrap_or(LevelMode::Schematic);
         self.code_layout = default_code_layout_for_mode(mode);
         self.center_view_mode = default_center_mode(mode);
+        if self.controller.bench_mode == BenchMode::VerilogHw {
+            self.parts_category = PartCategory::Snippets;
+            self.parts_bay_open = false;
+        } else if self.parts_category == PartCategory::Snippets {
+            self.parts_category = PartCategory::Gates;
+        }
 
         self.sync_editors_from_controller(window, cx);
         self.vim_state.reset_to_normal();
@@ -482,11 +544,19 @@ impl BitLevelApp {
     }
 
     /// Open a sandbox preset and refresh all embedded editors.
-    pub fn select_sandbox(&mut self, preset_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn select_sandbox(
+        &mut self,
+        preset_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.controller.select_sandbox(preset_idx);
         self.active_popout = None;
+        self.brief_open = false;
         self.dock_drag = None;
         self.show_victory_stamp = false;
+        self.payoff = None;
+        self.checks_cache = None;
         self.show_asic_floorplan = preset_idx == 2;
         self.code_layout = CodeSplitMode::Split;
         self.center_view_mode = match preset_idx {
@@ -511,10 +581,7 @@ impl BitLevelApp {
             .catalog
             .iter()
             .position(|l| l.id == self.controller.active_level_id)?;
-        self.controller
-            .catalog
-            .get(idx + 1)
-            .map(|l| l.id.clone())
+        self.controller.catalog.get(idx + 1).map(|l| l.id.clone())
     }
 
     /// Return the previous campaign level ID in catalog order, if any.
@@ -527,10 +594,7 @@ impl BitLevelApp {
         if idx == 0 {
             None
         } else {
-            self.controller
-                .catalog
-                .get(idx - 1)
-                .map(|l| l.id.clone())
+            self.controller.catalog.get(idx - 1).map(|l| l.id.clone())
         }
     }
 
@@ -564,6 +628,8 @@ impl BitLevelApp {
         self.controller.load_starter_for_level();
         self.controller.last_verification = None;
         self.show_victory_stamp = false;
+        self.payoff = None;
+        self.checks_cache = None;
         self.controller.sync_and_simulate();
         self.sync_editors_from_controller(window, cx);
         self.set_status("Workspace reset to starter template.", false, cx);
@@ -572,27 +638,29 @@ impl BitLevelApp {
     /// Apply the level's worked reference skeleton/solution so learners can inspect working code.
     pub fn apply_reference_solution(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.controller.load_reference_solution();
+        self.checks_cache = None;
         if self.controller.active_tab.is_code_tab() && self.code_layout == CodeSplitMode::Hidden {
             self.code_layout = CodeSplitMode::Split;
             self.center_view_mode = CenterViewMode::SplitSchematicCode;
         }
         self.sync_editors_from_controller(window, cx);
         self.set_status(
-            "Reference solution loaded. Inspect or press Verify (⌘⏎).",
+            "Reference solution loaded. Press Test Circuit (⌘⏎).",
             false,
             cx,
         );
     }
 
-    /// Pull code edits, execute full verification on the active level, and surface Victory Stamp or status.
+    /// Pull code edits, execute full verification on the active level, and run payoff or status toast.
     pub fn run_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pull_active_editor_into_controller(cx);
         let report = self.controller.verify_current_level();
+        self.checks_cache = None;
         payoff::on_verify_result(self, &report, window, cx);
         if !report.passed {
             self.set_status(
                 format!(
-                    "Failed ({}/{} passed) — click a red column in the Truth Table to inspect.",
+                    "{} of {} checks pass. Red columns show where.",
                     report.passed_tests, report.total_tests
                 ),
                 true,
@@ -657,12 +725,7 @@ impl BitLevelApp {
         cx.notify();
     }
 
-    fn handle_key_down(
-        &mut self,
-        ev: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Never intercept typing while an embedded code editor holds focus.
         if self.is_code_editor_focused(window, cx) {
             return;
@@ -673,6 +736,11 @@ impl BitLevelApp {
 
         if key == "escape" {
             if payoff::handle_escape(self, cx) {
+                return;
+            }
+            if self.brief_open {
+                self.brief_open = false;
+                cx.notify();
                 return;
             }
             if self.dock_drag.is_some() {
@@ -707,13 +775,35 @@ impl BitLevelApp {
             }
         }
 
-        // `?` (Shift+/ or literal `?`) toggles the Guide pop-out when not typing in code
+        // `Tab` collapses or opens the parts bay drawer
+        if key == "tab" && !mods.platform && !mods.control && !mods.alt {
+            self.parts_bay_open = !self.parts_bay_open;
+            cx.notify();
+            return;
+        }
+
+        // Keys `1`..`6` select the corresponding parts bay category
+        if !mods.platform && !mods.control && !mods.alt && !mods.shift && key.len() == 1 {
+            let b = key.as_bytes()[0];
+            if (b'1'..=b'6').contains(&b) {
+                let slot = b - b'0';
+                let verilog_mode = self.controller.bench_mode == BenchMode::VerilogHw;
+                if let Some(cat) = PartCategory::from_shortcut_slot(slot, verilog_mode) {
+                    self.parts_category = cat;
+                    self.parts_bay_open = true;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // `?` (Shift+/ or literal `?`) toggles the mission brief sheet
         if (key == "?" || (key == "/" && mods.shift))
             && !mods.platform
             && !mods.control
             && !mods.alt
         {
-            self.toggle_popout(PopoutPanel::Guide, cx);
+            self.toggle_brief(cx);
             return;
         }
 
@@ -735,7 +825,10 @@ impl BitLevelApp {
             return;
         }
 
-        if (mods.platform || mods.control) && key.eq_ignore_ascii_case("z") {
+        if (mods.platform || mods.control)
+            && key.eq_ignore_ascii_case("z")
+            && self.controller.board_is_editable()
+        {
             if mods.shift {
                 self.controller.redo();
             } else {
@@ -746,75 +839,100 @@ impl BitLevelApp {
     }
 
     fn render_workbench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let main_stage: AnyElement = match self.code_layout {
-            CodeSplitMode::Hidden => schematic_canvas::render(self, window, cx),
-            CodeSplitMode::Split => h_resizable("split-schematic-code")
-                .child(resizable_panel().child(schematic_canvas::render(self, window, cx)))
+        let win_w = window.viewport_size().width.as_f32();
+        let machine_w = if win_w < 1320.0 {
+            248.0
+        } else {
+            contraptions::BAY_W
+        };
+
+        let is_verilog_hw = self.controller.bench_mode == BenchMode::VerilogHw;
+
+        let main_stage: AnyElement = if is_verilog_hw && self.code_layout != CodeSplitMode::Full {
+            // In VERILOG -> HARDWARE mode, code stays on the left and live hardware on the right
+            h_resizable("vhw-code-board")
                 .child(resizable_panel().child(code_editor::render(self, window, cx)))
-                .into_any_element(),
-            CodeSplitMode::Full => div()
-                .relative()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .child(code_editor::render(self, window, cx))
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(px(12.0))
-                        .right(px(14.0))
-                        .h_flex()
-                        .gap_1()
-                        .child(
-                            theme::action_btn("code-full-to-split", "Split View", None).on_click(
-                                cx.listener(|app, _, _, cx| {
-                                    app.code_layout = CodeSplitMode::Split;
-                                    cx.notify();
-                                }),
+                .child(resizable_panel().child(schematic_canvas::render(self, window, cx)))
+                .into_any_element()
+        } else {
+            match self.code_layout {
+                CodeSplitMode::Hidden => schematic_canvas::render(self, window, cx),
+                CodeSplitMode::Split => h_resizable("split-schematic-code")
+                    .child(resizable_panel().child(schematic_canvas::render(self, window, cx)))
+                    .child(resizable_panel().child(code_editor::render(self, window, cx)))
+                    .into_any_element(),
+                CodeSplitMode::Full => div()
+                    .relative()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(code_editor::render(self, window, cx))
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(12.0))
+                            .right(px(14.0))
+                            .h_flex()
+                            .gap_1p5()
+                            .child(
+                                materials::plate_button(
+                                    "code-full-to-split",
+                                    "SPLIT VIEW",
+                                    PlateKind::Secondary,
+                                    false,
+                                )
+                                .h(px(28.0))
+                                .on_click(cx.listener(
+                                    |app, _, _, cx| {
+                                        app.code_layout = CodeSplitMode::Split;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                materials::plate_button(
+                                    "code-full-to-board",
+                                    "BOARD",
+                                    PlateKind::Secondary,
+                                    false,
+                                )
+                                .h(px(28.0))
+                                .on_click(cx.listener(
+                                    |app, _, _, cx| {
+                                        app.code_layout = CodeSplitMode::Hidden;
+                                        app.controller.active_tab = EditorTab::Schematic;
+                                        cx.notify();
+                                    },
+                                )),
                             ),
-                        )
-                        .child(
-                            theme::action_btn("code-full-to-board", "← Board", None).on_click(
-                                cx.listener(|app, _, _, cx| {
-                                    app.code_layout = CodeSplitMode::Hidden;
-                                    app.controller.active_tab = EditorTab::Schematic;
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                )
-                .into_any_element(),
-            CodeSplitMode::Float => div()
-                .relative()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .child(schematic_canvas::render(self, window, cx))
-                .child(
-                    div()
-                        .id("floating-code-modal")
-                        .absolute()
-                        .top(px(16.0))
-                        .right(px(16.0))
-                        .w(relative(0.58))
-                        .h(relative(0.76))
-                        .rounded_lg()
-                        .overflow_hidden()
-                        .bg(rgb(theme::BG_CHROME))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_RIM))
-                        .child(code_editor::render(self, window, cx)),
-                )
-                .into_any_element(),
+                    )
+                    .into_any_element(),
+                CodeSplitMode::Float => div()
+                    .relative()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(schematic_canvas::render(self, window, cx))
+                    .child(
+                        materials::panel(Elevation::Floating)
+                            .id("floating-code-modal")
+                            .absolute()
+                            .top(px(16.0))
+                            .right(px(16.0))
+                            .w(relative(0.58))
+                            .h(relative(0.76))
+                            .overflow_hidden()
+                            .border_color(rgb(theme::STEEL_RIM_HI))
+                            .child(code_editor::render(self, window, cx)),
+                    )
+                    .into_any_element(),
+            }
         };
 
         let mission_bar = mission_bar::render(self, window, cx);
         let mode_selector = mission_bar::render_mode_selector(self, window, cx);
-        let parts_bay = if self.parts_bay_open {
-            Some(parts_bay::render(self, window, cx))
-        } else {
-            None
-        };
+        let parts_bay = parts_bay::render(self, window, cx);
+        let parts_flyout = parts_bay::render_flyout(self, window, cx);
         let machine_bay = if self.machine_bay_open {
             contraptions::render_bay(self, window, cx)
         } else {
@@ -825,23 +943,22 @@ impl BitLevelApp {
         } else {
             None
         };
-        let hw_displays = hardware_displays::render(self, window, cx);
-        let micro_coach = coachmarks::render_micro_card(self, window, cx);
 
         let popout_layer: Option<AnyElement> = match self.active_popout {
             None => None,
             Some(PopoutPanel::Map) => Some(campaign_map::render(self, window, cx)),
             Some(PopoutPanel::Guide) => Some(coachmarks::render_popout(self, window, cx)),
             Some(PopoutPanel::Waveform) => Some(
-                div()
+                materials::panel(Elevation::Floating)
                     .absolute()
                     .left_0()
                     .right_0()
                     .bottom_0()
                     .h(px(214.0))
-                    .bg(rgb(theme::BG_CHROME))
+                    .rounded(px(0.0))
+                    .border_0()
                     .border_t_1()
-                    .border_color(rgb(theme::BORDER_RIM))
+                    .border_color(rgb(theme::STEEL_RIM_HI))
                     .child(waveform_view::render(self, window, cx))
                     .into_any_element(),
             ),
@@ -863,18 +980,15 @@ impl BitLevelApp {
                         }),
                     )
                     .child(
-                        div()
+                        materials::panel(Elevation::Floating)
                             .id("asic-die-modal")
                             .v_flex()
                             .w_full()
                             .max_w(px(960.0))
                             .h_full()
                             .max_h(px(680.0))
-                            .rounded_lg()
                             .overflow_hidden()
-                            .bg(rgb(theme::BG_CHROME))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_RIM))
+                            .border_color(rgb(theme::STEEL_RIM_HI))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -883,17 +997,14 @@ impl BitLevelApp {
                     .into_any_element(),
             ),
             Some(PopoutPanel::Inspector) => Some(
-                div()
+                materials::panel(Elevation::Floating)
                     .absolute()
                     .top(px(12.0))
                     .right(px(12.0))
                     .bottom(px(12.0))
                     .w(px(320.0))
-                    .rounded_lg()
                     .overflow_hidden()
-                    .bg(rgb(theme::BG_CHROME))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_RIM))
+                    .border_color(rgb(theme::STEEL_RIM_HI))
                     .child(inspector_panel::render(self, window, cx))
                     .into_any_element(),
             ),
@@ -905,27 +1016,19 @@ impl BitLevelApp {
         } else {
             None
         };
+        let status_toast = self.render_status_toast(cx);
 
-        // Fixed slots: mission bar / [parts bay | mode selector over board | machine bay] /
-        // test panel, with every overlay anchored to the body below the mission bar.
+        // Fixed slots: mission bar / [rail+bay | mode selector over board | machine bay] /
+        // docked test panel, with overlays anchored below the mission bar.
         let board_area = div()
             .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(rgb(theme::BG_CANVAS))
+            .bg(rgb(theme::MASK_DEEP))
             .child(main_stage)
-            .when_some(hw_displays, |area, disp| {
-                area.child(
-                    div()
-                        .absolute()
-                        .top(px(14.0))
-                        .right(px(14.0))
-                        .child(disp),
-                )
-            })
-            .children(micro_coach);
+            .children(status_toast);
 
         let board_column = div()
             .v_flex()
@@ -936,21 +1039,25 @@ impl BitLevelApp {
             .child(board_area);
 
         let middle_row = div()
+            .relative()
             .h_flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .children(parts_bay)
+            .child(parts_bay)
             .child(board_column)
             .when_some(machine_bay, |row, bay| {
                 row.child(
                     div()
                         .flex_shrink_0()
-                        .w(px(contraptions::BAY_W))
+                        .w(px(machine_w))
                         .h_full()
+                        .border_l_1()
+                        .border_color(rgb(theme::STEEL_500))
                         .child(bay),
                 )
-            });
+            })
+            .children(parts_flyout);
 
         let body = div()
             .relative()
@@ -958,7 +1065,7 @@ impl BitLevelApp {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(rgb(theme::BG_CANVAS))
+            .bg(rgb(theme::STEEL_950))
             .child(
                 div()
                     .v_flex()
@@ -967,14 +1074,7 @@ impl BitLevelApp {
                     .min_h_0()
                     .child(middle_row)
                     .when_some(test_panel, |col, panel| {
-                        col.child(
-                            div()
-                                .flex_shrink_0()
-                                .h_flex()
-                                .justify_center()
-                                .py_2()
-                                .child(panel),
-                        )
+                        col.child(div().flex_shrink_0().w_full().child(panel))
                     }),
             )
             .children(popout_layer)
@@ -990,6 +1090,82 @@ impl BitLevelApp {
             .child(mission_bar)
             .child(body)
             .into_any_element()
+    }
+
+    /// Render the bottom-left floating toast (3px left accent bar + path-drawn check or cross).
+    fn render_status_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let banner = self.status_banner.as_ref()?;
+        let is_err = banner.is_error;
+        let accent_hex = if is_err { theme::SIG_X } else { theme::SIG_ONE };
+
+        let glyph = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let x = bounds.origin.x.as_f32();
+                let y = bounds.origin.y.as_f32();
+                let w = bounds.size.width.as_f32();
+                let h = bounds.size.height.as_f32();
+                let col = rgb(accent_hex);
+
+                let mut p = PathBuilder::stroke(px(1.8));
+                if is_err {
+                    p.move_to(point(px(x + 3.0), px(y + 3.0)));
+                    p.line_to(point(px(x + w - 3.0), px(y + h - 3.0)));
+                    p.move_to(point(px(x + w - 3.0), px(y + 3.0)));
+                    p.line_to(point(px(x + 3.0), px(y + h - 3.0)));
+                } else {
+                    p.move_to(point(px(x + 2.5), px(y + h * 0.54)));
+                    p.line_to(point(px(x + w * 0.42), px(y + h - 3.0)));
+                    p.line_to(point(px(x + w - 2.5), px(y + 3.0)));
+                }
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, col);
+                }
+            },
+        )
+        .w(px(14.0))
+        .h(px(14.0))
+        .flex_shrink_0();
+
+        Some(
+            materials::panel(Elevation::Floating)
+                .id("status-toast")
+                .absolute()
+                .left(px(16.0))
+                .bottom(px(54.0))
+                .max_w(px(460.0))
+                .h_flex()
+                .items_center()
+                .gap_2p5()
+                .pr_2()
+                .pl_0()
+                .py_1p5()
+                .overflow_hidden()
+                .border_color(rgb(theme::STEEL_RIM_HI))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().w(px(3.0)).h(px(24.0)).bg(rgb(accent_hex)))
+                .child(glyph)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(theme::T13))
+                        .text_color(rgb(theme::INK))
+                        .child(banner.message.clone()),
+                )
+                .child(
+                    materials::plate_button("dismiss-status", "×", PlateKind::Ghost, false)
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .px_0()
+                        .text_size(px(theme::T13))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.status_banner = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -1010,49 +1186,11 @@ impl Render for BitLevelApp {
             AppScreen::Workbench | AppScreen::Sandbox => self.render_workbench(window, cx),
         };
 
-        let banner = self.status_banner.as_ref().map(|b| {
-            let accent = if b.is_error {
-                rgb(theme::DANGER)
-            } else {
-                rgb(theme::SIG_HIGH)
-            };
-            div()
-                .h_flex()
-                .justify_between()
-                .items_center()
-                .px_3()
-                .py_1()
-                .bg(rgb(theme::BG_VOID))
-                .border_t_1()
-                .border_color(accent)
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().size(px(6.0)).rounded_full().bg(accent))
-                        .child(div().text_xs().text_color(accent).child(b.message.clone())),
-                )
-                .child(
-                    div()
-                        .id("dismiss-status")
-                        .px_2()
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.status_banner = None;
-                            cx.notify();
-                        }))
-                        .child("×"),
-                )
-        });
-
         div()
             .v_flex()
             .size_full()
-            .bg(rgb(theme::BG_VOID))
-            .text_color(rgb(theme::TEXT_PRIMARY))
+            .bg(rgb(theme::STEEL_950))
+            .text_color(rgb(theme::INK))
             .key_context("BitLevelApp")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|app, _: &VerifyLevel, window, cx| {
@@ -1068,6 +1206,15 @@ impl Render for BitLevelApp {
             }))
             .on_action(cx.listener(|app, _: &ViewAsicDie, _, cx| {
                 app.toggle_popout(PopoutPanel::AsicDie, cx);
+            }))
+            .on_action(cx.listener(|app, _: &SelectModeBuild, window, cx| {
+                app.switch_bench_mode(BenchMode::Build, window, cx);
+            }))
+            .on_action(cx.listener(|app, _: &SelectModeVerilogHw, window, cx| {
+                app.switch_bench_mode(BenchMode::VerilogHw, window, cx);
+            }))
+            .on_action(cx.listener(|app, _: &SelectModeFirmware, window, cx| {
+                app.switch_bench_mode(BenchMode::Firmware, window, cx);
             }))
             .on_action(cx.listener(|app, _: &ToggleCodeSplit, _, cx| {
                 app.toggle_code_split(cx);
@@ -1096,7 +1243,6 @@ impl Render for BitLevelApp {
                     .overflow_hidden()
                     .child(body),
             )
-            .children(banner)
     }
 }
 
