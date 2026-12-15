@@ -1,16 +1,36 @@
-//! Interactive 6-Tier Campaign Tech-Tree Map, Rank & Medal Mastery Strip, Tier Filter Bar,
-//! Fast-Track Placement Trials, Free Explore (Unlock All) toggle, and Sandbox Launchers.
+//! Interactive 6-Tier Campaign Tech-Tree Map, Rank and Medal Mastery Strip, Tier Filter Bar,
+//! Fast-Track Placement Trials, Free Explore toggle, and Sandbox Launchers.
 //!
-//! Styled per GPUI Kit Design Guides: flat layered surfaces, hairline boundaries, restrained
-//! accent budget, native arrow cursors, and clear sentence-case microcopy.
+//! Restyled in the Solder-Mask Flight Bench material system: zero circles, beveled steel plates,
+//! bundled Barlow Condensed display headings, and JetBrains Mono telemetry.
 
 use crate::app::BitLevelApp;
+use crate::materials::{self, Elevation, PlateKind};
 use crate::theme;
 use bitlevel_core::{LevelId, LevelMode, LevelTrack, Medal, PlayMode, TierId};
 use bitlevel_curriculum::{placement_trial_for_tier, LevelSpec};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+fn mono_tag(label: impl Into<SharedString>, fg_hex: u32, border_hex: u32) -> Div {
+    div()
+        .h_flex()
+        .items_center()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px_2()
+        .py_0p5()
+        .rounded(px(2.0))
+        .bg(rgb(theme::STEEL_900))
+        .border_1()
+        .border_color(rgb(border_hex))
+        .font_family(theme::FONT_MONO)
+        .text_size(px(theme::T11))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(fg_hex))
+        .child(label.into())
+}
 
 /// Render the full-screen interactive Campaign Tech-Tree and Sandbox Launcher.
 pub fn render(
@@ -55,21 +75,17 @@ pub fn render(
         .v_flex()
         .size_full()
         .overflow_y_scroll()
-        .bg(rgb(theme::BG_CANVAS))
+        .bg(rgb(theme::STEEL_950))
         .p_6()
         .gap_5()
         // -------------------------------------------------------------------
         // 1. Campaign Header & Mastery Strip
         // -------------------------------------------------------------------
         .child(
-            div()
+            materials::panel(Elevation::Raised)
                 .v_flex()
                 .gap_4()
                 .p_5()
-                .rounded_lg()
-                .bg(rgb(theme::BG_PANEL))
-                .border_1()
-                .border_color(rgb(theme::BORDER_DEFAULT))
                 .child(
                     div()
                         .h_flex()
@@ -84,21 +100,22 @@ pub fn render(
                                     div()
                                         .h_flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_2p5()
                                         .child(
                                             div()
-                                                .text_xl()
+                                                .font_family(theme::FONT_DISPLAY)
+                                                .text_size(px(theme::T28))
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                                .child("Hardware campaign"),
+                                                .text_color(rgb(theme::INK))
+                                                .child("HARDWARE CAMPAIGN"),
                                         )
-                                        .child(theme::badge(rank_title, rgb(rank_color))),
+                                        .child(mono_tag(rank_title, rank_color, rank_color)),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .child("Progress from a single NAND gate to synthesizable Verilog, a 16-bit RISC CPU, Tiny-C, and a 32K-cell Protocol Emulator ASIC."),
+                                        .text_size(px(theme::T13))
+                                        .text_color(rgb(theme::INK_2))
+                                        .child("Build logic gates, sequential circuits, synthesizable Verilog, a 16-bit RISC CPU, Tiny-C programs, and a 32K-cell ASIC."),
                                 ),
                         )
                         .child(
@@ -107,18 +124,19 @@ pub fn render(
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    theme::action_btn(
+                                    materials::plate_button(
                                         "toggle-free-explore",
                                         if free_explore {
-                                            "Free explore: On"
+                                            "FREE EXPLORE: ON"
                                         } else {
-                                            "Unlock all levels"
+                                            "UNLOCK ALL LEVELS"
                                         },
                                         if free_explore {
-                                            Some(theme::ACCENT_SECONDARY)
+                                            PlateKind::Primary
                                         } else {
-                                            None
+                                            PlateKind::Secondary
                                         },
+                                        free_explore,
                                     )
                                     .on_click(cx.listener(|app, _, _, cx| {
                                         let next = if app.controller.save_bundle.progress.play_mode
@@ -137,14 +155,14 @@ pub fn render(
                                         app.set_status(msg, false, cx);
                                     })),
                                 )
-                                .child(theme::icon_pill(
+                                .child(mono_tag(
                                     format!("{} XP", summary.total_xp),
-                                    theme::BG_SURFACE,
-                                    theme::ACCENT_PRIMARY,
+                                    theme::AMBER,
+                                    theme::STEEL_500,
                                 )),
                         ),
                 )
-                // Progress Bar + Restrained Medal Summary
+                // Progress Bar + Rectangular Medal Summary
                 .child(
                     div()
                         .h_flex()
@@ -160,11 +178,11 @@ pub fn render(
                                     div()
                                         .h_flex()
                                         .justify_between()
-                                        .text_xs()
                                         .child(
                                             div()
+                                                .text_size(px(theme::T13))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .text_color(rgb(theme::INK))
                                                 .child(format!(
                                                     "Campaign progress: {} / {} levels cleared",
                                                     summary.cleared_levels, summary.total_levels
@@ -172,23 +190,26 @@ pub fn render(
                                         )
                                         .child(
                                             div()
-                                                .font_family("Menlo")
-                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .font_family(theme::FONT_MONO)
+                                                .text_size(px(theme::T11))
+                                                .text_color(rgb(theme::INK_3))
                                                 .child(format!("{:.0}%", overall_pct * 100.0)),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(rgb(theme::BG_VOID))
+                                        .h(px(8.0))
+                                        .rounded(px(2.0))
+                                        .bg(rgb(theme::STEEL_950))
+                                        .border_1()
+                                        .border_color(rgb(theme::STEEL_500))
                                         .overflow_hidden()
                                         .child(
                                             div()
                                                 .h_full()
                                                 .w(relative(overall_pct))
-                                                .bg(rgb(theme::ACCENT_PRIMARY)),
+                                                .bg(rgb(theme::AMBER)),
                                         ),
                                 ),
                         )
@@ -197,25 +218,25 @@ pub fn render(
                                 .h_flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(theme::icon_pill(
-                                    format!("Silicon {silicon}"),
-                                    theme::BG_SURFACE,
+                                .child(mono_tag(
+                                    format!("SILICON {silicon}"),
                                     theme::MEDAL_SILICON,
+                                    theme::STEEL_500,
                                 ))
-                                .child(theme::icon_pill(
-                                    format!("Gold {gold}"),
-                                    theme::BG_SURFACE,
+                                .child(mono_tag(
+                                    format!("GOLD {gold}"),
                                     theme::MEDAL_GOLD,
+                                    theme::STEEL_500,
                                 ))
-                                .child(theme::icon_pill(
-                                    format!("Silver {silver}"),
-                                    theme::BG_SURFACE,
+                                .child(mono_tag(
+                                    format!("SILVER {silver}"),
                                     theme::MEDAL_SILVER,
+                                    theme::STEEL_500,
                                 ))
-                                .child(theme::icon_pill(
-                                    format!("Bronze {bronze}"),
-                                    theme::BG_SURFACE,
+                                .child(mono_tag(
+                                    format!("BRONZE {bronze}"),
                                     theme::MEDAL_BRONZE,
+                                    theme::STEEL_500,
                                 )),
                         ),
                 )
@@ -227,34 +248,30 @@ pub fn render(
                         .gap_2()
                         .pt_3()
                         .border_t_1()
-                        .border_color(rgb(theme::BORDER_SUBTLE))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("Sandboxes"),
-                        )
+                        .border_color(rgb(theme::STEEL_500))
+                        .child(materials::engraved("SANDBOXES", theme::T11))
                         .children(
                             [
-                                (0usize, "Logic & RTL sandbox"),
-                                (1usize, "BL-16 computer sandbox"),
-                                (2usize, "Tiny Tapeout ASIC lab"),
+                                (0usize, "LOGIC & RTL SANDBOX"),
+                                (1usize, "BL-16 COMPUTER SANDBOX"),
+                                (2usize, "TINY TAPEOUT ASIC LAB"),
                             ]
                             .into_iter()
                             .map(|(idx, label)| {
                                 let btn_id: SharedString = format!("sandbox-launch-{idx}").into();
-                                theme::action_btn(btn_id, label, None).on_click(cx.listener(
-                                    move |app, _, window, cx| {
+                                materials::plate_button(btn_id, label, PlateKind::Secondary, false)
+                                    .h(px(28.0))
+                                    .px_2p5()
+                                    .text_size(px(theme::T11))
+                                    .on_click(cx.listener(move |app, _, window, cx| {
                                         app.select_sandbox(idx, window, cx);
-                                    },
-                                ))
+                                    }))
                             }),
                         ),
                 ),
         )
         // -------------------------------------------------------------------
-        // 2. Tier Filter Bar (Quiet segmented filter strip)
+        // 2. Tier Filter Bar
         // -------------------------------------------------------------------
         .child(
             div()
@@ -263,14 +280,25 @@ pub fn render(
                 .items_center()
                 .gap_1p5()
                 .child(
-                    theme::ghost_btn(
+                    materials::plate_button(
                         "filter-all-tiers",
                         format!(
-                            "All tiers ({}/{})",
+                            "ALL TIERS ({}/{})",
                             summary.cleared_levels, summary.total_levels
                         ),
+                        if selected_filter.is_none() {
+                            PlateKind::Secondary
+                        } else {
+                            PlateKind::Ghost
+                        },
                         selected_filter.is_none(),
                     )
+                    .h(px(28.0))
+                    .px_2p5()
+                    .text_size(px(theme::T11))
+                    .when(selected_filter.is_none(), |btn| {
+                        btn.border_color(rgb(theme::AMBER))
+                    })
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.selected_tier_filter = None;
                         cx.notify();
@@ -284,12 +312,24 @@ pub fn render(
                     let is_sel = selected_filter == Some(tier);
                     let id: SharedString = format!("filter-tier-{}", tier as u8).into();
                     let label = format!("{} ({cleared}/{total})", tier_short_name(tier));
-                    theme::ghost_btn(id, label, is_sel).on_click(cx.listener(
-                        move |app, _, _, cx| {
-                            app.selected_tier_filter = Some(tier);
-                            cx.notify();
+                    materials::plate_button(
+                        id,
+                        label,
+                        if is_sel {
+                            PlateKind::Secondary
+                        } else {
+                            PlateKind::Ghost
                         },
-                    ))
+                        is_sel,
+                    )
+                    .h(px(28.0))
+                    .px_2p5()
+                    .text_size(px(theme::T11))
+                    .when(is_sel, |btn| btn.border_color(rgb(theme::AMBER)))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.selected_tier_filter = Some(tier);
+                        cx.notify();
+                    }))
                 })),
         )
         // -------------------------------------------------------------------
@@ -342,14 +382,10 @@ fn render_tier_swimlane(
     let trial_id = placement_trial_for_tier(tier);
     let trial_btn_id: SharedString = format!("fast-track-t{}", tier as u8).into();
 
-    let mut container = div()
+    let mut container = materials::panel(Elevation::Flush)
         .v_flex()
         .gap_3()
         .p_4()
-        .rounded_lg()
-        .bg(rgb(theme::BG_SURFACE))
-        .border_1()
-        .border_color(rgb(theme::BORDER_DEFAULT))
         // Swimlane Header
         .child(
             div()
@@ -359,36 +395,41 @@ fn render_tier_swimlane(
                 .gap_3()
                 .pb_2()
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(theme::STEEL_500))
                 .child(
                     div()
                         .h_flex()
                         .items_center()
                         .gap_2()
-                        .child(div().size(px(8.0)).rounded_full().bg(accent))
+                        .child(div().w(px(6.0)).h(px(16.0)).rounded(px(1.5)).bg(accent))
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child(tier.title()),
+                                .font_family(theme::FONT_DISPLAY)
+                                .text_size(px(theme::T20))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::INK))
+                                .child(tier.title().to_uppercase()),
                         )
                         .child(
                             div()
-                                .font_family("Menlo")
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::T11))
+                                .text_color(rgb(theme::INK_3))
                                 .child(format!("{cleared_count}/{total_count}")),
                         ),
                 )
                 .child(
-                    theme::action_btn(
+                    materials::plate_button(
                         trial_btn_id,
-                        format!("Fast-track trial ({})", trial_id),
-                        None,
+                        format!("FAST-TRACK TRIAL ({})", trial_id),
+                        PlateKind::Secondary,
+                        false,
                     )
-                    .border_color(rgb(theme::WARNING))
-                    .text_color(rgb(theme::WARNING))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .border_color(rgb(theme::AMBER))
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::AMBER))
                     .on_click(cx.listener(move |app, _, window, cx| {
                         app.select_level(trial_id.clone(), window, cx);
                     })),
@@ -399,13 +440,7 @@ fn render_tier_swimlane(
             div()
                 .v_flex()
                 .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("Core spine"),
-                )
+                .child(materials::engraved("CORE SPINE", theme::T11))
                 .child(
                     div()
                         .h_flex()
@@ -426,18 +461,15 @@ fn render_tier_swimlane(
                 .gap_2()
                 .pt_3()
                 .border_t_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(if tier == TierId::Tier6ProtocolAsic {
-                            "Stretch protocol bosses"
-                        } else {
-                            "Optional side-quests"
-                        }),
-                )
+                .border_color(rgb(theme::STEEL_500))
+                .child(materials::engraved(
+                    if tier == TierId::Tier6ProtocolAsic {
+                        "STRETCH PROTOCOL BOSSES"
+                    } else {
+                        "OPTIONAL SIDE-QUESTS"
+                    },
+                    theme::T11,
+                ))
                 .child(
                     div()
                         .h_flex()
@@ -472,21 +504,21 @@ fn render_level_card(
     let is_active = app.controller.active_level_id == spec.id;
 
     let bg_col = if is_active {
-        rgb(theme::BG_ACTIVE)
+        rgb(theme::STEEL_600)
     } else if unlocked {
-        rgb(theme::BG_PANEL)
+        rgb(theme::STEEL_700)
     } else {
-        rgb(theme::BG_VOID)
+        rgb(theme::STEEL_900)
     };
 
     let border_col = if cleared {
-        rgb(theme::SUCCESS)
+        rgb(theme::SIG_ONE)
     } else if is_active {
         tier_accent
     } else if unlocked {
-        rgb(theme::BORDER_DEFAULT)
+        rgb(theme::STEEL_500)
     } else {
-        rgb(theme::BORDER_SUBTLE)
+        rgb(theme::STEEL_700)
     };
 
     let card_id: SharedString = format!("lvl-card-{}", spec.id.0).into();
@@ -501,11 +533,11 @@ fn render_level_card(
 
     let status_pill = if cleared {
         let medals_count = completion.map(|c| c.medals.len()).unwrap_or(1);
-        theme::badge(format!("✓ {medals_count}★"), rgb(theme::SUCCESS))
+        mono_tag(format!("✓ {medals_count}★"), theme::SIG_ONE, theme::SIG_ONE)
     } else if unlocked {
-        theme::icon_pill(mode_label(spec.mode), theme::BG_SURFACE, theme::TEXT_SECONDARY)
+        mono_tag(mode_label(spec.mode), theme::INK_2, theme::STEEL_500)
     } else {
-        theme::icon_pill("Locked", theme::BG_VOID, theme::TEXT_MUTED)
+        mono_tag("LOCKED", theme::INK_3, theme::STEEL_700)
     };
 
     div()
@@ -513,24 +545,24 @@ fn render_level_card(
         .v_flex()
         .justify_between()
         .w(px(236.0))
-        .min_h(px(112.0))
+        .min_h(px(116.0))
         .p_3()
         .gap_2()
-        .rounded_md()
+        .rounded(px(3.0))
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
         .opacity(if unlocked { 1.0 } else { 0.56 })
         .hover(move |s| {
             if unlocked {
-                s.bg(rgb(theme::BG_HOVER)).border_color(tier_accent)
+                s.bg(rgb(theme::STEEL_600)).border_color(tier_accent)
             } else {
-                s.opacity(0.7)
+                s.opacity(0.70)
             }
         })
         .active(move |s| {
             if unlocked {
-                s.bg(rgb(theme::BG_ACTIVE))
+                s.bg(rgb(theme::STEEL_900))
             } else {
                 s
             }
@@ -557,13 +589,13 @@ fn render_level_card(
                 .gap_2()
                 .child(
                     div()
-                        .font_family("Menlo")
-                        .text_xs()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(theme::T11))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if unlocked {
                             tier_accent
                         } else {
-                            rgb(theme::TEXT_MUTED)
+                            rgb(theme::INK_3)
                         })
                         .child(spec.id.0.clone()),
                 )
@@ -575,15 +607,16 @@ fn render_level_card(
                 .gap_0p5()
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .font_family(theme::FONT_DISPLAY)
+                        .text_size(px(theme::T15))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::INK))
                         .child(spec.title.clone()),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_size(px(theme::T13))
+                        .text_color(rgb(theme::INK_3))
                         .child(spec.subtitle.clone()),
                 ),
         )
@@ -594,12 +627,12 @@ fn render_level_card(
                 .items_center()
                 .pt_1p5()
                 .border_t_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
+                .border_color(rgb(theme::STEEL_500))
                 .child(
                     div()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(theme::T11))
+                        .text_color(rgb(theme::INK_3))
                         .child(prereq_text),
                 )
                 .child(
@@ -610,16 +643,17 @@ fn render_level_card(
                         .when_some(completion, |row, comp| {
                             row.children(comp.medals.iter().map(|m| {
                                 div()
-                                    .size(px(6.0))
-                                    .rounded_full()
+                                    .w(px(7.0))
+                                    .h(px(5.0))
+                                    .rounded(px(1.0))
                                     .bg(theme::medal_color(*m))
                             }))
                         })
                         .child(
                             div()
-                                .font_family("Menlo")
-                                .text_xs()
-                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::T11))
+                                .text_color(rgb(theme::INK_2))
                                 .child(format!("+{} XP", spec.xp_reward)),
                         ),
                 ),
@@ -629,9 +663,9 @@ fn render_level_card(
 
 fn tier_short_name(tier: TierId) -> &'static str {
     match tier {
-        TierId::Tier1Logic => "T1 Logic",
-        TierId::Tier2Sequential => "T2 Sequential",
-        TierId::Tier3HdlBridge => "T3 Verilog",
+        TierId::Tier1Logic => "T1 LOGIC",
+        TierId::Tier2Sequential => "T2 SEQUENTIAL",
+        TierId::Tier3HdlBridge => "T3 VERILOG",
         TierId::Tier4CpuArch => "T4 BL-16 CPU",
         TierId::Tier5AssemblyC => "T5 ASM & C",
         TierId::Tier6ProtocolAsic => "T6 ASIC",
@@ -640,30 +674,30 @@ fn tier_short_name(tier: TierId) -> &'static str {
 
 fn mode_label(mode: LevelMode) -> &'static str {
     match mode {
-        LevelMode::Schematic => "Schematic",
-        LevelMode::Verilog => "Verilog",
-        LevelMode::DualMirror => "Dual mirror",
+        LevelMode::Schematic => "SCHEMATIC",
+        LevelMode::Verilog => "VERILOG",
+        LevelMode::DualMirror => "DUAL MIRROR",
         LevelMode::Assembly => "ASM",
-        LevelMode::TinyC => "Tiny-C",
+        LevelMode::TinyC => "TINY-C",
         LevelMode::AsicProtocol => "ASIC",
-        LevelMode::FastTrackTrial => "Fast-track",
-        LevelMode::Sandbox => "Sandbox",
+        LevelMode::FastTrackTrial => "FAST-TRACK",
+        LevelMode::Sandbox => "SANDBOX",
     }
 }
 
 fn engineer_rank(xp: u32, cleared: usize) -> (&'static str, u32) {
     if xp >= 6_000 || cleared >= 60 {
-        ("Silicon Tapeout Master", theme::MEDAL_SILICON)
+        ("SILICON TAPEOUT MASTER", theme::MEDAL_SILICON)
     } else if xp >= 3_800 || cleared >= 42 {
-        ("Systems Architect", theme::MEDAL_GOLD)
+        ("SYSTEMS ARCHITECT", theme::MEDAL_GOLD)
     } else if xp >= 2_000 || cleared >= 28 {
-        ("CPU Architect", theme::WARNING)
+        ("CPU ARCHITECT", theme::AMBER)
     } else if xp >= 900 || cleared >= 16 {
-        ("RTL Engineer", theme::ACCENT_SECONDARY)
+        ("RTL ENGINEER", theme::PIN_GOLD)
     } else if xp >= 250 || cleared >= 6 {
-        ("Logic Designer", theme::SUCCESS)
+        ("LOGIC DESIGNER", theme::SIG_ONE)
     } else {
-        ("Gate Apprentice", theme::ACCENT_PRIMARY)
+        ("GATE APPRENTICE", theme::AMBER)
     }
 }
 
