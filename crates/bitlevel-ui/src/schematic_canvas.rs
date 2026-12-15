@@ -974,8 +974,9 @@ struct PinPaintItem {
     width: usize,
     offset: Vec2,
     color_hex: u32,
-    /// An input pin that already has a driver (not offered as a wiring target).
-    driven: bool,
+    /// Not offered as a wiring target: an input that already has a driver, or a pin whose bus
+    /// width doesn't fit the wire in progress.
+    blocked: bool,
 }
 
 struct NodePaintItem {
@@ -1123,7 +1124,7 @@ fn build_paint_snapshot(
                         width: p.width,
                         offset: p.offset,
                         color_hex,
-                        driven: driven.contains(&pin_id),
+                        blocked: driven.contains(&pin_id) || width_blocks(ctrl, pin_id),
                     }
                 })
                 .collect();
@@ -1507,18 +1508,25 @@ fn paint_schematic_canvas(
     });
 }
 
+/// Does the wire being drawn have the wrong bus width for `pin`?
+fn width_blocks(ctrl: &crate::controller::GameController, pin: PinId) -> bool {
+    ctrl.wiring_from_pin
+        .is_some_and(|src| ctrl.wire_width_problem(src, pin).is_some())
+}
+
 /// Can a wire started at `src` (direction `src_dir`) end on `pin`? Different part, opposite
-/// direction, and an input target must not already have a driver.
+/// direction, not blocked (already driven, or the wrong bus width).
 fn is_valid_target(src: PinId, src_dir: PortDir, pin: &PinPaintItem) -> bool {
-    if pin.pin_id.node == src.node {
+    if pin.pin_id.node == src.node || pin.blocked {
         return false;
     }
-    match (src_dir, pin.dir) {
-        (PortDir::Output, PortDir::Input) => !pin.driven,
-        (PortDir::Input, PortDir::Output) => true,
-        (PortDir::InOut, _) | (_, PortDir::InOut) => true,
-        _ => false,
-    }
+    matches!(
+        (src_dir, pin.dir),
+        (PortDir::Output, PortDir::Input)
+            | (PortDir::Input, PortDir::Output)
+            | (PortDir::InOut, _)
+            | (_, PortDir::InOut)
+    )
 }
 
 fn paint_node(
@@ -1753,7 +1761,9 @@ pub(crate) fn describe_hover_target(
         let action_hint = match ctrl.wiring_from_pin {
             Some(src) if src == pin_id => "Click to cancel",
             Some(src) if src.node == pin_id.node => "Pick a pin on another part",
-            Some(_) => "Release or click to wire",
+            Some(src) => ctrl
+                .wire_width_problem(src, pin_id)
+                .unwrap_or("Release or click to wire"),
             None => "Drag or click to wire",
         };
         return Some(HoverReadout {
@@ -3416,11 +3426,11 @@ mod tests {
             width: 1,
             offset: Vec2::new(0.0, 16.0),
             color_hex: SIG_UNKNOWN,
-            driven: false,
+            blocked: false,
         };
         let src = PinId { node: a, index: 0 };
         assert!(is_valid_target(src, PortDir::Output, &target));
-        assert!(!is_valid_target(src, PortDir::Output, &PinPaintItem { driven: true, ..target }));
+        assert!(!is_valid_target(src, PortDir::Output, &PinPaintItem { blocked: true, ..target }));
     }
 
     #[::core::prelude::v1::test]

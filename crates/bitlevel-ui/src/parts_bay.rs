@@ -202,6 +202,8 @@ fn part_name(kind: &SchematicNodeKind) -> String {
         "ADD8" => "8-bit adder".into(),
         "ALU8" => "8-bit ALU".into(),
         "REG8" => "8-bit register".into(),
+        "SPLIT" => "Splitter".into(),
+        "JOIN" => "Joiner".into(),
         _ => tag,
     }
 }
@@ -282,6 +284,16 @@ fn spec_for_kind(kind: &SchematicNodeKind) -> PartSpec {
             ("Ticks between 0 and 1 to step memory parts.", &[], &[])
         }
         SchematicNodeKind::Probe { .. } => ("Shows the value on any wire.", &[], &[]),
+        SchematicNodeKind::Primitive(CellKind::Split { .. }) => (
+            "Breaks a bus into one wire per bit. Bit 0 is the lowest.",
+            &[],
+            &[],
+        ),
+        SchematicNodeKind::Primitive(CellKind::Concat) => (
+            "Joins one wire per bit into a bus. Bit 0 is the lowest.",
+            &[],
+            &[],
+        ),
         SchematicNodeKind::InputPort { .. } => ("A switch you flip by hand.", &[], &[]),
         SchematicNodeKind::OutputPort { .. } => ("A lamp your circuit lights.", &[], &[]),
         SchematicNodeKind::CustomComponent(_) => {
@@ -331,6 +343,16 @@ fn locked_previews(unlocked: &[SchematicNodeKind]) -> Vec<LockedPreview> {
             kind: SchematicNodeKind::Probe { label: "P".into() },
             title: "Probe",
             opens_in: "1.05",
+        },
+        LockedPreview {
+            kind: controller::splitter_kind(controller::TRAY_BUS_BITS),
+            title: "Splitter",
+            opens_in: "1.06",
+        },
+        LockedPreview {
+            kind: controller::joiner_kind(),
+            title: "Joiner",
+            opens_in: "1.06",
         },
         LockedPreview {
             kind: prim(CellKind::Mux { select_bits: 1 }),
@@ -558,7 +580,7 @@ fn tray_contents(app: &BitLevelApp) -> Vec<(PartCategory, Vec<SchematicNodeKind>
         return vec![(PartCategory::Snippets, Vec::new())];
     }
     let unlocked = app.controller.unlocked_dock_kinds();
-    let free_mode = unlocked.len() > 20 || app.controller.active_level().is_none();
+    let free_mode = app.controller.is_free_build();
     let mut out = Vec::new();
     for cat in [
         PartCategory::Gates,

@@ -56,6 +56,8 @@ pub enum HardwareSilhouetteKind {
     ClockOscillator,
     VoltageRail,
     DipIc,
+    /// Splitter (`split`) or joiner: a bus spine with one thin lead per bit.
+    BusComb { split: bool },
 }
 
 /// Classify a [`SchematicNodeKind`] into its physical hardware silhouette family.
@@ -92,6 +94,8 @@ pub fn classify_silhouette(kind: &SchematicNodeKind) -> HardwareSilhouetteKind {
             CellKind::Const(_) | CellKind::PullUp | CellKind::PullDown => {
                 HardwareSilhouetteKind::VoltageRail
             }
+            CellKind::Split { .. } => HardwareSilhouetteKind::BusComb { split: true },
+            CellKind::Concat => HardwareSilhouetteKind::BusComb { split: false },
             _ => HardwareSilhouetteKind::DipIc,
         },
     }
@@ -119,6 +123,7 @@ pub fn normalized_body_bounds(kind: &SchematicNodeKind) -> (f32, f32, f32, f32) 
         HardwareSilhouetteKind::ClockOscillator => (0.04, 0.06, 0.92, 0.94),
         HardwareSilhouetteKind::VoltageRail => (0.06, 0.10, 0.90, 0.90),
         HardwareSilhouetteKind::DipIc => (0.09, 0.04, 0.91, 0.96),
+        HardwareSilhouetteKind::BusComb { .. } => (0.0, 0.04, 1.0, 0.96),
     }
 }
 
@@ -438,6 +443,93 @@ fn port_width(kind: &SchematicNodeKind) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// Bus comb (splitter / joiner)
+// ---------------------------------------------------------------------------
+
+/// The bus spine: a narrow vertical bar near the bus side (left for a splitter, right for a joiner).
+fn bus_spine(bounds: Bounds<Pixels>, split: bool) -> Bounds<Pixels> {
+    let (u0, u1) = if split { (0.29, 0.46) } else { (0.54, 0.71) };
+    let w = bounds.size.width.as_f32();
+    Bounds::new(uv(bounds, u0, 0.04), size(px(w * (u1 - u0)), px(bounds.size.height.as_f32() * 0.92)))
+}
+
+/// The bus pin is the splitter's only input / the joiner's only output.
+fn is_bus_pin(pin: &VectorPinStub, split: bool) -> bool {
+    (pin.dir == PortDir::Input) == split
+}
+
+/// Thick lead from the bus pin to the spine, thin signal-colored leads from the spine to each bit.
+fn paint_bus_comb_leads(
+    bounds: Bounds<Pixels>,
+    node_size: Vec2,
+    pins: &[VectorPinStub],
+    split: bool,
+    style: HardwareNodeStyle,
+    window: &mut Window,
+) {
+    let z = style.zoom.clamp(0.65, 1.4);
+    let h = node_size.y.max(1.0);
+    let spine = bus_spine(bounds, split);
+    let spine_l = spine.origin.x.as_f32();
+    let spine_r = spine_l + spine.size.width.as_f32();
+    let (x0, x1) = (bounds.origin.x.as_f32(), bounds.origin.x.as_f32() + bounds.size.width.as_f32());
+    for pin in pins {
+        let y = bounds.origin.y.as_f32() + (pin.offset.y / h).clamp(0.0, 1.0) * bounds.size.height.as_f32();
+        let bus = is_bus_pin(pin, split);
+        // Each lead runs from its pin's edge to the near side of the spine.
+        let (a, b) = if pin.offset.x <= 1.0 { (x0, spine_l) } else { (spine_r, x1) };
+        let lead_w = if bus { 3.5 * z } else { (2.0 * z).max(1.3) };
+        let col = lead_hex(pin.color_hex);
+        paint_lead_segment(point(px(a), px(y)), point(px(b), px(y)), lead_w, col, style.alpha, window);
+    }
+}
+
+/// Bit numbers (0 = least significant) beside each bit lead. Hidden on tiny parts and below
+/// zoom 0.8 so they never drop under 11 px or collide.
+#[allow(clippy::too_many_arguments)]
+fn paint_bus_comb_bit_labels(
+    kind: &SchematicNodeKind,
+    bounds: Bounds<Pixels>,
+    node_size: Vec2,
+    pins: &[VectorPinStub],
+    split: bool,
+    style: HardwareNodeStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if style.zoom < 0.8 || node_size.x < 32.0 {
+        return;
+    }
+    let bit_pins: Vec<&VectorPinStub> = pins.iter().filter(|p| !is_bus_pin(p, split)).collect();
+    let h = node_size.y.max(1.0);
+    let u = if split { 0.74 } else { 0.26 };
+    let legend = scaled_rgba(theme::SILK_DIM, style.alpha);
+    for pin in &bit_pins {
+        let text = match kind {
+            // Splitter output `y{i}` carries `ranges[i]`.
+            SchematicNodeKind::Primitive(CellKind::Split { ranges }) => pin
+                .name
+                .strip_prefix('y')
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| ranges.get(i))
+                .map(|&(msb, lsb)| if msb == lsb { msb.to_string() } else { format!("{msb}:{lsb}") }),
+            // Joiner input `in{rank}` is bit `count - 1 - rank` (rank 0 = MSB).
+            _ => pin
+                .name
+                .strip_prefix("in")
+                .and_then(|r| r.parse::<usize>().ok())
+                .and_then(|r| bit_pins.len().checked_sub(r + 1))
+                .map(|bit| bit.to_string()),
+        };
+        let Some(text) = text else { continue };
+        let y = bounds.origin.y.as_f32() + (pin.offset.y / h) * bounds.size.height.as_f32();
+        let center = point(uv(bounds, u, 0.0).x, px(y - 6.5 * style.zoom));
+        let font = theme::mono_font(FontWeight::MEDIUM);
+        paint_silk_text(window, cx, text, center, 11.0, style.zoom, font, legend, None);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Public Hardware Node Body Painters
 // ---------------------------------------------------------------------------
 
@@ -621,6 +713,12 @@ pub fn paint_hardware_node_body(
                 window.paint_path(path, scaled_rgba(accent, a));
             }
         }
+        HardwareSilhouetteKind::BusComb { split } => {
+            let spine = bus_spine(bounds, split);
+            let r = (2.0 * z).min(3.0);
+            paint_flat_rect(window, spine, r, body_fill(style));
+            sel_ring(window, spine, r);
+        }
         HardwareSilhouetteKind::DipIc => {
             let inset_x = (w * 0.09).clamp(3.0, 9.0);
             let inset_y = (h * 0.04).clamp(1.5, 4.0);
@@ -699,8 +797,14 @@ pub fn paint_hardware_node_full(
             }
         }
         HardwareSilhouetteKind::DipIc => (0.10, 0.90),
+        // Comb leads stop at the spine instead (`paint_bus_comb_leads`).
+        HardwareSilhouetteKind::BusComb { .. } => (0.0, 1.0),
     };
-    paint_gate_leads(bounds, node_size, pins, u_left, u_right, style, window);
+    if let HardwareSilhouetteKind::BusComb { split } = silhouette {
+        paint_bus_comb_leads(bounds, node_size, pins, split, style, window);
+    } else {
+        paint_gate_leads(bounds, node_size, pins, u_left, u_right, style, window);
+    }
 
     // 2. Flat body
     paint_hardware_node_body(kind, bounds, style, window);
@@ -953,6 +1057,9 @@ pub fn paint_hardware_node_full(
                 scaled_rgba(col, a),
                 Some(bounds),
             );
+        }
+        HardwareSilhouetteKind::BusComb { split } => {
+            paint_bus_comb_bit_labels(kind, bounds, node_size, pins, split, style, window, cx);
         }
         HardwareSilhouetteKind::DipIc => {
             paint_silk_text(
@@ -1242,8 +1349,6 @@ fn dip_ic_title(kind: &SchematicNodeKind) -> String {
             CellKind::Eq => "EQ".into(),
             CellKind::Lt => "LT".into(),
             CellKind::Ltu => "LTU".into(),
-            CellKind::Split { .. } => "SPLIT".into(),
-            CellKind::Concat => "CAT".into(),
             CellKind::Sram { depth, width } => format!("RAM {depth}x{width}"),
             CellKind::Rom { width, .. } => format!("ROM x{width}"),
             CellKind::CustomInst { component_id, .. } => component_id.clone(),
@@ -1285,6 +1390,8 @@ pub fn short_dock_glyph(kind: &SchematicNodeKind) -> &'static str {
             CellKind::Add => "ADD",
             CellKind::Sub => "SUB",
             CellKind::Sram { .. } => "SRAM",
+            CellKind::Split { .. } => "SPLIT",
+            CellKind::Concat => "JOIN",
             CellKind::Const(v) => {
                 if v.to_u128() != Some(0) {
                     "VCC"

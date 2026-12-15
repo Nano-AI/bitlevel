@@ -651,7 +651,78 @@ impl GameController {
             },
             other => other,
         };
-        self.place_component(kind, label, world_pos)
+        let id = self.place_component(kind, label, world_pos);
+        if self.schematic.node(id).and_then(|n| bus_adapter_is_split(&n.kind)).is_some() {
+            self.resize_bus_adapter(id, self.default_bus_width());
+            self.sync_and_simulate();
+        }
+        id
+    }
+
+    /// Re-pin a splitter / joiner to `bits` bit pins. Bit pins keep their index and position, so
+    /// existing bit wires stay attached; callers make sure no wire sits on the bus pin or on a
+    /// bit that would disappear.
+    fn resize_bus_adapter(&mut self, id: NodeId, bits: usize) {
+        let Some(node) = self.schematic.nodes.iter_mut().find(|n| n.id == id) else {
+            return;
+        };
+        let Some(split) = bus_adapter_is_split(&node.kind) else {
+            return;
+        };
+        if split {
+            node.kind = splitter_kind(bits);
+        }
+        (node.size, node.pins) = bus_adapter_geometry(split, bits);
+    }
+
+    /// Can the bus pin `pin` of a splitter / joiner take a `bits`-wide bus by resizing the part?
+    /// Only while its bus pin is free and every wired bit still exists afterwards.
+    fn adapter_can_take(&self, pin: PinId, bits: usize) -> bool {
+        let Some(node) = self.schematic.node(pin.node) else {
+            return false;
+        };
+        let Some(split) = bus_adapter_is_split(&node.kind) else {
+            return false;
+        };
+        let count = node.pins.len();
+        if adapter_bit_of(split, count, pin.index as usize).is_some() {
+            return false;
+        }
+        self.schematic
+            .wires
+            .iter()
+            .flat_map(|w| [w.from, w.to])
+            .filter(|p| p.node == pin.node)
+            .all(|p| adapter_bit_of(split, count, p.index as usize).is_some_and(|bit| bit < bits))
+    }
+
+    /// Width check for a wire between `a` and `b`: `Ok(None)` when widths match, `Ok(Some(..))`
+    /// when a splitter / joiner must first resize to fit, `Err` with the hover line for `b`.
+    fn wire_width_fit(&self, a: PinId, b: PinId) -> Result<Option<(NodeId, usize)>, &'static str> {
+        let width = |p: PinId| {
+            self.schematic
+                .node(p.node)
+                .and_then(|n| n.pins.get(p.index as usize))
+                .map(|l| l.width)
+        };
+        let (Some(wa), Some(wb)) = (width(a), width(b)) else {
+            return Ok(None);
+        };
+        if wa == wb {
+            return Ok(None);
+        }
+        for (pin, bits) in [(b, wa), (a, wb)] {
+            if bits > 1 && self.adapter_can_take(pin, bits) {
+                return Ok(Some((pin.node, bits)));
+            }
+        }
+        Err(needs_width_text(wb))
+    }
+
+    /// Why a wire from `from` can't end on `to` because of bus width ("Needs a 1-bit wire…"),
+    /// or `None` when it fits (possibly after a splitter / joiner resizes itself).
+    pub fn wire_width_problem(&self, from: PinId, to: PinId) -> Option<&'static str> {
+        self.wire_width_fit(from, to).err()
     }
 
     /// Delete a single wire by its [`WireId`] with one undo snapshot and immediate re-simulation.
@@ -725,9 +796,7 @@ impl GameController {
     /// 1–2 focused gates (e.g. `NAND` on `1.01`/`1.02`) and expand naturally by tier.
     /// In Sandbox / Free Explore (`PlayMode::Sandbox`), returns the full interactive kit.
     pub fn unlocked_dock_kinds(&self) -> Vec<SchematicNodeKind> {
-        let free_mode = self.screen == AppScreen::Sandbox
-            || self.save_bundle.progress.play_mode == PlayMode::Sandbox;
-        if free_mode {
+        if self.is_free_build() {
             return full_dock_kit();
         }
 
@@ -818,7 +887,27 @@ impl GameController {
             kinds.push(SchematicNodeKind::Probe { label: "P".into() });
         }
 
+        // Splitter + joiner arrive with the first mission that has a multi-bit port (1.06).
+        if spec.ports.iter().any(|p| p.width > 1) || has("SPLIT", 1, 6) {
+            kinds.push(splitter_kind(TRAY_BUS_BITS));
+            kinds.push(joiner_kind());
+        }
+
         kinds
+    }
+
+    /// Sandbox / free explore: every part is in the tray.
+    pub fn is_free_build(&self) -> bool {
+        self.screen == AppScreen::Sandbox
+            || self.save_bundle.progress.play_mode == PlayMode::Sandbox
+            || self.active_level().is_none()
+    }
+
+    /// Bits a freshly placed splitter / joiner starts with: the widest bus port of the mission.
+    fn default_bus_width(&self) -> usize {
+        self.active_level()
+            .and_then(|spec| spec.ports.iter().map(|p| p.width).filter(|&w| w > 1).max())
+            .unwrap_or(8)
     }
 
     /// Returns `true` when the Code Editor toggle should be surfaced in the minimal top bar.
@@ -1088,7 +1177,8 @@ impl GameController {
         self.hardware_displays.serial_crt = crt;
     }
 
-    /// Connect two schematic pins with a Manhattan-routed orthogonal wire.
+    /// Connect two schematic pins with a Manhattan-routed orthogonal wire. Refuses mismatched
+    /// widths (see [`Self::wire_width_problem`]) unless a splitter / joiner can resize to fit.
     pub fn connect_pins(&mut self, from: PinId, to: PinId) -> Option<WireId> {
         if from == to || from.node == to.node {
             return None;
@@ -1103,18 +1193,16 @@ impl GameController {
             return None;
         }
 
-        let from_pin = self
-            .schematic
-            .node(from.node)?
-            .pins
-            .get(from.index as usize)?
-            .clone();
-        let to_pin = self
-            .schematic
-            .node(to.node)?
-            .pins
-            .get(to.index as usize)?
-            .clone();
+        self.schematic.node(from.node)?.pins.get(from.index as usize)?;
+        self.schematic.node(to.node)?.pins.get(to.index as usize)?;
+        let resize = self.wire_width_fit(from, to).ok()?;
+        self.push_undo();
+        if let Some((node, bits)) = resize {
+            self.resize_bus_adapter(node, bits);
+        }
+
+        let from_pin = self.schematic.node(from.node)?.pins[from.index as usize].clone();
+        let to_pin = self.schematic.node(to.node)?.pins[to.index as usize].clone();
 
         // Normalize direction so output drives input when applicable
         let (src, dst, width) = if from_pin.dir == PortDir::Input && to_pin.dir == PortDir::Output {
@@ -1128,7 +1216,6 @@ impl GameController {
         let mid_x = ((p0.x + p1.x) * 0.5 / 16.0).round() * 16.0;
         let waypoints = vec![Vec2::new(mid_x, p0.y), Vec2::new(mid_x, p1.y)];
 
-        self.push_undo();
         let wid = self.schematic.add_wire(src, dst, width, waypoints);
         self.wiring_from_pin = None;
         self.sync_and_simulate();
@@ -2472,6 +2559,8 @@ fn full_dock_kit() -> Vec<SchematicNodeKind> {
         SchematicNodeKind::Primitive(CellKind::Const(LogicVec::ones(1))),
         SchematicNodeKind::Primitive(CellKind::Const(LogicVec::zeros(1))),
         SchematicNodeKind::Probe { label: "P".into() },
+        splitter_kind(TRAY_BUS_BITS),
+        joiner_kind(),
     ]
 }
 
@@ -2784,8 +2873,99 @@ pub fn default_geometry_for_kind(
     }
 }
 
+/// Bits shown on a splitter / joiner card in the tray; placing one resizes it to the mission's bus.
+pub const TRAY_BUS_BITS: usize = 4;
+
+/// A splitter: one `bits`-wide bus in, one wire per bit out (`y{i}` carries bit `i`).
+pub fn splitter_kind(bits: usize) -> SchematicNodeKind {
+    SchematicNodeKind::Primitive(CellKind::Split {
+        ranges: (0..bits.max(1)).map(|i| (i, i)).collect(),
+    })
+}
+
+/// A joiner: one wire per bit in, one bus out.
+pub fn joiner_kind() -> SchematicNodeKind {
+    SchematicNodeKind::Primitive(CellKind::Concat)
+}
+
+/// `Some(true)` for a splitter, `Some(false)` for a joiner, `None` for anything else.
+pub fn bus_adapter_is_split(kind: &SchematicNodeKind) -> Option<bool> {
+    match kind {
+        SchematicNodeKind::Primitive(CellKind::Split { .. }) => Some(true),
+        SchematicNodeKind::Primitive(CellKind::Concat) => Some(false),
+        _ => None,
+    }
+}
+
+/// Pin layout of a splitter (`split`) or joiner with `bits` bit pins, bit 0 on top.
+///
+/// Splitter: pin 0 is the bus input `a`, pin `1 + i` is bit `i` (`y{i}`, the engine's slice name).
+/// Joiner: pin `i` is bit `i`, the last pin is the bus output `y`. Concat reads its inputs in
+/// name order as MSB first, so bit `i` is named `in{bits-1-i:03}`.
+pub fn bus_adapter_geometry(split: bool, bits: usize) -> (Vec2, Vec<PinLayout>) {
+    const W: f32 = 48.0;
+    const ROW: f32 = 16.0;
+    let bits = bits.max(1);
+    let h = ROW * (bits as f32 + 1.0);
+    let bus_y = (h * 0.5 / ROW).round() * ROW;
+    let bit_y = |i: usize| ROW * (i as f32 + 1.0);
+    let bus = |dir, x| PinLayout {
+        name: if split { "a" } else { "y" }.into(),
+        dir,
+        width: bits,
+        offset: Vec2::new(x, bus_y),
+    };
+    let pins = if split {
+        std::iter::once(bus(PortDir::Input, 0.0))
+            .chain((0..bits).map(|i| PinLayout {
+                name: format!("y{i}"),
+                dir: PortDir::Output,
+                width: 1,
+                offset: Vec2::new(W, bit_y(i)),
+            }))
+            .collect()
+    } else {
+        (0..bits)
+            .map(|i| PinLayout {
+                name: format!("in{:03}", bits - 1 - i),
+                dir: PortDir::Input,
+                width: 1,
+                offset: Vec2::new(0.0, bit_y(i)),
+            })
+            .chain(std::iter::once(bus(PortDir::Output, W)))
+            .collect()
+    };
+    (Vec2::new(W, h), pins)
+}
+
+/// Bit pin index → bit number on a splitter (`split`) or joiner; `None` for the bus pin.
+fn adapter_bit_of(split: bool, pin_count: usize, index: usize) -> Option<usize> {
+    if split {
+        index.checked_sub(1)
+    } else {
+        (index + 1 < pin_count).then_some(index)
+    }
+}
+
+/// Hover line for a pin that refuses a wire of the wrong width.
+fn needs_width_text(bits: usize) -> &'static str {
+    // ponytail: fixed table of the widths the campaign uses; add a row when a mission needs one.
+    match bits {
+        1 => "Needs a 1-bit wire. Split the bus first",
+        2 => "Needs a 2-bit bus",
+        3 => "Needs a 3-bit bus",
+        4 => "Needs a 4-bit bus",
+        7 => "Needs a 7-bit bus",
+        8 => "Needs an 8-bit bus",
+        16 => "Needs a 16-bit bus",
+        _ => "Bus widths must match",
+    }
+}
+
 fn default_primitive_geometry(kind: &CellKind) -> (Vec2, Vec<PinLayout>) {
     match kind {
+        CellKind::Split { ranges } => bus_adapter_geometry(true, ranges.len()),
+        CellKind::Concat => bus_adapter_geometry(false, TRAY_BUS_BITS),
         CellKind::Not | CellKind::Buf => (
             Vec2::new(64.0, 40.0),
             vec![
@@ -2947,6 +3127,10 @@ fn default_primitive_geometry(kind: &CellKind) -> (Vec2, Vec<PinLayout>) {
         ),
     }
 }
+
+#[cfg(test)]
+#[path = "controller_bus_tests.rs"]
+mod bus_tests;
 
 #[cfg(test)]
 mod tests {
