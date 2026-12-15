@@ -810,7 +810,8 @@ impl GameController {
             .0
             .split('.')
             .nth(1)
-            .and_then(|s| s.parse::<u32>().ok())
+            // Warm-up ids like "1.05a" sit right after their numbered neighbour.
+            .and_then(|s| s.trim_end_matches(char::is_alphabetic).parse::<u32>().ok())
             .unwrap_or(1);
         let unlocked_set = &self.save_bundle.progress.unlocked_components;
 

@@ -740,6 +740,8 @@ fn why_it_matters(level: &str) -> &'static str {
     match level {
         "1.01" => "Real launch consoles use this two-key rule: one key alone can never fire.",
         "1.02" => "Every CPU is full of inverters like this one: it's how a 0 becomes a 1.",
+        "1.02a" => "Flipping both inputs of a NAND gives OR: one gate type can build everything.",
+        "1.05a" => "This chooser is the basic part of every multiplexer inside a CPU.",
         "1.03" => "AND and OR are how chips combine conditions; every safety interlock works this way.",
         "1.04" => "XOR is how hardware compares bits: it sits inside every equality check and adder.",
         "1.05" => "Real alarm logic is minimized like this: fewer gates make a cheaper, faster chip.",

@@ -148,7 +148,7 @@ pub fn render(
                                         };
                                         app.controller.set_play_mode(next);
                                         let msg = if next == PlayMode::Sandbox {
-                                            "Free explore enabled. All 86 levels and 25 Reference ICs are available."
+                                            "Free explore enabled. Every level and all 25 Reference ICs are available."
                                         } else {
                                             "Guided campaign progression restored."
                                         };
