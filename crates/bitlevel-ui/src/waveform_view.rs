@@ -16,26 +16,32 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
-// Oscilloscope Visual Constants & Layout Metrics
+// Oscilloscope Visual Constants & Layout Metrics ("Anodized Silicon Bench")
 // ---------------------------------------------------------------------------
 
-const SCOPE_BG: u32 = 0x090C12;
-const SCOPE_ROW_ALT: u32 = 0x0C1018;
-const RULER_BG: u32 = 0x0E131D;
-const GRID_MINOR: u32 = 0x151D2B;
-const GRID_MAJOR: u32 = 0x202C40;
+const SCOPE_BG: u32 = theme::BG_RECESSED;
+const SCOPE_ROW_ALT: u32 = theme::BG_CANVAS;
+const RULER_BG: u32 = theme::BG_VOID;
+const GRID_MINOR: u32 = theme::GRID_MINOR;
+const GRID_MAJOR: u32 = theme::GRID_MAJOR;
+const PROTO_LANE_BG: u32 = 0x13161A;
+const ROW_DIVIDER: u32 = 0x20242B;
+const GUTTER_ROW_ALT: u32 = 0x1E2127;
 
-const SIG_ZERO_HEX: u32 = 0x475569;
-const SIG_ONE_HEX: u32 = 0x10B981;
-const SIG_X_HEX: u32 = 0xF59E0B;
-const SIG_Z_HEX: u32 = 0x8B5CF6;
-const SIG_BUS_HEX: u32 = 0x38BDF8;
-const SCRUB_CURSOR_HEX: u32 = 0x38BDF8;
+const SIG_ZERO_HEX: u32 = theme::SIG_LOW;
+const SIG_ONE_HEX: u32 = theme::SIG_HIGH;
+const SIG_X_HEX: u32 = theme::SIG_X;
+const SIG_Z_HEX: u32 = theme::SIG_Z;
+const SIG_BUS_HEX: u32 = theme::ACCENT_AMBER;
+const SCRUB_CURSOR_HEX: u32 = theme::ACCENT_AMBER;
+const PROTO_COPPER_HEX: u32 = 0xE07A5F;
+const PROTO_MINT_HEX: u32 = 0x52D1B8;
 
-const RULER_H: f32 = 24.0;
-const PROTO_LANE_H: f32 = 28.0;
-const SIGNAL_ROW_H: f32 = 30.0;
-const GUTTER_W: f32 = 196.0;
+const TOOLBAR_H: f32 = 30.0;
+const RULER_H: f32 = 22.0;
+const PROTO_LANE_H: f32 = 26.0;
+const SIGNAL_ROW_H: f32 = 28.0;
+const GUTTER_W: f32 = 188.0;
 const MIN_PX_PER_CYCLE: f32 = 8.0;
 const MAX_PX_PER_CYCLE: f32 = 112.0;
 
@@ -172,10 +178,12 @@ fn protocol_accent(frame: &ProtocolFrame) -> u32 {
     match frame.protocol {
         ProtocolKind::Uart => SIG_ONE_HEX,
         ProtocolKind::Spi => SIG_BUS_HEX,
-        ProtocolKind::I2c => SIG_X_HEX,
+        ProtocolKind::I2c => theme::PIN_GOLD,
         ProtocolKind::Pwm | ProtocolKind::Ws2812b => SIG_Z_HEX,
-        ProtocolKind::Can | ProtocolKind::Ps2 | ProtocolKind::Jtag | ProtocolKind::Swd => 0xFB7185,
-        ProtocolKind::UsbLs | ProtocolKind::Ethernet10M | ProtocolKind::Mystery => 0x2DD4BF,
+        ProtocolKind::Can | ProtocolKind::Ps2 | ProtocolKind::Jtag | ProtocolKind::Swd => {
+            PROTO_COPPER_HEX
+        }
+        ProtocolKind::UsbLs | ProtocolKind::Ethernet10M | ProtocolKind::Mystery => PROTO_MINT_HEX,
     }
 }
 
@@ -341,7 +349,7 @@ fn paint_waveform_canvas(
                     point(origin.x, px(row_y + SIGNAL_ROW_H - 1.0)),
                     size(px(width), px(1.0)),
                 ),
-                rgb(0x141B28),
+                rgb(ROW_DIVIDER),
             ));
         }
 
@@ -407,7 +415,7 @@ fn paint_waveform_canvas(
                     point(origin.x, px(lane_y)),
                     size(px(width), px(PROTO_LANE_H)),
                 ),
-                rgb(0x0B111C),
+                rgb(PROTO_LANE_BG),
             ));
             window.paint_quad(fill(
                 Bounds::new(
@@ -636,7 +644,7 @@ fn paint_single_bit_trace(
                 }
             }
             LogicBit::X => {
-                // Amber unknown band with top/bottom borders
+                // Vermilion unknown band with top/bottom borders
                 window.paint_quad(quad(
                     Bounds::new(
                         point(px(cx0), px(y_hi + 1.0)),
@@ -650,7 +658,7 @@ fn paint_single_bit_trace(
                 ));
             }
             LogicBit::Z => {
-                // Violet dashed mid-level high-impedance centerline
+                // Quartz Ice dashed mid-level high-impedance centerline
                 let mut pb = PathBuilder::stroke(px(1.6)).dash_array(&[px(4.0), px(3.0)]);
                 pb.move_to(point(px(cx0), px(y_mid)));
                 pb.line_to(point(px(cx1), px(y_mid)));
@@ -772,11 +780,11 @@ fn render_oscilloscope_toolbar(
         .items_center()
         .justify_between()
         .gap_2()
-        .px_3()
-        .py_1()
+        .h(px(TOOLBAR_H))
+        .px_2p5()
         .min_w_0()
         .overflow_hidden()
-        .bg(rgb(theme::BG_TOOLBAR))
+        .bg(rgb(theme::BG_CHROME))
         .border_b_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
@@ -788,6 +796,7 @@ fn render_oscilloscope_toolbar(
                 .min_w_0()
                 .child(
                     div()
+                        .font_family("Menlo")
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_SECONDARY))
@@ -796,17 +805,17 @@ fn render_oscilloscope_toolbar(
                 )
                 .child(
                     div()
-                        .px_2()
-                        .py(px(2.0))
+                        .px_1p5()
+                        .py(px(1.5))
                         .rounded_sm()
-                        .bg(rgb(theme::BG_SURFACE))
+                        .bg(rgb(theme::BG_RECESSED))
                         .border_1()
                         .border_color(rgb(if scrub_cycle.is_some() {
                             SCRUB_CURSOR_HEX
                         } else {
                             theme::BORDER_DEFAULT
                         }))
-                        .text_xs()
+                        .text_size(px(10.5))
                         .font_family("Menlo")
                         .font_weight(FontWeight::SEMIBOLD)
                         .whitespace_nowrap()
@@ -815,29 +824,32 @@ fn render_oscilloscope_toolbar(
                         } else {
                             theme::TEXT_PRIMARY
                         }))
-                        .child(format!("Cycle {display_cycle} / {total_cycles}")),
+                        .child(format!("@{display_cycle}/{total_cycles}")),
                 )
                 .children(scrub_cycle.map(|_| {
-                    theme::action_btn("wf-live-head", "Return to live", Some(SCRUB_CURSOR_HEX))
+                    theme::action_btn("wf-live-head", "Live", Some(SCRUB_CURSOR_HEX))
+                        .h(px(22.0))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.controller.scrub_to_cycle(None);
                             cx.notify();
                         }))
                 }))
-                .children(hovered_cycle.filter(|&hc| Some(hc) != scrub_cycle && total_cycles > 0).map(
-                    |hc| {
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(rgb(theme::BG_SURFACE))
-                            .text_size(px(10.0))
-                            .font_family("Menlo")
-                            .whitespace_nowrap()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!("Cursor @{hc}"))
-                    },
-                ))
+                .children(
+                    hovered_cycle
+                        .filter(|&hc| Some(hc) != scrub_cycle && total_cycles > 0)
+                        .map(|hc| {
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(rgb(theme::BG_RECESSED))
+                                .text_size(px(10.0))
+                                .font_family("Menlo")
+                                .whitespace_nowrap()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(format!("@{hc}"))
+                        }),
+                )
                 .child(
                     div()
                         .text_size(px(10.0))
@@ -852,91 +864,126 @@ fn render_oscilloscope_toolbar(
                             "{frame_count} {}",
                             if frame_count == 1 { "frame" } else { "frames" }
                         ),
-                        rgb(0x2DD4BF),
+                        rgb(PROTO_MINT_HEX),
                     )
                 })),
         )
         .child(
-            // Center: Stepping Transport Controls (restrained default emphasis)
+            // Center: Compact Stepping Transport Controls
             div()
                 .h_flex()
                 .items_center()
                 .gap_1()
                 .flex_shrink_0()
-                .child(theme::action_btn("wf-step-1", "Step +1", None).on_click(cx.listener(
-                    |app, _, _, cx| {
-                        app.controller.step_clock();
-                        cx.notify();
-                    },
-                )))
-                .child(theme::action_btn("wf-run-16", "Run +16", None).on_click(cx.listener(
-                    |app, _, _, cx| {
-                        app.controller.run_cycles(16);
-                        cx.notify();
-                    },
-                )))
-                .child(theme::action_btn("wf-run-64", "Run +64", None).on_click(cx.listener(
-                    |app, _, _, cx| {
-                        app.controller.run_cycles(64);
-                        cx.notify();
-                    },
-                )))
-                .child(theme::action_btn("wf-reset", "Reset", None).on_click(cx.listener(
-                    |app, _, _, cx| {
-                        app.controller.reset_sim();
-                        cx.notify();
-                    },
-                ))),
+                .child(
+                    theme::action_btn("wf-step-1", "+1", None)
+                        .h(px(22.0))
+                        .px_2()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.controller.step_clock();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    theme::action_btn("wf-run-16", "+16", None)
+                        .h(px(22.0))
+                        .px_2()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.controller.run_cycles(16);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    theme::action_btn("wf-run-64", "+64", None)
+                        .h(px(22.0))
+                        .px_2()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.controller.run_cycles(64);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    theme::action_btn("wf-reset", "Reset", None)
+                        .h(px(22.0))
+                        .px_2()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.controller.reset_sim();
+                            cx.notify();
+                        })),
+                ),
         )
         .child(
-            // Right: Zoom Controls + VCD Export
+            // Right: Zoom Controls + VCD Export + Pop-Out Close (`×`)
             div()
                 .h_flex()
                 .items_center()
                 .gap_1()
                 .flex_shrink_0()
-                .child(theme::action_btn("wf-zoom-out", "−", None).on_click(cx.listener(
-                    move |_app, _, _, cx| {
-                        ui_zoom_out.update(cx, |s, _| {
-                            s.px_per_cycle =
-                                (s.px_per_cycle * 0.78).clamp(MIN_PX_PER_CYCLE, MAX_PX_PER_CYCLE);
-                        });
-                        cx.notify();
-                    },
-                )))
-                .child(theme::action_btn("wf-zoom-in", "+", None).on_click(cx.listener(
-                    move |_app, _, _, cx| {
-                        ui_zoom_in.update(cx, |s, _| {
-                            s.px_per_cycle =
-                                (s.px_per_cycle * 1.28).clamp(MIN_PX_PER_CYCLE, MAX_PX_PER_CYCLE);
-                        });
-                        cx.notify();
-                    },
-                )))
-                .child(theme::action_btn("wf-zoom-fit", "Fit", None).on_click(cx.listener(
-                    move |app, _, _, cx| {
-                        let cycles = app.controller.waveform.total_cycles.max(1) as f32;
-                        ui_fit.update(cx, |s, _| {
-                            let w = (s.canvas_bounds.get().size.width.as_f32() - 24.0).max(120.0);
-                            s.px_per_cycle =
-                                (w / cycles).clamp(MIN_PX_PER_CYCLE, MAX_PX_PER_CYCLE);
-                            s.scroll_px = 0.0;
-                        });
-                        cx.notify();
-                    },
-                )))
-                .child(div().w(px(1.0)).h_4().mx_1().bg(rgb(theme::BORDER_SUBTLE)))
                 .child(
-                    theme::action_btn("wf-export-vcd", "Export VCD", None).on_click(cx.listener(
-                        |app, _, _, cx| match app.controller.export_vcd(None) {
-                            Ok(path) => app.set_status(
-                                format!("Exported IEEE VCD waveform to {}.", path.display()),
-                                false,
-                                cx,
-                            ),
-                            Err(err) => app.set_status(err, true, cx),
-                        },
-                    )),
+                    theme::action_btn("wf-zoom-out", "−", None)
+                        .h(px(22.0))
+                        .px_1p5()
+                        .on_click(cx.listener(move |_app, _, _, cx| {
+                            ui_zoom_out.update(cx, |s, _| {
+                                s.px_per_cycle = (s.px_per_cycle * 0.78)
+                                    .clamp(MIN_PX_PER_CYCLE, MAX_PX_PER_CYCLE);
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    theme::action_btn("wf-zoom-in", "+", None)
+                        .h(px(22.0))
+                        .px_1p5()
+                        .on_click(cx.listener(move |_app, _, _, cx| {
+                            ui_zoom_in.update(cx, |s, _| {
+                                s.px_per_cycle = (s.px_per_cycle * 1.28)
+                                    .clamp(MIN_PX_PER_CYCLE, MAX_PX_PER_CYCLE);
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    theme::action_btn("wf-zoom-fit", "Fit", None)
+                        .h(px(22.0))
+                        .px_2()
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let cycles = app.controller.waveform.total_cycles.max(1) as f32;
+                            ui_fit.update(cx, |s, _| {
+                                let w =
+                                    (s.canvas_bounds.get().size.width.as_f32() - 24.0).max(120.0);
+                                s.px_per_cycle =
+                                    (w / cycles).clamp(MIN_PX_PER_CYCLE, MAX_PX_PER_CYCLE);
+                                s.scroll_px = 0.0;
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(div().w(px(1.0)).h_3p5().mx_1().bg(rgb(theme::BORDER_SUBTLE)))
+                .child(
+                    theme::action_btn("wf-export-vcd", "Export VCD", None)
+                        .h(px(22.0))
+                        .px_2()
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            match app.controller.export_vcd(None) {
+                                Ok(path) => app.set_status(
+                                    format!("Exported IEEE VCD waveform to {}.", path.display()),
+                                    false,
+                                    cx,
+                                ),
+                                Err(err) => app.set_status(err, true, cx),
+                            }
+                        })),
+                )
+                .child(div().w(px(1.0)).h_3p5().mx_0p5().bg(rgb(theme::BORDER_SUBTLE)))
+                .child(
+                    theme::icon_toggle_btn("wf-close-popout", "×", false)
+                        .h(px(22.0))
+                        .min_w(px(22.0))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.active_popout = None;
+                            cx.notify();
+                        })),
                 ),
         )
 }
@@ -980,7 +1027,7 @@ fn render_signal_gutter(
                 .items_center()
                 .justify_between()
                 .px_2()
-                .bg(rgb(0x0D1522))
+                .bg(rgb(PROTO_LANE_BG))
                 .border_b_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
                 .child(
@@ -993,13 +1040,14 @@ fn render_signal_gutter(
                                 .w(px(6.0))
                                 .h(px(6.0))
                                 .rounded_full()
-                                .bg(rgb(0x2DD4BF)),
+                                .bg(rgb(PROTO_MINT_HEX)),
                         )
                         .child(
                             div()
+                                .font_family("Menlo")
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0x2DD4BF))
+                                .text_color(rgb(PROTO_MINT_HEX))
                                 .child("PROTOCOL"),
                         ),
                 )
@@ -1020,7 +1068,7 @@ fn render_signal_gutter(
             None => ("—".into(), theme::TEXT_MUTED),
         };
         let row_bg = if idx % 2 == 1 {
-            0x131823
+            GUTTER_ROW_ALT
         } else {
             theme::BG_SURFACE
         };
@@ -1035,7 +1083,7 @@ fn render_signal_gutter(
                 .px_2()
                 .bg(rgb(row_bg))
                 .border_b_1()
-                .border_color(rgb(0x161D2B))
+                .border_color(rgb(ROW_DIVIDER))
                 .child(
                     div()
                         .h_flex()
@@ -1061,7 +1109,7 @@ fn render_signal_gutter(
                                 .flex_shrink_0()
                                 .px_1()
                                 .rounded_sm()
-                                .bg(rgb(theme::BG_PANEL))
+                                .bg(rgb(theme::BG_RECESSED))
                                 .text_size(px(9.0))
                                 .font_family("Menlo")
                                 .text_color(rgb(theme::TEXT_MUTED))
@@ -1074,10 +1122,10 @@ fn render_signal_gutter(
                         .px(px(5.0))
                         .py(px(1.0))
                         .rounded_sm()
-                        .bg(rgb(0x0B0F17))
+                        .bg(rgb(theme::BG_VOID))
                         .border_1()
                         .border_color(rgb(val_col))
-                        .text_size(px(10.5))
+                        .text_size(px(10.0))
                         .font_family("Menlo")
                         .font_weight(FontWeight::BOLD)
                         .whitespace_nowrap()
@@ -1204,6 +1252,7 @@ pub fn render(
         let ui_down = ui_state.clone();
         let ui_move = ui_state.clone();
         let ui_up = ui_state.clone();
+        let ui_up_out = ui_state.clone();
         let ui_scroll = ui_state.clone();
 
         let trace_canvas = div()
@@ -1278,18 +1327,27 @@ pub fn render(
                     ui_up.update(cx, |s, _| s.scrubbing = false);
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |_app, _ev: &MouseUpEvent, _window, cx| {
+                    ui_up_out.update(cx, |s, _| s.scrubbing = false);
+                }),
+            )
             .on_scroll(cx.listener(move |app, ev: &ScrollEvent, _window, cx| {
-                let (dx, dy) = match ev.delta {
-                    ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
-                    ScrollDelta::Lines(l) => (l.x * 28.0, l.y * 28.0),
-                };
                 let total_c = app.controller.waveform.total_cycles.max(1) as f32;
                 ui_scroll.update(cx, |s, _| {
                     if ev.modifiers.control || ev.modifiers.platform || ev.modifiers.shift {
-                        let factor = if dy > 0.0 { 1.12 } else { 0.89 };
+                        let factor = match ev.delta {
+                            ScrollDelta::Pixels(p) => (p.y.as_f32() * 0.006).exp().clamp(0.84, 1.18),
+                            ScrollDelta::Lines(l) => 1.12_f32.powf(l.y.clamp(-4.0, 4.0)),
+                        };
                         s.px_per_cycle =
                             (s.px_per_cycle * factor).clamp(MIN_PX_PER_CYCLE, MAX_PX_PER_CYCLE);
                     } else {
+                        let (dx, dy) = match ev.delta {
+                            ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
+                            ScrollDelta::Lines(l) => (l.x * 28.0, l.y * 28.0),
+                        };
                         let pan_delta = if dx.abs() > 0.1 { -dx } else { -dy };
                         let view_w = s.canvas_bounds.get().size.width.as_f32().max(120.0);
                         let max_scroll = (total_c * s.px_per_cycle - view_w + 48.0).max(0.0);
