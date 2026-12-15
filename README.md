@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="./assets/readme/board.png" width="100%" alt="Mission 1.02: a hatch switch wired through a NAND gate into the cargo hatch machine, whose warning beacon lights up">
+  <img src="./assets/readme/cpu.png" width="100%" alt="Mission 5.10: a tiny operating system written in C, compiled for the CPU you built, after 256 cycles with its registers and execution trace showing">
 </p>
 
 BitLevel is a free desktop game about how computers actually work. You start with one NAND gate and
@@ -19,7 +19,7 @@ engineering and math students, or nobody in particular. No prior hardware knowle
 <table>
   <tr>
     <td width="50%"><img src="./assets/readme/concept.png" alt="Concept card: the mission in plain words, the goal rewritten as logic, and a truth table to predict"></td>
-    <td width="50%"><img src="./assets/readme/success.png" alt="Success card after passing the test, with why the circuit matters and a next-mission button"></td>
+    <td width="50%"><img src="./assets/readme/success.png" alt="Mission 6.07 passed: UART console works, with a medal and a next-mission button"></td>
   </tr>
   <tr>
     <td><b>Learn one idea.</b> Each mission opens with what you're trying to do, the goal sentence
@@ -28,6 +28,11 @@ engineering and math students, or nobody in particular. No prior hardware knowle
     live, and passing the test tells you where this circuit lives in a real CPU.</td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="./assets/readme/hardware.png" width="100%" alt="Mission 4.10: Verilog for a cache tag checker, synthesized live into a comparator and an AND gate wired into the machine, passing 3 of 3 checks">
+</p>
+<p align="center"><sub>Write Verilog on the left, get real gates on the right. Mission 4.10 builds the hit check of a CPU cache.</sub></p>
 
 ## Why it's different
 
