@@ -17,7 +17,6 @@ use crate::materials::{self, Elevation, PlateKind};
 use crate::mission_bar;
 use crate::parts_bay::{self, PartCategory};
 use crate::payoff;
-use crate::schematic_canvas;
 use crate::tech_tree;
 use crate::theme;
 use crate::truth_table_strip;
@@ -26,7 +25,6 @@ use crate::waveform_view;
 use bitlevel_core::{LevelId, LevelMode, SchematicNodeKind, TierId};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::input::EditorState;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
@@ -855,88 +853,7 @@ impl BitLevelApp {
             contraptions::BAY_W
         };
 
-        let is_verilog_hw = self.controller.bench_mode == BenchMode::VerilogHw;
-
-        let main_stage: AnyElement = if is_verilog_hw && self.code_layout != CodeSplitMode::Full {
-            // In VERILOG -> HARDWARE mode, code stays on the left and live hardware on the right
-            h_resizable("vhw-code-board")
-                .child(resizable_panel().child(code_editor::render(self, window, cx)))
-                .child(resizable_panel().child(schematic_canvas::render(self, window, cx)))
-                .into_any_element()
-        } else {
-            match self.code_layout {
-                CodeSplitMode::Hidden => schematic_canvas::render(self, window, cx),
-                CodeSplitMode::Split => h_resizable("split-schematic-code")
-                    .child(resizable_panel().child(schematic_canvas::render(self, window, cx)))
-                    .child(resizable_panel().child(code_editor::render(self, window, cx)))
-                    .into_any_element(),
-                CodeSplitMode::Full => div()
-                    .relative()
-                    .size_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(code_editor::render(self, window, cx))
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(12.0))
-                            .right(px(14.0))
-                            .h_flex()
-                            .gap_1p5()
-                            .child(
-                                materials::plate_button(
-                                    "code-full-to-split",
-                                    "SPLIT VIEW",
-                                    PlateKind::Secondary,
-                                    false,
-                                )
-                                .h(px(28.0))
-                                .on_click(cx.listener(
-                                    |app, _, _, cx| {
-                                        app.code_layout = CodeSplitMode::Split;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                materials::plate_button(
-                                    "code-full-to-board",
-                                    "BOARD",
-                                    PlateKind::Secondary,
-                                    false,
-                                )
-                                .h(px(28.0))
-                                .on_click(cx.listener(
-                                    |app, _, _, cx| {
-                                        app.code_layout = CodeSplitMode::Hidden;
-                                        app.controller.active_tab = EditorTab::Schematic;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    )
-                    .into_any_element(),
-                CodeSplitMode::Float => div()
-                    .relative()
-                    .size_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(schematic_canvas::render(self, window, cx))
-                    .child(
-                        materials::panel(Elevation::Floating)
-                            .id("floating-code-modal")
-                            .absolute()
-                            .top(px(16.0))
-                            .right(px(16.0))
-                            .w(relative(0.58))
-                            .h(relative(0.76))
-                            .overflow_hidden()
-                            .border_color(rgb(theme::STEEL_RIM_HI))
-                            .child(code_editor::render(self, window, cx)),
-                    )
-                    .into_any_element(),
-            }
-        };
+        let main_stage = code_editor::render_stage(self, window, cx);
 
         let mission_bar = mission_bar::render(self, window, cx);
         let mode_selector = mission_bar::render_mode_selector(self, window, cx);
