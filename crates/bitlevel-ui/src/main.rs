@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod asic_floorplan;
+pub mod board_device;
 pub mod campaign_map;
 pub mod coachmarks;
 pub mod code_editor;
