@@ -35,7 +35,7 @@ fn main() -> anyhow::Result<()> {
     let launch_cfg = LaunchConfig::from_args(std::env::args().skip(1));
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             theme::register_fonts(cx);

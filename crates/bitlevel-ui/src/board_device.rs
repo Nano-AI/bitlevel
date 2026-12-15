@@ -25,6 +25,8 @@ use gpui_kit::*;
 const TERMINAL_STRIP: f32 = 16.0;
 /// Device width in world units: 8 board grid cells.
 const DEVICE_W: f32 = 128.0;
+/// Board footprint multiplier over the 128-unit design space.
+const DEVICE_SCALE: f32 = 2.0;
 /// Horizontal centre of the scene area (right of the terminal strip).
 const CX: f32 = (TERMINAL_STRIP + DEVICE_W) * 0.5;
 /// Left edge and width of the scene area.
@@ -94,15 +96,22 @@ pub fn snapshot(controller: &GameController) -> Option<DeviceSnapshot> {
 }
 
 impl DeviceSnapshot {
-    pub fn world_size(&self) -> (f32, f32) {
+    /// Scene design units (all scenes are authored in this space).
+    fn design_size(&self) -> (f32, f32) {
         match self.kind {
             ContraptionKind::DeckLights => (DEVICE_W, 192.0),
             _ => (DEVICE_W, 160.0),
         }
     }
 
+    /// Board footprint: the design scaled up so the machine reads as the hero of the board.
+    pub fn world_size(&self) -> (f32, f32) {
+        let (w, h) = self.design_size();
+        (w * DEVICE_SCALE, h * DEVICE_SCALE)
+    }
+
     pub fn paint(&self, screen_bounds: Bounds<Pixels>, zoom: f32, window: &mut Window) {
-        let (ww, wh) = self.world_size();
+        let (ww, wh) = self.design_size();
         let s = if screen_bounds.size.width.as_f32() > 0.0 {
             screen_bounds.size.width.as_f32() / ww
         } else {
@@ -181,7 +190,6 @@ fn scene_launch(p: &mut Pen, d: &DeviceSnapshot) -> String {
     let m = d.ease("y", safe == Some(false));
 
     p.lamp(104.0, 22.0, 7.0, safe, theme::LAMP_AMBER_BOT);
-    p.text("Safe", 104.0, 38.0, 11.0, theme::INK_3, Align::Center);
 
     // Ground, earth and the silo shaft.
     p.rect(SX, 96.0, SW, 40.0, 0.0, theme::STEEL_700);
@@ -742,8 +750,9 @@ impl Pen<'_> {
             });
     }
 
+    /// UI labels scale with the board but not with DEVICE_SCALE, so captions stay ~13px at 100%.
     fn text(&mut self, s: &str, x: f32, y: f32, size: f32, hex: u32, align: Align) {
-        self.glyphs(s, x, y, size, hex, UI_FONT, align);
+        self.glyphs(s, x, y, size * 1.2 / DEVICE_SCALE, hex, UI_FONT, align);
     }
 
     fn mono(&mut self, s: &str, x: f32, y: f32, size: f32, hex: u32, align: Align) {
@@ -817,10 +826,11 @@ mod tests {
         ] {
             assert!(has_scene(kind));
             let (w, h) = snap(kind).world_size();
-            // 8 grid cells wide (16 units each), whole cells tall, terminal strip ≈ 12% of width.
-            assert_eq!(w, 128.0);
+            // Whole grid cells (16 units each); terminal strip ≈ 12% of the design width.
+            assert_eq!(w, DEVICE_W * DEVICE_SCALE);
+            assert_eq!(w % 16.0, 0.0);
             assert_eq!(h % 16.0, 0.0);
-            assert!((TERMINAL_STRIP / w - 0.125).abs() < 0.01);
+            assert!((TERMINAL_STRIP / DEVICE_W - 0.125).abs() < 0.01);
         }
         assert!(!has_scene(OledPanel));
     }

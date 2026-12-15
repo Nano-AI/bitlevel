@@ -401,12 +401,12 @@ fn render_card_illustration(
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
-            let pad = 8.0;
+            let pad = (bounds.size.width.as_f32().min(bounds.size.height.as_f32()) * 0.12).min(8.0);
             let avail_w = (bounds.size.width.as_f32() - pad * 2.0).max(20.0);
             let avail_h = (bounds.size.height.as_f32() - pad * 2.0).max(20.0);
             let zoom = (avail_w / node_size.x.max(24.0))
                 .min(avail_h / node_size.y.max(24.0))
-                .clamp(0.38, 1.1);
+                .clamp(0.1, 1.1);
             let draw_w = node_size.x * zoom;
             let draw_h = node_size.y * zoom;
             let draw_bounds = Bounds::new(

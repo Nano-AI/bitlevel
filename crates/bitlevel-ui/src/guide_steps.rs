@@ -9,7 +9,7 @@
 //! `Global` keyed by level id, so nothing is persisted and app.rs needs no extra fields.
 
 use crate::app::{BitLevelApp, CodeSplitMode};
-use crate::controller::{AppScreen, GameController};
+use crate::controller::{AppScreen, BenchMode, GameController};
 use crate::{lesson_panel, theme};
 use bitlevel_core::{HintTier, PinId, PortDir, SchematicGraph, SchematicNodeKind};
 use bitlevel_curriculum::{concept_for, guided_steps, ConceptTable, GuideStep, StepCheck};
@@ -78,6 +78,10 @@ pub fn render(
     }
     if !guide(cx, &key).concept_done {
         return Some(render_concept(app, window, cx));
+    }
+    // Board steps only make sense while building on the board; in code modes the editor owns the left side.
+    if app.controller.bench_mode != BenchMode::Build {
+        return None;
     }
     Some(render_step_card(app, &key, cx))
 }
