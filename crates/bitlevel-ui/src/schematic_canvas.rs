@@ -691,6 +691,18 @@ fn pin_display_name(
         SchematicNodeKind::InputPort { name, .. }
         | SchematicNodeKind::OutputPort { name, .. }
         | SchematicNodeKind::InOutPort { name, .. } => ctrl.port_display_label(name),
+        SchematicNodeKind::Primitive(CellKind::Split { .. }) => match pin_name.strip_prefix('y') {
+            Some(bit) => format!("Splitter bit {bit}"),
+            None => "Splitter bus input".into(),
+        },
+        SchematicNodeKind::Primitive(CellKind::Concat) => {
+            // Joiner bit i is named in{bits-1-i:03} (Concat reads MSB first).
+            let bits = node.pins.iter().filter(|p| p.dir == PortDir::Input).count();
+            match pin_name.strip_prefix("in").and_then(|k| k.parse::<usize>().ok()) {
+                Some(k) if k < bits => format!("Joiner bit {}", bits - 1 - k),
+                _ => "Joiner bus output".into(),
+            }
+        }
         _ if dir == PortDir::Output => format!("{} output", node.label),
         _ => format!("{} input {}", node.label, pin_name),
     }
