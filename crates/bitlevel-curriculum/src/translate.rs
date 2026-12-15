@@ -65,6 +65,26 @@ pub fn translation_for(id: &LevelId) -> Option<Translation> {
             &[("whenever", "AJAR ="), ("not", "NOT")],
             &[("AJAR", "NOT HATCH SHUT")],
         ),
+        "1.02a" => t(
+            &[
+                "PUMP runs if either SUIT SEALED or CYCLE is on",
+                "PUMP = SUIT SEALED OR CYCLE",
+                "OR is 0 only when both are 0, so flip both inputs, then NAND",
+                "One NOT on each input, then one NAND gate",
+            ],
+            &[("either", "OR"), ("or", "OR")],
+            &[("PUMP", "SUIT SEALED OR CYCLE")],
+        ),
+        "1.05a" => t(
+            &[
+                "MONITOR shows CAM 1 when CHANNEL is on, otherwise CAM 0",
+                "MONITOR = (CHANNEL AND CAM 1) OR ((NOT CHANNEL) AND CAM 0)",
+                "Each AND lets one camera through; NOT CHANNEL picks CAM 0",
+                "Two AND gates, one NOT and one OR: a 2-way MUX",
+            ],
+            &[("when", "AND"), ("otherwise", "NOT, OR")],
+            &[("MONITOR", "(CHANNEL AND CAM 1) OR ((NOT CHANNEL) AND CAM 0)")],
+        ),
         "1.03" => t(
             &[
                 "OUTER DOOR opens when SUIT SEALED and CYCLE are both on; PUMP runs if either is on",
@@ -288,7 +308,7 @@ mod tests {
     #[test]
     fn every_tier1_level_has_a_short_derivation_ending_in_gates() {
         let ids = tier1_ids();
-        assert_eq!(ids.len(), 15, "1.01 to 1.12 plus 1.S1 to 1.S3: {ids:?}");
+        assert_eq!(ids.len(), 17, "1.01 to 1.12, warm-ups 1.02a/1.05a, 1.S1 to 1.S3: {ids:?}");
         for id in ids {
             let t = translation_for(&id).unwrap_or_else(|| panic!("{} has no derivation", id.0));
             assert!(
