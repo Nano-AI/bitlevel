@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod asic_floorplan;
+pub mod board_device;
 pub mod campaign_map;
 pub mod coachmarks;
 pub mod code_editor;
@@ -10,6 +11,7 @@ pub mod controller;
 pub mod external_editor;
 pub mod fonts;
 pub mod gate_shapes;
+pub mod guide_steps;
 pub mod hardware_displays;
 pub mod inspector_panel;
 pub mod lesson_panel;
