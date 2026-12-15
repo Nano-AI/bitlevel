@@ -7,7 +7,52 @@
 
 use gpui_kit::component::input::{EditorState, RopeExt as _};
 use gpui_kit::{App, Entity, KeyDownEvent, Keystroke, Window};
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+/// Editor preferences persisted next to the progress store (`<data dir>/BitLevel/editor.json`).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct EditorSettings {
+    #[serde(default)]
+    vim: bool,
+}
+
+fn settings_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join("BitLevel").join("editor.json"))
+}
+
+fn load_vim_from(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<EditorSettings>(&raw).ok())
+        .is_some_and(|s| s.vim)
+}
+
+fn save_vim_to(path: &Path, vim: bool) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let json = serde_json::to_string_pretty(&EditorSettings { vim })?;
+    std::fs::write(path, json)
+}
+
+/// Whether the player turned Vim keys on in a previous session (off when unset or unreadable).
+pub fn load_vim_enabled() -> bool {
+    settings_path().is_some_and(|p| load_vim_from(&p))
+}
+
+/// Remember the Vim toggle across launches. A failed write only loses the preference.
+pub fn save_vim_enabled(vim: bool) {
+    if let Some(path) = settings_path()
+        && let Err(err) = save_vim_to(&path, vim)
+    {
+        eprintln!(
+            "BitLevel: could not save editor settings to {}: {err}",
+            path.display()
+        );
+    }
+}
 
 /// Active Vim modal state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -304,7 +349,10 @@ impl VimState {
         if let Some(pending) = self.pending_key.take() {
             if pending == 'g' && key == VimKey::Char('g') {
                 self.visual_head = 0;
-                return VimEditResult::cursor_only(0, Some(visual_selection_range(text, anchor, 0)));
+                return VimEditResult::cursor_only(
+                    0,
+                    Some(visual_selection_range(text, anchor, 0)),
+                );
             }
             return VimEditResult::cursor_only(
                 head,
@@ -327,7 +375,10 @@ impl VimState {
                 self.mode = VimMode::Normal;
                 self.pending_key = None;
                 if range.is_empty() {
-                    return VimEditResult::cursor_only(clamp_normal_cursor(text, range.start), None);
+                    return VimEditResult::cursor_only(
+                        clamp_normal_cursor(text, range.start),
+                        None,
+                    );
                 }
                 self.push_undo_snapshot(text.to_string(), head);
                 self.yank_buffer = text[range.clone()].to_string();
@@ -336,7 +387,10 @@ impl VimState {
                 new_text.push_str(&text[..range.start]);
                 new_text.push_str(&text[range.end..]);
                 let new_cursor = clamp_normal_cursor(&new_text, range.start);
-                self.status_message = Some(format!("Deleted {} chars", self.yank_buffer.chars().count()));
+                self.status_message = Some(format!(
+                    "Deleted {} chars",
+                    self.yank_buffer.chars().count()
+                ));
                 VimEditResult::text_edit(new_text, new_cursor)
             }
             VimKey::Char('y') => {
@@ -346,7 +400,10 @@ impl VimState {
                 self.yank_buffer = text[range.clone()].to_string();
                 self.yank_is_linewise = false;
                 let count = self.yank_buffer.chars().count();
-                self.status_message = Some(format!("Yanked {count} char{}", if count == 1 { "" } else { "s" }));
+                self.status_message = Some(format!(
+                    "Yanked {count} char{}",
+                    if count == 1 { "" } else { "s" }
+                ));
                 VimEditResult::cursor_only(clamp_normal_cursor(text, range.start), None)
             }
             other => {
@@ -812,7 +869,10 @@ fn line_start(text: &str, offset: usize) -> usize {
 
 fn line_end(text: &str, offset: usize) -> usize {
     let off = clamp_char_boundary(text, offset);
-    text[off..].find('\n').map(|i| off + i).unwrap_or(text.len())
+    text[off..]
+        .find('\n')
+        .map(|i| off + i)
+        .unwrap_or(text.len())
 }
 
 fn clamp_normal_cursor(text: &str, offset: usize) -> usize {
@@ -1155,6 +1215,48 @@ mod tests {
         assert_eq!(vim.yank_buffer, "y = ~");
         assert_eq!(r_del.new_text.as_deref(), Some("assign a;"));
         assert_eq!(r_del.cursor, 7);
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_yank_then_paste_copies_selection() {
+        let mut vim = VimState::new();
+        let text = "wire a;";
+        let r = vim.handle_key(VimKey::Char('v'), text, 0);
+        let r = vim.handle_key(VimKey::Char('e'), text, r.cursor);
+        assert_eq!(r.selection, Some(0..4));
+        let r = vim.handle_key(VimKey::Char('y'), text, r.cursor);
+        assert_eq!(vim.mode, VimMode::Normal);
+        assert_eq!(vim.yank_buffer, "wire");
+        assert!(r.new_text.is_none());
+        let r = vim.handle_key(VimKey::Char('$'), text, r.cursor);
+        let r = vim.handle_key(VimKey::Char('p'), text, r.cursor);
+        assert_eq!(r.new_text.as_deref(), Some("wire a;wire"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn escape_cancels_pending_operator() {
+        let mut vim = VimState::new();
+        let text = "line1\nline2";
+        let _ = vim.handle_key(VimKey::Char('d'), text, 0);
+        assert_eq!(vim.pending_key, Some('d'));
+        let r = vim.handle_key(VimKey::Escape, text, 0);
+        assert!(r.new_text.is_none());
+        assert_eq!(vim.pending_key, None);
+        // A following `d` starts a fresh operator instead of completing `dd`.
+        let r = vim.handle_key(VimKey::Char('d'), text, 0);
+        assert!(r.new_text.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn vim_setting_round_trips_through_editor_json() {
+        let dir = std::env::temp_dir().join(format!("bitlevel-editor-{}", std::process::id()));
+        let path = dir.join("editor.json");
+        assert!(!load_vim_from(&path), "missing file reads as off");
+        save_vim_to(&path, true).expect("write settings");
+        assert!(load_vim_from(&path));
+        save_vim_to(&path, false).expect("write settings");
+        assert!(!load_vim_from(&path));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[::core::prelude::v1::test]
