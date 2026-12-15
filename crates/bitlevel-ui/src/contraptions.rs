@@ -1,4 +1,4 @@
-//! Live machine state shared by the on-board device (`board_device.rs`) and the legacy machine bay.
+//! Live machine state shared by the on-board device (`board_device.rs`).
 //!
 //! Collects the circuit's live port values every frame, remembers when each port last changed so
 //! mechanisms can tween (event-driven, no idle loops), and picks which machine a mission drives.
@@ -11,8 +11,6 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-/// Width of the legacy machine bay column (removed from the layout by the shell; kept while referenced).
-
 /// Snapshot of live circuit values plus per-port change timestamps.
 #[derive(Debug, Clone)]
 pub struct ContraptionInputs {
@@ -21,7 +19,15 @@ pub struct ContraptionInputs {
     pub last_changed: BTreeMap<String, Instant>,
     pub now: Instant,
     pub reduce_motion: bool,
+    /// Port values sampled once per simulated clock tick, oldest first (at most `MAX_TICKS`).
+    pub ticks: Vec<Tick>,
 }
+
+/// Every port's value after one clock tick (`None` = undriven).
+pub type Tick = BTreeMap<String, Option<u64>>;
+
+/// Clock ticks remembered for sequential machines (tape, film strip, queue replay).
+pub const MAX_TICKS: usize = 32;
 
 impl Default for ContraptionInputs {
     fn default() -> Self {
@@ -31,6 +37,7 @@ impl Default for ContraptionInputs {
             last_changed: BTreeMap::new(),
             now: Instant::now(),
             reduce_motion: false,
+            ticks: Vec::new(),
         }
     }
 }
@@ -73,6 +80,26 @@ struct TweenStore {
     scope: Option<LevelId>,
     values: BTreeMap<String, u64>,
     changed_at: BTreeMap<String, Instant>,
+    cycle: Option<u64>,
+    ticks: std::collections::VecDeque<Tick>,
+}
+
+impl TweenStore {
+    /// Append `sample` once per new simulator `cycle`; a cycle that goes backwards (rebuild/reset)
+    /// starts a fresh history.
+    fn record_tick(&mut self, cycle: Option<u64>, sample: impl FnOnce() -> Tick) {
+        let Some(c) = cycle else { return };
+        if self.cycle.is_some_and(|prev| c < prev) {
+            self.ticks.clear();
+        }
+        if self.cycle != Some(c) {
+            if self.ticks.len() == MAX_TICKS {
+                self.ticks.pop_front();
+            }
+            self.ticks.push_back(sample());
+        }
+        self.cycle = Some(c);
+    }
 }
 
 static TWEEN_STORE: OnceLock<Mutex<TweenStore>> = OnceLock::new();
@@ -191,7 +218,8 @@ pub fn live_inputs(controller: &GameController) -> ContraptionInputs {
         }
     }
 
-    let last_changed = {
+    let cycle = controller.sim_engine.as_ref().map(|e| e.cycle());
+    let (last_changed, ticks) = {
         let mut store = TWEEN_STORE
             .get_or_init(Default::default)
             .lock()
@@ -200,6 +228,8 @@ pub fn live_inputs(controller: &GameController) -> ContraptionInputs {
             store.scope = Some(scope);
             store.values.clear();
             store.changed_at.clear();
+            store.cycle = None;
+            store.ticks.clear();
         }
         for (k, v) in inputs.iter().chain(outputs.iter()) {
             // Undriven reads as u64::MAX so "nothing → 0" also counts as a change.
@@ -210,7 +240,14 @@ pub fn live_inputs(controller: &GameController) -> ContraptionInputs {
                 store.changed_at.insert(k.clone(), now);
             }
         }
-        store.changed_at.clone()
+        store.record_tick(cycle, || {
+            inputs
+                .iter()
+                .chain(outputs.iter())
+                .map(|(k, v)| (k.clone(), v.to_u128().map(|n| n as u64)))
+                .collect()
+        });
+        (store.changed_at.clone(), store.ticks.iter().cloned().collect())
     };
 
     ContraptionInputs {
@@ -219,6 +256,7 @@ pub fn live_inputs(controller: &GameController) -> ContraptionInputs {
         last_changed,
         now,
         reduce_motion: theme::reduce_motion(),
+        ticks,
     }
 }
 
@@ -287,6 +325,26 @@ mod tests {
         inp.now = t0;
         assert_eq!(tween_bool(&inp, "y", true), 1.0);
         assert!(!inp.is_animating());
+    }
+
+    #[::core::prelude::v1::test]
+    fn ticks_append_once_per_cycle_and_reset_when_cycle_rewinds() {
+        let mut store = TweenStore::default();
+        let tick = |v: u64| -> Tick { [("q".to_string(), Some(v))].into() };
+        store.record_tick(None, || tick(9));
+        assert!(store.ticks.is_empty(), "no simulator, no history");
+        store.record_tick(Some(1), || tick(1));
+        store.record_tick(Some(1), || tick(99));
+        store.record_tick(Some(2), || tick(2));
+        assert_eq!(store.ticks.len(), 2, "repainting the same cycle does not append");
+        assert_eq!(store.ticks[1]["q"], Some(2));
+        for c in 3..100 {
+            store.record_tick(Some(c), || tick(c));
+        }
+        assert_eq!(store.ticks.len(), MAX_TICKS);
+        assert_eq!(store.ticks.back().unwrap()["q"], Some(99));
+        store.record_tick(Some(1), || tick(7));
+        assert_eq!(store.ticks.len(), 1, "a rebuilt simulator starts a fresh tape");
     }
 
     #[::core::prelude::v1::test]
