@@ -364,16 +364,20 @@ fn visible_fail_note(app: &BitLevelApp) -> Option<String> {
         .map(|(_, text)| text.clone())
 }
 
+/// Left offset that keeps board overlays clear of the step card.
+const STEP_CARD_CLEARANCE: f32 = 12.0 + 360.0 + 12.0;
+
 fn render_failure_note(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Option<AnyElement> {
     let text = visible_fail_note(app)?;
     Some(
         div()
             .absolute()
             .top(px(12.0))
-            .left_0()
-            .right_0()
+            // Clear of the guide's step card (top-left, 360px wide at a 12px inset).
+            .left(px(STEP_CARD_CLEARANCE))
+            .right(px(12.0))
             .h_flex()
-            .justify_center()
+            .justify_start()
             .child(
                 div()
                     .id("fail-note")

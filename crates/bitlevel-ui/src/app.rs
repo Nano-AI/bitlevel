@@ -90,6 +90,8 @@ pub struct LaunchConfig {
     pub level_id: Option<LevelId>,
     pub initial_view: Option<LaunchView>,
     pub sandbox_idx: Option<usize>,
+    /// `--solved`: open the level with its worked reference solution loaded (demos, screenshots).
+    pub solved: bool,
 }
 
 impl LaunchConfig {
@@ -118,6 +120,8 @@ impl LaunchConfig {
                 if let Some(val) = iter.next() {
                     cfg.initial_view = parse_launch_view(&val);
                 }
+            } else if arg == "--solved" {
+                cfg.solved = true;
             } else if let Some(val) = arg.strip_prefix("--sandbox=") {
                 cfg.sandbox_idx = val.trim().parse::<usize>().ok();
             } else if arg == "--sandbox"
@@ -349,6 +353,9 @@ impl BitLevelApp {
         } else if let Some(level_id) = launch.level_id {
             if app.controller.catalog.iter().any(|l| l.id == level_id) {
                 app.select_level(level_id, window, cx);
+                if launch.solved {
+                    app.apply_reference_solution(window, cx);
+                }
             } else {
                 app.set_status(
                     format!("Unknown CLI level '{}'. Opened active workbench.", level_id),

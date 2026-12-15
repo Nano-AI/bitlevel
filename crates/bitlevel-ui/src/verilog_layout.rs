@@ -1551,7 +1551,13 @@ fn apply_stability(
             if let Some(candidates) = prev_by_key.get_mut(&v.stable_key)
                 && !candidates.is_empty()
             {
-                let prev_p = snap16_vec(candidates.remove(0));
+                let mut prev_p = snap16_vec(candidates.remove(0));
+                // Outputs always sit in the current last column: when an edit adds logic depth,
+                // an output reclaiming its old x would leave new gates drawn past it (and over
+                // the on-board machine). Keep only its row.
+                if matches!(v.role, VertexRole::OutputPort { .. }) {
+                    prev_p.x = snap16_vec(fresh[vidx]).x;
+                }
                 if !rects_collide(prev_p, v.size, &placed_rects, pad) {
                     final_pos[vidx] = Some(prev_p);
                     placed_rects.push((prev_p, v.size));
@@ -2512,4 +2518,32 @@ endmodule
         ctrl.select_level(LevelId::new("1.03"));
         assert!(!ctrl.ghost_blueprint_active(), "a new level starts without a ghost");
     }
+    #[::core::prelude::v1::test]
+    fn outputs_stay_right_of_logic_when_an_edit_adds_depth() {
+        let lib = ComponentLibrary::new();
+        let opts = LayoutOptions::default();
+        let synth = |src: &str| {
+            synthesize_verilog_with_options("", src, SynthOptions::default())
+                .netlist
+                .expect("synthesizes")
+        };
+        let shallow = synth("module m(input a, input b, output y); assign y = a; endmodule");
+        let deep = synth("module m(input a, input b, output y); assign y = ~(~(a & b) | (a ^ b)); endmodule");
+        let l1 = netlist_to_schematic(&shallow, &lib, None, &opts).unwrap();
+        let l2 = netlist_to_schematic(&deep, &lib, Some(&l1), &opts).unwrap();
+        let is_port = |k: &SchematicNodeKind| {
+            matches!(k, SchematicNodeKind::InputPort { .. } | SchematicNodeKind::OutputPort { .. })
+        };
+        let out_x = l2
+            .graph
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.kind, SchematicNodeKind::OutputPort { .. }))
+            .map(|n| n.position.x)
+            .fold(f32::MAX, f32::min);
+        for n in l2.graph.nodes.iter().filter(|n| !is_port(&n.kind)) {
+            assert!(n.position.x + n.size.x <= out_x, "{} at x={} passes the outputs at x={}", n.label, n.position.x, out_x);
+        }
+    }
+
 }
