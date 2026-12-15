@@ -369,6 +369,27 @@ fn locked_previews(unlocked: &[SchematicNodeKind]) -> Vec<LockedPreview> {
         .collect()
 }
 
+/// A part's board glyph as a standalone icon (used by the guide's concept and step cards).
+pub fn part_icon(kind: &SchematicNodeKind, icon_size: Size<Pixels>) -> AnyElement {
+    let lib = bitlevel_sim::ComponentLibrary::new();
+    let (node_size, pin_layouts) = controller::default_geometry_for_kind(kind, &lib);
+    let pins = pin_layouts
+        .into_iter()
+        .map(|p| VectorPinStub {
+            name: p.name,
+            dir: p.dir,
+            offset: p.offset,
+            color_hex: if p.dir == PortDir::Output { theme::COPPER_HI } else { theme::PIN_GOLD },
+        })
+        .collect();
+    div()
+        .w(icon_size.width)
+        .h(icon_size.height)
+        .flex_shrink_0()
+        .child(render_card_illustration(kind.clone(), gate_shapes::dock_tile_label(kind), node_size, pins))
+        .into_any_element()
+}
+
 /// Paint a part inside its card well with the real board renderer.
 fn render_card_illustration(
     kind: SchematicNodeKind,

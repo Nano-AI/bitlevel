@@ -10,7 +10,7 @@
 
 use crate::app::{BitLevelApp, CodeSplitMode};
 use crate::controller::{AppScreen, GameController};
-use crate::{gate_shapes, lesson_panel, theme};
+use crate::{lesson_panel, theme};
 use bitlevel_core::{HintTier, PinId, PortDir, SchematicGraph, SchematicNodeKind};
 use bitlevel_curriculum::{concept_for, guided_steps, ConceptTable, GuideStep, StepCheck};
 use gpui_kit::assets::IconName;
@@ -467,7 +467,7 @@ fn render_step_card(app: &mut BitLevelApp, key: &str, cx: &mut Context<BitLevelA
 
 fn step_glyph(step: &GuideStep) -> AnyElement {
     match step.checks.first() {
-        Some(StepCheck::Place { kind, .. }) => gate_shapes::dock_gate_icon(
+        Some(StepCheck::Place { kind, .. }) => crate::parts_bay::part_icon(
             &SchematicNodeKind::Primitive(kind.clone()),
             size(px(28.0), px(20.0)),
         ),
@@ -543,7 +543,7 @@ pub fn render_concept(
         .bg(rgb(WELL_FILL))
         .justify_center()
         .when_some(concept.gate.as_ref(), |row, kind| {
-            row.child(gate_shapes::dock_gate_icon(kind, size(px(88.0), px(56.0))))
+            row.child(crate::parts_bay::part_icon(kind, size(px(88.0), px(56.0))))
         })
         .when_some(concept.table.as_ref(), |row, t| row.child(truth_table(t)));
     let has_picture = concept.gate.is_some() || concept.table.is_some();
