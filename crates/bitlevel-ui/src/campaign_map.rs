@@ -7,7 +7,6 @@
 //! Click a medallion to preview it in the footer; double-click or `Start` to play it.
 
 use crate::app::BitLevelApp;
-use crate::materials::{self, Elevation, PlateKind};
 use crate::theme;
 use bitlevel_core::{LevelId, LevelTrack, Medal, PlayMode, TierId};
 use bitlevel_curriculum::{mission_for, LevelSpec};
@@ -32,6 +31,42 @@ const HIT_HALF_W: f32 = 62.0;
 /// Minimum spacing between optional-lane medallions.
 const SIDE_GAP: f32 = 140.0;
 const MARGIN_X: f32 = 76.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Btn {
+    Primary,
+    Ghost,
+}
+
+/// Flat button per DESIGN.md rule 8: fill only, no border, shadow or gradient.
+fn flat_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Btn, on: bool) -> Stateful<Div> {
+    let (bg, hover, press, fg) = match kind {
+        Btn::Primary => (theme::AMBER, theme::LAMP_AMBER_TOP, theme::LAMP_AMBER_BOT, theme::STEEL_950),
+        Btn::Ghost => (
+            if on { theme::STEEL_600 } else { theme::STEEL_800 },
+            theme::STEEL_600,
+            theme::STEEL_700,
+            theme::INK_2,
+        ),
+    };
+    div()
+        .id(id)
+        .h_flex()
+        .justify_center()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h(px(30.0))
+        .px_2p5()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .bg(rgb(bg))
+        .text_size(px(theme::T13))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(fg))
+        .hover(move |s| s.bg(rgb(hover)))
+        .active(move |s| s.bg(rgb(press)))
+        .child(label.into())
+}
 
 // ---------------------------------------------------------------------------
 // Transient per-window map state
@@ -125,13 +160,22 @@ pub(crate) fn layout_tier_constellation(
     let split = core.len().div_ceil(2).max(1);
     let (top_row, bot_row) = core.split_at(split.min(core.len()));
 
-    let top_y = match (bot_row.is_empty(), optional.is_empty()) {
-        (true, true) => h * 0.40,
-        (true, false) => h * 0.30,
-        (false, true) => h * 0.28,
-        (false, false) => h * 0.22,
+    // Optional missions hang in a lane next to the row of the mission that opens them:
+    // above the top row, or below the bottom row (skip tests always below, far right).
+    let opens_from_top = |lvl: &LevelSpec| {
+        lvl.track != LevelTrack::PlacementTrial
+            && !bot_row.is_empty()
+            && lvl.prerequisites.iter().any(|p| top_row.iter().any(|t| t.id == *p))
     };
-    let bot_y = if optional.is_empty() { h * 0.64 } else { h * 0.54 };
+    let (upper, lower): (Vec<&LevelSpec>, Vec<&LevelSpec>) =
+        optional.iter().copied().partition(|l| opens_from_top(l));
+
+    let (upper_y, top_y, bot_y, lower_y) = match (upper.is_empty(), lower.is_empty()) {
+        _ if bot_row.is_empty() => (h * 0.12, h * 0.34, h * 0.34, h * 0.74),
+        (false, _) => (h * 0.12, h * 0.36, h * 0.62, h * 0.87),
+        (true, false) => (h * 0.12, h * 0.22, h * 0.54, h * 0.84),
+        (true, true) => (h * 0.12, h * 0.28, h * 0.64, h * 0.84),
+    };
     // Both rows share one column grid so the serpentine turn lines up vertically.
     let cols = top_row.len().max(bot_row.len()).max(1);
     let col_x = |i: usize| {
@@ -180,47 +224,48 @@ pub(crate) fn layout_tier_constellation(
         next.is_next = true;
     }
 
-    // Optional lane: under the opening mission, skip tests at the far right.
-    if !optional.is_empty() {
-        let lane_y = h * 0.84;
-        let right = w - MARGIN_X;
-        let mut wanted: Vec<(f32, &LevelSpec)> = optional
-            .iter()
-            .map(|lvl| {
-                let xs: Vec<f32> = lvl
-                    .prerequisites
-                    .iter()
-                    .filter_map(|p| out.iter().find(|n| n.id == *p).map(|n| n.center.0))
-                    .collect();
-                let x = if lvl.track == LevelTrack::PlacementTrial || xs.is_empty() {
-                    right
-                } else {
-                    xs.iter().sum::<f32>() / xs.len() as f32
-                };
-                (x, *lvl)
-            })
-            .collect();
-        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        let mut xs: Vec<f32> = Vec::with_capacity(wanted.len());
-        for (x, _) in &wanted {
-            let min_x = xs.last().map_or(MARGIN_X, |prev| prev + SIDE_GAP);
-            xs.push(x.max(min_x));
-        }
-        if let Some(&last) = xs.last()
-            && last > right
-        {
-            let shift = last - right;
-            for x in &mut xs {
-                *x -= shift;
-            }
-        }
-        for ((_, lvl), x) in wanted.into_iter().zip(xs) {
+    for (lane, lane_y) in [(upper, upper_y), (lower, lower_y)] {
+        let placed = spread_lane(&lane, &out, w);
+        for (lvl, x) in placed {
             out.push(mk(lvl, (x, lane_y)));
         }
     }
 
     out
+}
+
+/// Place one optional lane: each mission under/over its opener, skip tests at the far right,
+/// then pushed apart so labels never touch and pulled back inside the right margin.
+fn spread_lane<'a>(lane: &[&'a LevelSpec], placed: &[ConstellationNode], w: f32) -> Vec<(&'a LevelSpec, f32)> {
+    let right = w - MARGIN_X;
+    let mut wanted: Vec<(&LevelSpec, f32)> = lane
+        .iter()
+        .map(|lvl| {
+            let xs: Vec<f32> = lvl
+                .prerequisites
+                .iter()
+                .filter_map(|p| placed.iter().find(|n| n.id == *p).map(|n| n.center.0))
+                .collect();
+            let x = if lvl.track == LevelTrack::PlacementTrial || xs.is_empty() {
+                right
+            } else {
+                xs.iter().sum::<f32>() / xs.len() as f32
+            };
+            (*lvl, x)
+        })
+        .collect();
+    wanted.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut prev: Option<f32> = None;
+    for (_, x) in &mut wanted {
+        *x = x.max(prev.map_or(MARGIN_X, |p| p + SIDE_GAP));
+        prev = Some(*x);
+    }
+    let mut next: Option<f32> = None;
+    for (_, x) in wanted.iter_mut().rev() {
+        *x = x.min(next.map_or(right, |n| n - SIDE_GAP));
+        next = Some(*x);
+    }
+    wanted
 }
 
 /// "DOCKING LATCH" → "Docking Latch", keeping hardware acronyms ("UART", "BitPIO") intact.
@@ -364,42 +409,36 @@ fn paint_constellation(
     let ox = bounds.origin.x.as_f32();
     let oy = bounds.origin.y.as_f32();
     let bw = bounds.size.width.as_f32();
-    let bh = bounds.size.height.as_f32();
     let at = |n: &ConstellationNode| point(px(ox + n.center.0), px(oy + n.center.1));
 
     window.paint_quad(fill(bounds, rgb(theme::MASK_DEEP)));
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        // Quiet major grid only: board texture without noise.
-        let step = 112.0_f32;
-        for gx in 1..(bw / step).ceil() as i32 {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox + gx as f32 * step), px(oy)), size(px(1.0), px(bh))),
-                rgb(theme::MASK_HAIR),
-            ));
-        }
-        for gy in 1..(bh / step).ceil() as i32 {
-            window.paint_quad(fill(
-                Bounds::new(point(px(ox), px(oy + gy as f32 * step)), size(px(bw), px(1.0))),
-                rgb(theme::MASK_HAIR),
-            ));
-        }
-
         let by_id: HashMap<&str, &ConstellationNode> =
             snap.nodes.iter().map(|n| (n.id.0.as_str(), n)).collect();
 
-        // Optional lane caption.
-        if let Some(lane) = snap.nodes.iter().find(|n| n.is_optional()) {
-            paint_text(
-                window,
-                cx,
-                "Optional",
-                point(px(ox + 16.0), px(oy + lane.center.1 - 9.0)),
-                UI_FONT,
-                theme::T11,
-                FontWeight::MEDIUM,
-                rgb(theme::INK_3),
-            );
+        // Lane caption, only where the lane's first medallion leaves room for it.
+        let mut captioned: Vec<f32> = Vec::new();
+        for n in snap.nodes.iter().filter(|n| n.is_optional()) {
+            let lane_min = snap
+                .nodes
+                .iter()
+                .filter(|m| m.is_optional() && m.center.1 == n.center.1)
+                .map(|m| m.center.0)
+                .fold(f32::MAX, f32::min);
+            if lane_min > 160.0 && !captioned.contains(&n.center.1) {
+                captioned.push(n.center.1);
+                paint_text(
+                    window,
+                    cx,
+                    "Optional",
+                    point(px(ox + 20.0), px(oy + n.center.1 - 8.0)),
+                    UI_FONT,
+                    theme::T11,
+                    FontWeight::MEDIUM,
+                    rgb(theme::INK_3),
+                );
+            }
         }
 
         // Traces: dim first, then lit on top so the taken path reads continuous.
@@ -419,9 +458,23 @@ fn paint_constellation(
 
                     if node.is_optional() {
                         // Short dotted drop from the opener's label to the optional medallion.
+                        // Orthogonal dotted branch: siblings share one bus, nothing fans out.
                         let mut pb = PathBuilder::stroke(px(1.2)).dash_array(&[px(2.0), px(4.0)]);
-                        pb.move_to(point(p0.x, p0.y + px(src.radius() + 44.0)));
-                        pb.line_to(point(p1.x, p1.y - px(SIDE_R + 3.0)));
+                        if p1.y < p0.y {
+                            // Lane above: caption bottom → bus → opener top.
+                            let bus = p1.y + px(SIDE_R + 46.0);
+                            pb.move_to(point(p1.x, p1.y + px(SIDE_R + 38.0)));
+                            pb.line_to(point(p1.x, bus));
+                            pb.line_to(point(p0.x, bus));
+                            pb.line_to(point(p0.x, p0.y - px(src.radius() + 6.0)));
+                        } else {
+                            // Lane below: opener caption → bus → optional top.
+                            let bus = p1.y - px(SIDE_R + 14.0);
+                            pb.move_to(point(p0.x, p0.y + px(src.radius() + 44.0)));
+                            pb.line_to(point(p0.x, bus));
+                            pb.line_to(point(p1.x, bus));
+                            pb.line_to(point(p1.x, p1.y - px(SIDE_R + 3.0)));
+                        }
                         let col = if lit { theme::SIG_ONE } else { theme::STEEL_RIM_HI };
                         paint_path(window, pb, theme::rgba_hex(col, 0.55));
                         continue;
@@ -463,17 +516,11 @@ fn paint_constellation(
             let is_trial = node.track == LevelTrack::PlacementTrial;
 
             // Focus rings: current = amber, selected/hovered = light steel.
+            // Rings carry meaning only: amber = current mission, light = selected.
             if node.is_active {
-                circle(window, c, r + 7.0, theme::rgba_hex(theme::AMBER, 0.14), 2.0, rgb(theme::AMBER));
-            } else if selected || hovered {
-                circle(
-                    window,
-                    c,
-                    r + 5.0,
-                    transparent_black().into(),
-                    1.5,
-                    if selected { rgb(theme::INK_2) } else { rgb(theme::STEEL_RIM_HI) },
-                );
+                circle(window, c, r + 5.0, transparent_black().into(), 2.0, rgb(theme::AMBER));
+            } else if selected {
+                circle(window, c, r + 5.0, transparent_black().into(), 1.5, rgb(theme::INK_3));
             }
 
             if node.cleared {
@@ -481,13 +528,15 @@ fn paint_constellation(
                 circle(window, c, r, rgb(medal), 0.0, transparent_black().into());
                 glyph_check(window, x, y, rgb(theme::STEEL_950));
             } else if !node.unlocked {
-                circle(window, c, r, rgb(theme::STEEL_900), 1.0, rgb(theme::STEEL_500));
+                let bg = if hovered { theme::STEEL_600 } else { theme::STEEL_700 };
+                circle(window, c, r, rgb(bg), 0.0, transparent_black().into());
                 glyph_lock(window, x, y, rgb(theme::INK_3));
             } else if node.is_active {
                 circle(window, c, r, rgb(theme::AMBER), 0.0, transparent_black().into());
                 glyph_play(window, x + 0.5, y, if node.is_optional() { 4.0 } else { 6.0 }, rgb(theme::STEEL_950));
             } else {
-                circle(window, c, r, rgb(theme::STEEL_700), 2.0, rgb(theme::INK));
+                let bg = if hovered { theme::INK_3 } else { theme::STEEL_RIM_HI };
+                circle(window, c, r, rgb(bg), 0.0, transparent_black().into());
                 if is_trial {
                     glyph_skip(window, x, y, rgb(theme::INK));
                 } else {
@@ -750,7 +799,7 @@ pub fn render(
         }));
 
     let ui_menu = ui_state.clone();
-    let overflow_btn = materials::plate_button("map-more", "⋯", PlateKind::Ghost, menu_open)
+    let overflow_btn = flat_btn("map-more", "⋯", Btn::Ghost, menu_open)
         .h(px(30.0))
         .w(px(34.0))
         .px_0()
@@ -763,13 +812,14 @@ pub fn render(
     let ui_unlock = ui_state.clone();
     let overflow_menu = menu_open.then(|| {
         deferred(
-            materials::panel(Elevation::Floating)
+            div()
                 .absolute()
-                .top(px(48.0))
+                .top(px(50.0))
                 .right(px(52.0))
-                .w(px(260.0))
+                .w(px(270.0))
                 .p_1()
-                .border_color(rgb(theme::STEEL_RIM_HI))
+                .rounded(px(6.0))
+                .bg(rgb(theme::STEEL_600))
                 .child(
                     div()
                         .id("map-unlock-all")
@@ -779,15 +829,13 @@ pub fn render(
                         .py_2()
                         .rounded(px(4.0))
                         .cursor_pointer()
-                        .hover(|d| d.bg(rgb(theme::STEEL_600)))
+                        .hover(|d| d.bg(rgb(theme::STEEL_500)))
                         .child(
                             div()
                                 .size(px(16.0))
                                 .flex_shrink_0()
                                 .rounded(px(3.0))
-                                .border_1()
-                                .border_color(rgb(theme::STEEL_RIM_HI))
-                                .when(free_explore, |d| d.bg(rgb(theme::AMBER)).border_color(rgb(theme::AMBER)))
+                                .bg(rgb(if free_explore { theme::AMBER } else { theme::STEEL_800 }))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -829,12 +877,7 @@ pub fn render(
     });
 
     let quiet_btn = |id: &'static str, label: &'static str| {
-        materials::plate_button(id, label, PlateKind::Ghost, false)
-            .h(px(30.0))
-            .px_2p5()
-            .font_family(UI_FONT)
-            .font_weight(FontWeight::MEDIUM)
-            .text_size(px(theme::T13))
+        flat_btn(id, label, Btn::Ghost, false)
     };
 
     let header_bar = div()
@@ -845,8 +888,6 @@ pub fn render(
         .h(px(56.0))
         .px_3()
         .bg(rgb(theme::STEEL_800))
-        .border_b_1()
-        .border_color(rgb(theme::STEEL_500))
         .child(tier_tabs)
         .child(
             div()
@@ -877,7 +918,7 @@ pub fn render(
                 )))
                 .child(overflow_btn)
                 .child(
-                    materials::plate_button("map-close-btn", "×", PlateKind::Ghost, false)
+                    flat_btn("map-close-btn", "×", Btn::Ghost, false)
                         .h(px(30.0))
                         .w(px(34.0))
                         .px_0()
@@ -966,8 +1007,6 @@ pub fn render(
         .h(px(68.0))
         .px_4()
         .bg(rgb(theme::STEEL_800))
-        .border_t_1()
-        .border_color(rgb(theme::STEEL_500))
         .when_some(preview_node, |bar, node| {
             let launch_id = node.id.clone();
             let is_current = node.is_active;
@@ -993,10 +1032,9 @@ pub fn render(
                 } else {
                     "Start"
                 };
-                materials::plate_button("map-play-selected", label, PlateKind::Primary, false)
+                flat_btn("map-play-selected", label, Btn::Primary, false)
                     .h(px(36.0))
                     .px_5()
-                    .font_family(UI_FONT)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(theme::T15))
                     .on_click(cx.listener(move |app, _, window, cx| {
@@ -1100,8 +1138,10 @@ pub fn render(
             }),
         )
         .child(
-            materials::panel(Elevation::Floating)
+            div()
                 .id("campaign-map-modal")
+                .rounded(px(6.0))
+                .bg(rgb(theme::STEEL_800))
                 .v_flex()
                 .w_full()
                 .max_w(px(1120.0))

@@ -17,7 +17,6 @@
 
 use crate::app::BitLevelApp;
 use crate::controller::EditorTab;
-use crate::materials::{self, Elevation};
 use crate::theme;
 use bitlevel_asm::{
     bitpio_firmware, disassemble_bl16_word, format_bitpio_instruction, format_bl16_instruction,
@@ -152,33 +151,13 @@ pub fn render(
         .justify_between()
         .h(px(36.0))
         .px_3()
-        .bg(linear_gradient(
-            180.0,
-            linear_color_stop(rgb(theme::STEEL_700), 0.0),
-            linear_color_stop(rgb(theme::STEEL_800), 1.0),
-        ))
-        .border_b_1()
-        .border_color(rgb(theme::STEEL_500))
+        .bg(rgb(theme::STEEL_800))
         .child(
             div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(4.0))
-                        .h(px(14.0))
-                        .rounded(px(1.0))
-                        .bg(rgb(theme::AMBER)),
-                )
-                .child(
-                    div()
-                        .font_family(theme::FONT_DISPLAY)
-                        .text_size(px(theme::T15))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::INK))
-                        .child("HARDWARE INSPECTOR"),
-                ),
+                .text_size(px(theme::T13))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::INK))
+                .child("Inspector"),
         )
         .child(
             div()
@@ -190,7 +169,7 @@ pub fn render(
                         .font_family(mono.clone())
                         .text_size(px(theme::T11))
                         .text_color(rgb(theme::INK_3))
-                        .child(format!("LVL {}", app.controller.active_level_id)),
+                        .child(format!("Mission {}", app.controller.active_level_id)),
                 )
                 .child(close_btn),
         );
@@ -203,7 +182,8 @@ pub fn render(
         InspectorTab::NetlistMetrics => render_netlist_metrics_view(app, &mono),
     };
 
-    materials::panel(Elevation::Raised)
+    div()
+        .bg(rgb(theme::STEEL_800))
         .v_flex()
         .size_full()
         .min_w_0()
@@ -230,9 +210,9 @@ pub fn render(
 /// Unified segmented mode selector (shared outer track + concentric inner active fill).
 fn render_mode_tabs(active: InspectorTab, cx: &mut Context<BitLevelApp>) -> Div {
     let tabs = [
-        (InspectorTab::Bl16Cpu, "BL-16 CPU", "insp-tab-cpu"),
-        (InspectorTab::BitPioSm, "BitPIO SM", "insp-tab-pio"),
-        (InspectorTab::NetlistMetrics, "Netlist & Timing", "insp-tab-netlist"),
+        (InspectorTab::Bl16Cpu, "CPU", "insp-tab-cpu"),
+        (InspectorTab::BitPioSm, "BitPIO", "insp-tab-pio"),
+        (InspectorTab::NetlistMetrics, "Timing", "insp-tab-netlist"),
     ];
 
     div()
@@ -328,7 +308,7 @@ fn render_bl16_cpu_view(
                 div()
                     .text_xs()
                     .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child("Assemble a BL-16 ASM or Tiny-C program to inspect registers, pipeline stages, disassembly, and RAM/MMIO."),
+                    .child("Assemble a program to see its registers and memory here."),
             )
             .child(
                 theme::action_btn(
@@ -1274,7 +1254,7 @@ fn render_bitpio_sm_view(
                 div()
                     .text_xs()
                     .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child("Compile BitPIO firmware or load the UART TX reference to inspect OSR/ISR shift counts, FIFOs, and Tiny Tapeout pins."),
+                    .child("Compile BitPIO firmware to see its shift registers, FIFOs and pins here."),
             )
             .child(
                 theme::action_btn(
@@ -1992,7 +1972,7 @@ fn render_netlist_metrics_view(app: &BitLevelApp, mono: &SharedString) -> Div {
             div()
                 .text_xs()
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Synthesize a schematic or Verilog module to run STA/CDC analysis."),
+                .child("Build a circuit to see its timing analysis here."),
         ),
     };
 
@@ -2199,7 +2179,7 @@ fn render_netlist_metrics_view(app: &BitLevelApp, mono: &SharedString) -> Div {
             div()
                 .text_xs()
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Compile a schematic or Verilog RTL module to inspect ports."),
+                .child("Build a circuit to see its ports here."),
         ),
     };
 

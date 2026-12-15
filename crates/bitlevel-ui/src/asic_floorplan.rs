@@ -1,19 +1,17 @@
-//! Tiny Tapeout IHP 130nm 8×4 Silicon Die Floorplan Visualizer (`canvas(...)`),
-//! 32,000 Standard-Cell Budget Gauge, Single-Netlist Multi-Protocol Lock Card
-//! (Jane Street ASIC rule), and One-Click Tiny Tapeout Bundle Exporter.
+//! "Your chip on silicon": the Tiny Tapeout die view.
 //!
-//! Styled per GPUI Kit Design Guides: theme monospace font, tabular alignments, clean
-//! single-owner hairlines, shape+color accessibility status badges, and restrained emphasis.
-//!
-//! Phase 3B UI module contract: keep `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
+//! Plain-language header, then the hero: the 8 × 4 tile die (≈ 1 mm², ≈ 32,000 standard cells)
+//! filling with color by what your design spends cells on, a legend, and the budget bar
+//! ("x of 32,000 cells"). Advanced topics (single-netlist lock, protocol checklist, export)
+//! sit in collapsed sections with a one-line explanation each. Flat per DESIGN.md rule 8.
 
 use crate::app::BitLevelApp;
-use crate::materials::{self, Elevation};
 use crate::theme;
 use bitlevel_core::{
     CellKind, CellMetrics, LevelId, Netlist, TINY_TAPEOUT_CELL_BUDGET, TINY_TAPEOUT_COLS,
     TINY_TAPEOUT_ROWS,
 };
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,17 +21,15 @@ use std::path::PathBuf;
 const CAPSTONE_NETLIST_GROUP: &str = "asic_capstone_v1";
 const TOTAL_TILES: usize = TINY_TAPEOUT_COLS * TINY_TAPEOUT_ROWS; // 32 tiles
 
-// Solder-Mask Flight Bench die layer palette (solder-mask wafer, gold bond pads, amber/emerald/copper/brass macros)
-const DIE_COMB_AMBER: u32 = theme::AMBER;
-const DIE_FF_EMERALD: u32 = theme::SIG_ONE;
-const DIE_PIO_COPPER: u32 = theme::COPPER;
-const DIE_SRAM_BRASS: u32 = theme::PIN_GOLD;
-const DIE_FREE_SILICON: u32 = theme::MASK;
-const DIE_SUBSTRATE: u32 = theme::MASK_DEEP;
-const DIE_CORE_BED: u32 = theme::STEEL_950;
-const DIE_PAD_GOLD: u32 = theme::PIN_GOLD;
-const DIE_TRACE_GRAPHITE: u32 = theme::COPPER_DIM;
-const DIE_TILE_BORDER: u32 = theme::MASK_HAIR_MAJOR;
+// Category colors: the dataviz default dark categorical slots, validated for CVD separation
+// on STEEL_950 in this order (yellow, aqua, blue, orange). The legend also names each one.
+const CAT_COMB: u32 = 0xD28E05;
+const CAT_FF: u32 = 0x00A888;
+const CAT_PIO: u32 = 0x338CED;
+const CAT_SRAM: u32 = 0xE76624;
+const DIE_FREE: u32 = theme::STEEL_700;
+const DIE_CORE: u32 = theme::STEEL_900;
+const DIE_PAD: u32 = theme::PIN_GOLD;
 
 thread_local! {
     static LAST_EXPORT_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -52,11 +48,11 @@ pub(crate) enum MacroKind {
 impl MacroKind {
     const fn color_hex(self) -> u32 {
         match self {
-            Self::Combinational => DIE_COMB_AMBER,
-            Self::FlipFlops => DIE_FF_EMERALD,
-            Self::BitPioControl => DIE_PIO_COPPER,
-            Self::InstructionSram => DIE_SRAM_BRASS,
-            Self::Free => DIE_FREE_SILICON,
+            Self::Combinational => CAT_COMB,
+            Self::FlipFlops => CAT_FF,
+            Self::BitPioControl => CAT_PIO,
+            Self::InstructionSram => CAT_SRAM,
+            Self::Free => DIE_FREE,
         }
     }
 }
@@ -268,22 +264,74 @@ const PROTOCOL_SPECS: &[ProtocolBadgeSpec] = &[
     },
 ];
 
-/// Render the pop-out Tiny Tapeout 8×4 Silicon Die Floorplan, 32K Budget Gauge,
-/// Single-Netlist Multi-Protocol Lock Card, and One-Click Bundle Exporter.
+/// Which advanced sections are expanded (all collapsed on open).
+#[derive(Default)]
+struct AsicUiState {
+    open: [bool; 3],
+}
+
+const SECTION_LOCK: usize = 0;
+const SECTION_PROTOCOLS: usize = 1;
+const SECTION_EXPORT: usize = 2;
+
+/// `32000` → `"32,000"`.
+fn thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Flat status chip: tinted fill + text, symbol first so state is never color-only.
+fn chip(label: impl Into<SharedString>, color: u32) -> Div {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(4.0))
+        .bg(theme::rgba_hex(color, 0.16))
+        .text_size(px(theme::T11))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .child(label.into())
+}
+
+/// Render the chip-on-silicon modal body (the modal frame itself lives in `app.rs`).
 pub fn render(
     app: &mut BitLevelApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
-    let mono: SharedString = theme::FONT_MONO.into();
+    let ui = window.use_keyed_state("bitlevel-asic-die", cx, |_, _| AsicUiState::default());
+    let open = ui.read(cx).open;
+
     let metrics = &app.controller.cell_metrics;
     let budget = SiliconMacroBudget::compute(app.controller.netlist.as_ref(), metrics);
     let tile_map = budget.build_tile_map();
     let over_budget = !metrics.fits_budget();
 
-    let close_btn = theme::icon_toggle_btn("asic-close-btn", "×", false)
-        .size(px(24.0))
-        .min_w(px(24.0))
+    let close_btn = div()
+        .id("asic-close-btn")
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(30.0))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .text_size(px(theme::T15))
+        .text_color(rgb(theme::INK_2))
+        .hover(|s| s.bg(rgb(theme::STEEL_600)))
+        .active(|s| s.bg(rgb(theme::STEEL_700)))
+        .tooltip(|window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new("Close (Esc)").build(window, cx)
+        })
+        .child("×")
         .on_click(cx.listener(|app, _, _, cx| {
             app.active_popout = None;
             app.show_asic_floorplan = false;
@@ -292,119 +340,149 @@ pub fn render(
 
     let header = div()
         .h_flex()
-        .items_center()
         .justify_between()
-        .h(px(36.0))
-        .px_3()
-        .bg(linear_gradient(
-            180.0,
-            linear_color_stop(rgb(theme::STEEL_700), 0.0),
-            linear_color_stop(rgb(theme::STEEL_800), 1.0),
-        ))
-        .border_b_1()
-        .border_color(rgb(theme::STEEL_500))
+        .flex_shrink_0()
+        .h(px(52.0))
+        .pl_5()
+        .pr_3()
         .child(
             div()
                 .h_flex()
-                .items_center()
-                .gap_2()
+                .gap_3()
                 .child(
                     div()
-                        .w(px(4.0))
-                        .h(px(14.0))
-                        .rounded(px(1.0))
-                        .bg(rgb(DIE_PAD_GOLD)),
-                )
-                .child(
-                    div()
-                        .font_family(theme::FONT_DISPLAY)
                         .text_size(px(theme::T15))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::INK))
-                        .child("SILICON DIE & TINY TAPEOUT BUDGET (130nm · 8×4 TILES)"),
-                ),
+                        .child("Your chip on silicon"),
+                )
+                .child(if over_budget {
+                    chip("× Too big to fit", theme::DANGER)
+                } else {
+                    chip("✓ Fits", theme::SIG_ONE)
+                }),
         )
+        .child(close_btn);
+
+    let intro = div()
+        .text_size(px(theme::T13))
+        .line_height(px(19.0))
+        .text_color(rgb(theme::INK_2))
         .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .child(theme::badge(
-                    if over_budget {
-                        "✕ Over budget"
-                    } else {
-                        "✓ Silicon-ready"
-                    },
-                    if over_budget {
-                        rgb(theme::SIG_X)
-                    } else {
-                        rgb(theme::SIG_ONE)
-                    },
-                ))
-                .child(close_btn),
+            "This is the real silicon your design gets on a Tiny Tapeout chip: 8 × 4 tiles, \
+             about 1 mm², room for about 32,000 standard cells. Every gate you build uses cells, \
+             so your design has to fit.",
         );
 
-    let explainer_banner = div()
-        .h_flex()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py(px(7.0))
-        .bg(rgb(theme::STEEL_800))
-        .border_b_1()
-        .border_color(rgb(theme::STEEL_500))
-        .child(
+    let mut body = div()
+        .id("asic-floorplan-scroll")
+        .v_flex()
+        .flex_1()
+        .min_h_0()
+        .gap_4()
+        .px_5()
+        .pt_1()
+        .pb_5()
+        .overflow_y_scroll()
+        .child(intro)
+        .child(render_die(&budget, tile_map, over_budget))
+        .child(render_budget(metrics, &budget, over_budget));
+
+    let sections: [(usize, &str, &str, Option<Div>, Div); 3] = [
+        (
+            SECTION_LOCK,
+            "One design, every protocol",
+            "Your final chip speaks UART, SPI and I2C on the same hardware; only the firmware changes.",
+            Some(lock_chip(app)),
+            render_lock_body(app),
+        ),
+        (
+            SECTION_PROTOCOLS,
+            "Protocol checklist",
+            "Clear each protocol mission on that one locked design.",
+            Some(protocols_chip(app)),
+            render_protocols_body(app),
+        ),
+        (
+            SECTION_EXPORT,
+            "Export for Tiny Tapeout",
+            "Save the Verilog, test and config files a real shuttle needs to make your chip.",
+            None,
+            render_export_body(cx),
+        ),
+    ];
+    for (idx, title, line, status, content) in sections {
+        let ui_toggle = ui.clone();
+        let is_open = open[idx];
+        body = body.child(
             div()
-                .w(px(3.0))
-                .h(px(14.0))
-                .rounded(px(1.0))
-                .bg(rgb(theme::AMBER)),
-        )
-        .child(
-            div()
-                .text_size(px(theme::T11))
-                .font_family(theme::FONT_MONO)
-                .text_color(rgb(theme::INK_2))
-                .child("Silicon area budget: 32,000 standard cells (~1 mm^2 on 130nm Tiny Tapeout). Swap firmware on one fixed netlist."),
+                .v_flex()
+                .rounded(px(6.0))
+                .bg(rgb(theme::STEEL_700))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("asic-section-{idx}")))
+                        .h_flex()
+                        .gap_3()
+                        .px_4()
+                        .py_3()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(theme::STEEL_600)))
+                        .child(
+                            div()
+                                .w(px(12.0))
+                                .flex_shrink_0()
+                                .text_size(px(theme::T11))
+                                .text_color(rgb(theme::INK_3))
+                                .child(if is_open { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap(px(2.0))
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(theme::T13))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::INK))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme::T13))
+                                        .text_color(rgb(theme::INK_3))
+                                        .child(line),
+                                ),
+                        )
+                        .children(status)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            ui_toggle.update(cx, |st, _| st.open[idx] = !st.open[idx]);
+                            cx.notify();
+                        })),
+                )
+                .when(is_open, |d| d.child(content.px_4().pb_4().pl(px(44.0)))),
         );
+    }
 
-    let die_card = render_die_floorplan_card(&budget, tile_map, over_budget, &mono);
-    let budget_card = render_cell_budget_gauge(metrics, &budget, &mono);
-    let lock_card = render_single_netlist_lock_card(app, &mono);
-    let export_card = render_export_card(&mono, cx);
-
-    materials::panel(Elevation::Raised)
+    div()
         .v_flex()
         .size_full()
+        .flex_1()
         .min_w_0()
         .min_h_0()
-        .overflow_hidden()
+        .bg(rgb(theme::STEEL_800))
         .child(header)
-        .child(explainer_banner)
-        .child(
-            div()
-                .id("asic-floorplan-scroll")
-                .v_flex()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .gap_2()
-                .p_3()
-                .bg(rgb(theme::STEEL_900))
-                .overflow_y_scroll()
-                .child(die_card)
-                .child(budget_card)
-                .child(lock_card)
-                .child(export_card),
-        )
+        .child(body.overflow_y_scrollbar())
         .into_any_element()
 }
 
-fn render_die_floorplan_card(
+fn render_die(
     budget: &SiliconMacroBudget,
     tile_map: [[TileAllocation; TINY_TAPEOUT_COLS]; TINY_TAPEOUT_ROWS],
     over_budget: bool,
-    mono: &SharedString,
 ) -> Div {
     let die_canvas = canvas(
         move |_bounds, _window, _cx| {},
@@ -413,75 +491,37 @@ fn render_die_floorplan_card(
         },
     )
     .w_full()
-    .h(px(176.0));
+    .h(px(250.0));
 
+    let free = budget.budget_limit.saturating_sub(budget.total_cells);
     let legend = div()
         .h_flex()
         .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_1()
-        .pt(px(2.0))
-        .child(legend_chip("Comb", budget.comb_cells, DIE_COMB_AMBER, mono))
-        .child(legend_chip("FFs", budget.ff_cells, DIE_FF_EMERALD, mono))
-        .child(legend_chip("BitPIO", budget.pio_ctrl_cells, DIE_PIO_COPPER, mono))
-        .child(legend_chip("SRAM", budget.sram_rom_cells, DIE_SRAM_BRASS, mono))
-        .child(legend_chip(
-            "Free",
-            budget.budget_limit.saturating_sub(budget.total_cells),
-            DIE_FREE_SILICON,
-            mono,
-        ));
+        .gap_x_5()
+        .gap_y_1()
+        .child(legend_item("Logic gates", budget.comb_cells, CAT_COMB))
+        .child(legend_item("Flip-flops", budget.ff_cells, CAT_FF))
+        .child(legend_item("BitPIO", budget.pio_ctrl_cells, CAT_PIO))
+        .child(legend_item("Memory", budget.sram_rom_cells, CAT_SRAM))
+        .child(legend_item("Free", free, DIE_FREE));
 
-    theme::card()
-        .p_2()
-        .gap(px(5.0))
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .font_family(mono.clone())
-                .text_xs()
-                .child(div().text_color(rgb(DIE_COMB_AMBER)).child("▲ ui_in[0..7]"))
-                .child(
-                    div()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("1.0 mm² • 32 tiles"),
-                )
-                .child(div().text_color(rgb(DIE_SRAM_BRASS)).child("uio[0..7] ▶")),
-        )
-        .child(
-            div()
-                .w_full()
-                .rounded_sm()
-                .overflow_hidden()
-                .border_1()
-                .border_color(if over_budget {
-                    rgb(theme::DANGER)
-                } else {
-                    rgb(theme::BORDER_DEFAULT)
-                })
-                .child(die_canvas),
-        )
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .font_family(mono.clone())
-                .text_xs()
-                .child(
-                    div()
-                        .text_color(rgb(DIE_PAD_GOLD))
-                        .child("◀ clk / rst_n / ena"),
-                )
-                .child(div().text_color(rgb(DIE_FF_EMERALD)).child("▼ uo_out[0..7]")),
-        )
+    div()
+        .v_flex()
+        .gap_2()
+        .child(div().w_full().rounded(px(6.0)).overflow_hidden().child(die_canvas))
         .child(legend)
+        .child(
+            div()
+                .text_size(px(theme::T11))
+                .text_color(rgb(theme::INK_3))
+                .child(
+                    "Gold pads are the pins: 8 in (top), 8 out (bottom), 8 two-way (right), \
+                     clock / reset / enable (left).",
+                ),
+        )
 }
 
-/// Low-level GPUI vector painter for the 8×4 Tiny Tapeout silicon die and bond-pad ring.
+/// Paint the die: flat substrate, gold pin pads, and 8 × 4 tiles filled by category.
 fn paint_silicon_die(
     bounds: Bounds<Pixels>,
     tile_map: &[[TileAllocation; TINY_TAPEOUT_COLS]; TINY_TAPEOUT_ROWS],
@@ -493,130 +533,60 @@ fn paint_silicon_die(
     let w = f32::from(bounds.size.width).max(40.0);
     let h = f32::from(bounds.size.height).max(40.0);
 
-    // 1. Dark silicon wafer substrate
-    window.paint_quad(fill(bounds, rgb(DIE_SUBSTRATE)));
+    window.paint_quad(fill(bounds, rgb(theme::STEEL_950)));
 
-    // 2. Pad-ring geometry margins
-    let pad_margin_x = 18.0f32;
-    let pad_margin_y = 16.0f32;
-    let core_x = x0 + pad_margin_x;
-    let core_y = y0 + pad_margin_y;
-    let core_w = (w - pad_margin_x * 2.0).max(24.0);
-    let core_h = (h - pad_margin_y * 2.0).max(24.0);
-
-    let core_bounds = Bounds {
-        origin: point(px(core_x), px(core_y)),
-        size: size(px(core_w), px(core_h)),
+    let pad_x = 22.0f32;
+    let pad_y = 18.0f32;
+    let core = Bounds {
+        origin: point(px(x0 + pad_x), px(y0 + pad_y)),
+        size: size(px(w - pad_x * 2.0), px(h - pad_y * 2.0)),
     };
+    let (core_x, core_y) = (x0 + pad_x, y0 + pad_y);
+    let (core_w, core_h) = (w - pad_x * 2.0, h - pad_y * 2.0);
+    window.paint_quad(fill(core, rgb(DIE_CORE)));
+    if over_budget {
+        // The one meaningful outline: the die edge turns red when the design overflows it.
+        window.paint_quad(outline(core, rgb(theme::DANGER), BorderStyle::Solid));
+    }
 
-    // Power / seal ring around the 8×4 macro core
-    window.paint_quad(fill(core_bounds, rgb(DIE_CORE_BED)));
-    window.paint_quad(outline(
-        core_bounds,
-        if over_budget {
-            rgb(theme::DANGER)
-        } else {
-            rgb(theme::BORDER_DEFAULT)
-        },
-        BorderStyle::Solid,
-    ));
-
-    // 3. Gold bond-pad pin headers on all 4 sides
-    let top_step = core_w / 8.0;
+    let pad = |window: &mut Window, cx: f32, cy: f32, pw: f32, ph: f32| {
+        window.paint_quad(fill(
+            Bounds::new(point(px(cx - pw * 0.5), px(cy - ph * 0.5)), size(px(pw), px(ph))),
+            theme::rgba_hex(DIE_PAD, 0.85),
+        ));
+    };
     for i in 0..8 {
-        let px_center = core_x + top_step * (i as f32 + 0.5);
-        let pad = Bounds {
-            origin: point(px(px_center - 5.0), px(y0 + 3.0)),
-            size: size(px(10.0), px(7.0)),
-        };
-        let trace = Bounds {
-            origin: point(px(px_center - 1.0), px(y0 + 10.0)),
-            size: size(px(2.0), px(6.0)),
-        };
-        window.paint_quad(fill(pad, rgb(DIE_PAD_GOLD)));
-        window.paint_quad(outline(pad, rgb(DIE_COMB_AMBER), BorderStyle::Solid));
-        window.paint_quad(fill(trace, rgb(DIE_TRACE_GRAPHITE)));
+        let px_c = core_x + core_w / 8.0 * (i as f32 + 0.5);
+        pad(window, px_c, y0 + pad_y * 0.5, 12.0, 6.0);
+        pad(window, px_c, y0 + h - pad_y * 0.5, 12.0, 6.0);
+        let py_c = core_y + core_h / 8.0 * (i as f32 + 0.5);
+        pad(window, x0 + w - pad_x * 0.5, py_c, 6.0, 10.0);
+    }
+    for i in 0..3 {
+        let py_c = core_y + core_h / 3.0 * (i as f32 + 0.5);
+        pad(window, x0 + pad_x * 0.5, py_c, 6.0, 10.0);
     }
 
-    for i in 0..8 {
-        let px_center = core_x + top_step * (i as f32 + 0.5);
-        let pad = Bounds {
-            origin: point(px(px_center - 5.0), px(y0 + h - 10.0)),
-            size: size(px(10.0), px(7.0)),
-        };
-        let trace = Bounds {
-            origin: point(px(px_center - 1.0), px(core_y + core_h)),
-            size: size(px(2.0), px(6.0)),
-        };
-        window.paint_quad(fill(pad, rgb(DIE_PAD_GOLD)));
-        window.paint_quad(outline(pad, rgb(DIE_FF_EMERALD), BorderStyle::Solid));
-        window.paint_quad(fill(trace, rgb(DIE_TRACE_GRAPHITE)));
-    }
-
-    let side_step = core_h / 8.0;
-    for i in 0..8 {
-        let py_center = core_y + side_step * (i as f32 + 0.5);
-        let pad = Bounds {
-            origin: point(px(x0 + w - 11.0), px(py_center - 3.5)),
-            size: size(px(8.0), px(7.0)),
-        };
-        let trace = Bounds {
-            origin: point(px(core_x + core_w), px(py_center - 1.0)),
-            size: size(px(7.0), px(2.0)),
-        };
-        window.paint_quad(fill(pad, rgb(DIE_PAD_GOLD)));
-        window.paint_quad(outline(pad, rgb(DIE_PIO_COPPER), BorderStyle::Solid));
-        window.paint_quad(fill(trace, rgb(DIE_TRACE_GRAPHITE)));
-    }
-
-    let left_colors = [
-        DIE_PAD_GOLD,
-        theme::DANGER,
-        DIE_COMB_AMBER,
-        DIE_FF_EMERALD,
-        theme::TEXT_MUTED,
-    ];
-    let left_step = core_h / (left_colors.len() as f32);
-    for (i, &col) in left_colors.iter().enumerate() {
-        let py_center = core_y + left_step * (i as f32 + 0.5);
-        let pad = Bounds {
-            origin: point(px(x0 + 3.0), px(py_center - 4.0)),
-            size: size(px(8.0), px(8.0)),
-        };
-        let trace = Bounds {
-            origin: point(px(x0 + 11.0), px(py_center - 1.0)),
-            size: size(px(7.0), px(2.0)),
-        };
-        window.paint_quad(fill(pad, rgb(col)));
-        window.paint_quad(fill(trace, rgb(DIE_TRACE_GRAPHITE)));
-    }
-
-    // 4. Inner 8 columns × 4 rows = 32 silicon standard-cell tiles
-    let inset = 5.0f32;
-    let gap = 3.0f32;
-    let grid_x = core_x + inset;
-    let grid_y = core_y + inset;
-    let grid_w = (core_w - inset * 2.0).max(16.0);
-    let grid_h = (core_h - inset * 2.0).max(16.0);
-
-    let tile_w = ((grid_w - gap * (TINY_TAPEOUT_COLS as f32 - 1.0)) / TINY_TAPEOUT_COLS as f32)
-        .max(4.0);
-    let tile_h = ((grid_h - gap * (TINY_TAPEOUT_ROWS as f32 - 1.0)) / TINY_TAPEOUT_ROWS as f32)
-        .max(4.0);
+    let inset = 8.0f32;
+    let gap = 4.0f32;
+    let gx = core_x + inset;
+    let gy = core_y + inset;
+    let tile_w = (core_w - inset * 2.0 - gap * (TINY_TAPEOUT_COLS as f32 - 1.0))
+        / TINY_TAPEOUT_COLS as f32;
+    let tile_h = (core_h - inset * 2.0 - gap * (TINY_TAPEOUT_ROWS as f32 - 1.0))
+        / TINY_TAPEOUT_ROWS as f32;
 
     for (row, tile_row) in tile_map.iter().enumerate() {
         for (col, alloc) in tile_row.iter().enumerate() {
-            let tx = grid_x + (col as f32) * (tile_w + gap);
-            let ty = grid_y + (row as f32) * (tile_h + gap);
-            let tile_bounds = Bounds {
-                origin: point(px(tx), px(ty)),
-                size: size(px(tile_w), px(tile_h)),
-            };
-
-            window.paint_quad(fill(tile_bounds, rgb(DIE_FREE_SILICON)));
-            window.paint_quad(outline(
-                tile_bounds,
-                rgb(DIE_TILE_BORDER),
+            let tx = gx + col as f32 * (tile_w + gap);
+            let ty = gy + row as f32 * (tile_h + gap);
+            let tile = Bounds::new(point(px(tx), px(ty)), size(px(tile_w), px(tile_h)));
+            window.paint_quad(quad(
+                tile,
+                px(3.0),
+                rgb(DIE_FREE),
+                px(0.0),
+                transparent_black(),
                 BorderStyle::Solid,
             ));
 
@@ -624,417 +594,314 @@ fn paint_silicon_die(
                 && let Some(kind) = alloc.kind
                 && kind != MacroKind::Free
             {
-                let fill_h = ((tile_h - 2.0) * alloc.fill.clamp(0.1, 1.0)).max(2.0);
-                let fill_y = ty + tile_h - 1.0 - fill_h;
-                let macro_bounds = Bounds {
-                    origin: point(px(tx + 1.0), px(fill_y)),
-                    size: size(px((tile_w - 2.0).max(2.0)), px(fill_h)),
-                };
-                let base_color = if over_budget {
-                    rgb(theme::DANGER)
+                // Tiles fill bottom-up with the share of their 1,000 cells in use.
+                let fill_h = (tile_h * alloc.fill.clamp(0.1, 1.0)).max(3.0);
+                let color = if over_budget {
+                    theme::DANGER
                 } else {
-                    rgb(kind.color_hex())
+                    kind.color_hex()
                 };
-                window.paint_quad(fill(macro_bounds, base_color));
-
-                let rail_bounds = Bounds {
-                    origin: point(px(tx + 1.0), px(fill_y)),
-                    size: size(px((tile_w - 2.0).max(2.0)), px(1.5)),
-                };
-                window.paint_quad(fill(rail_bounds, rgba(0xFFFFFF44)));
+                window.paint_quad(quad(
+                    Bounds::new(point(px(tx), px(ty + tile_h - fill_h)), size(px(tile_w), px(fill_h))),
+                    px(3.0),
+                    rgb(color),
+                    px(0.0),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
             }
         }
     }
 }
 
-fn legend_chip(label: &'static str, cells: u32, color_hex: u32, mono: &SharedString) -> Div {
+fn legend_item(label: &'static str, cells: u32, color_hex: u32) -> Div {
     div()
         .h_flex()
-        .items_center()
-        .gap(px(4.0))
-        .font_family(mono.clone())
-        .text_xs()
+        .gap(px(6.0))
+        .child(div().size(px(10.0)).rounded(px(2.0)).bg(rgb(color_hex)))
         .child(
             div()
-                .size(px(8.0))
-                .rounded(px(2.0))
-                .bg(rgb(color_hex))
-                .border_1()
-                .border_color(rgb(theme::BORDER_STRONG)),
+                .text_size(px(theme::T13))
+                .text_color(rgb(if cells == 0 { theme::INK_3 } else { theme::INK_2 }))
+                .child(label),
         )
         .child(
             div()
-                .text_color(rgb(theme::TEXT_SECONDARY))
-                .child(format!("{label}:{cells}")),
+                .font_family(theme::FONT_MONO)
+                .text_size(px(theme::T11))
+                .text_color(rgb(theme::INK_3))
+                .child(thousands(cells)),
         )
 }
 
-fn render_cell_budget_gauge(
-    metrics: &CellMetrics,
-    budget: &SiliconMacroBudget,
-    mono: &SharedString,
-) -> Div {
+/// Budget readout directly under the die: "x of 32,000 cells (y%)" + a stacked bar by category.
+fn render_budget(metrics: &CellMetrics, budget: &SiliconMacroBudget, over_budget: bool) -> Div {
     let pct = metrics.budget_percent();
-    let clamped = (pct / 100.0).clamp(0.0, 1.0);
-    let fits = metrics.fits_budget();
-    let bar_color = if !fits {
-        rgb(theme::DANGER)
-    } else if pct >= 85.0 {
-        rgb(theme::WARNING)
-    } else {
-        rgb(theme::SUCCESS)
-    };
+    let limit = budget.budget_limit.max(1) as f32;
     let used_tiles = budget.used_tiles();
     let area_mm2 = (used_tiles / TOTAL_TILES as f32).min(2.0);
 
-    theme::card()
-        .p_2()
-        .gap(px(5.0))
+    let segments: Vec<(u32, u32)> = if over_budget {
+        vec![(budget.budget_limit, theme::DANGER)]
+    } else {
+        [
+            (budget.comb_cells, CAT_COMB),
+            (budget.ff_cells, CAT_FF),
+            (budget.pio_ctrl_cells, CAT_PIO),
+            (budget.sram_rom_cells, CAT_SRAM),
+        ]
+        .into_iter()
+        .filter(|(c, _)| *c > 0)
+        .collect()
+    };
+
+    div()
+        .v_flex()
+        .gap_2()
         .child(
             div()
                 .h_flex()
-                .items_center()
                 .justify_between()
+                .gap_3()
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("32K standard-cell budget"),
+                        .h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::T15))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if over_budget { theme::DANGER } else { theme::INK }))
+                                .child(format!(
+                                    "{} of {} cells",
+                                    thousands(metrics.standard_cells),
+                                    thousands(budget.budget_limit)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::T13))
+                                .text_color(rgb(theme::INK_3))
+                                .child(format!("({pct:.1}%)")),
+                        ),
                 )
-                .child(theme::badge(
-                    if fits {
-                        "✓ ≤ 32,000 cells"
-                    } else {
-                        "✕ Over 32,000"
-                    },
-                    bar_color,
-                )),
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(theme::T11))
+                        .text_color(rgb(theme::INK_3))
+                        .child(format!("{used_tiles:.1} of {TOTAL_TILES} tiles · ≈ {area_mm2:.2} mm²")),
+                ),
         )
         .child(
             div()
+                .h_flex()
+                .gap(px(2.0))
                 .w_full()
-                .h(px(9.0))
-                .rounded(px(2.0))
-                .bg(rgb(theme::STEEL_950))
-                .border_1()
-                .border_color(rgb(theme::STEEL_500))
+                .h(px(10.0))
+                .rounded(px(3.0))
+                .bg(rgb(theme::STEEL_700))
                 .overflow_hidden()
-                .child(
+                .children(segments.into_iter().map(|(cells, color)| {
                     div()
                         .h_full()
-                        .w(relative(clamped))
-                        .rounded(px(1.0))
-                        .bg(bar_color),
-                ),
-        )
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .font_family(mono.clone())
-                .text_xs()
-                .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child(format!(
-                            "{} / {} ({pct:.1}%)",
-                            metrics.standard_cells, budget.budget_limit
-                        )),
-                )
-                .child(
-                    div()
-                        .text_right()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(format!(
-                            "{used_tiles:.1}/{TOTAL_TILES} tiles (~{area_mm2:.2} mm²)"
-                        )),
-                ),
+                        .w(relative((cells as f32 / limit).clamp(0.004, 1.0)))
+                        .bg(rgb(color))
+                })),
         )
 }
 
-fn render_single_netlist_lock_card(app: &BitLevelApp, mono: &SharedString) -> Div {
-    let locked_hash = app
+fn lock_chip(app: &BitLevelApp) -> Div {
+    let locked = app
         .controller
         .save_bundle
         .progress
         .netlist_group_hashes
         .get(CAPSTONE_NETLIST_GROUP)
         .copied();
-    let live_hash = app.controller.netlist_hash;
+    match (locked, app.controller.netlist_hash) {
+        (Some(l), Some(live)) if l == live => chip("✓ Locked, matches", theme::SIG_ONE),
+        (Some(_), Some(_)) => chip("× Design changed", theme::DANGER),
+        (Some(_), None) => chip("● Locked", theme::AMBER),
+        (None, Some(_)) => chip("○ Not locked yet", theme::INK_2),
+        (None, None) => chip("○ Nothing built yet", theme::INK_3),
+    }
+}
 
-    let (lock_status_label, lock_color, display_hash) = match (locked_hash, live_hash) {
-        (Some(locked), Some(live)) if locked == live => (
-            "✓ Locked & matched",
-            rgb(theme::SUCCESS),
-            format!("0x{}", &locked.to_hex()[..12]),
-        ),
-        (Some(locked), Some(_live)) => (
-            "✕ Hash mismatch",
-            rgb(theme::DANGER),
-            format!("Locked 0x{}", &locked.to_hex()[..12]),
-        ),
-        (Some(locked), None) => (
-            "● Locked",
-            rgb(theme::ACCENT_PRIMARY),
-            format!("0x{}", &locked.to_hex()[..12]),
-        ),
-        (None, Some(live)) => (
-            "○ Ready to lock",
-            rgb(theme::WARNING),
-            format!("Live 0x{}", &live.to_hex()[..12]),
-        ),
-        (None, None) => (
-            "○ Uncompiled",
-            rgb(theme::TEXT_MUTED),
-            "No synthesized netlist".into(),
-        ),
-    };
-
-    let completions = &app.controller.save_bundle.progress.completions;
-    let active_id = &app.controller.active_level_id.0;
-
-    let render_proto_pill = |spec: &ProtocolBadgeSpec| {
-        let cleared = completions
-            .get(&LevelId::new(spec.level_id))
-            .is_some_and(|c| c.cleared);
-        let is_active = active_id == spec.level_id;
-        let (bg, border, fg, prefix) = if cleared {
-            (
-                rgb(theme::BG_SURFACE),
-                rgb(theme::SUCCESS),
-                rgb(theme::SUCCESS),
-                "✓ ",
-            )
-        } else if is_active {
-            (
-                rgb(theme::BG_ACTIVE),
-                rgb(theme::ACCENT_PRIMARY),
-                rgb(theme::TEXT_PRIMARY),
-                "▶ ",
-            )
-        } else {
-            (
-                rgb(theme::BG_SURFACE),
-                rgb(theme::BORDER_SUBTLE),
-                rgb(theme::TEXT_MUTED),
-                "○ ",
-            )
-        };
-
+fn render_lock_body(app: &BitLevelApp) -> Div {
+    let locked = app
+        .controller
+        .save_bundle
+        .progress
+        .netlist_group_hashes
+        .get(CAPSTONE_NETLIST_GROUP)
+        .copied();
+    let live = app.controller.netlist_hash;
+    let row = |label: &'static str, value: String| {
         div()
             .h_flex()
-            .items_center()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded_sm()
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .text_xs()
-            .font_weight(if cleared || is_active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(fg)
-            .child(format!("{prefix}{}", spec.label))
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(theme::T13))
+                    .text_color(rgb(theme::INK_3))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(theme::T13))
+                    .text_color(rgb(theme::INK))
+                    .child(value),
+            )
     };
-
-    let core_cleared = PROTOCOL_SPECS
-        .iter()
-        .filter(|s| {
-            s.is_core
-                && completions
-                    .get(&LevelId::new(s.level_id))
-                    .is_some_and(|c| c.cleared)
-        })
-        .count();
-
-    let stretch_cleared = PROTOCOL_SPECS
-        .iter()
-        .filter(|s| {
-            !s.is_core
-                && completions
-                    .get(&LevelId::new(s.level_id))
-                    .is_some_and(|c| c.cleared)
-        })
-        .count();
-
-    theme::card()
-        .p_2()
-        .gap(px(6.0))
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("Single-netlist lock"),
-                )
-                .child(theme::badge(lock_status_label, lock_color)),
+    let fmt = |h: Option<_>| -> String {
+        h.map_or_else(
+            || "–".to_string(),
+            |h: bitlevel_core::NetlistHash| format!("0x{}", &h.to_hex()[..12]),
         )
+    };
+    div()
+        .v_flex()
+        .gap_1p5()
+        .child(row("Locked design fingerprint", fmt(locked)))
+        .child(row("Current design fingerprint", fmt(live)))
         .child(
             div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .px_2()
-                .py(px(4.0))
-                .rounded_sm()
-                .bg(rgb(theme::BG_SURFACE))
-                .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .text_xs()
-                .child(
-                    div()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("Structural hash"),
-                )
-                .child(
-                    div()
-                        .font_family(mono.clone())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::ACCENT_PRIMARY))
-                        .child(display_hash),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(format!(
-                    "Core protocols ({core_cleared}/4 on fixed hardware; ROM swaps allowed)"
-                )),
-        )
-        .child(
-            div()
-                .h_flex()
-                .flex_wrap()
-                .gap(px(4.0))
-                .children(
-                    PROTOCOL_SPECS
-                        .iter()
-                        .filter(|s| s.is_core)
-                        .map(render_proto_pill),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(format!("Stretch protocols ({stretch_cleared}/5)")),
-        )
-        .child(
-            div()
-                .h_flex()
-                .flex_wrap()
-                .gap(px(4.0))
-                .children(
-                    PROTOCOL_SPECS
-                        .iter()
-                        .filter(|s| !s.is_core)
-                        .map(render_proto_pill),
-                ),
+                .text_size(px(theme::T11))
+                .text_color(rgb(theme::INK_3))
+                .child("The first protocol you clear locks the fingerprint; later ones must match it."),
         )
 }
 
-fn render_export_card(mono: &SharedString, cx: &mut Context<BitLevelApp>) -> Div {
-    let last_dir = LAST_EXPORT_DIR.with(|c| c.borrow().clone());
+fn cleared(app: &BitLevelApp, id: &str) -> bool {
+    app.controller
+        .save_bundle
+        .progress
+        .completions
+        .get(&LevelId::new(id))
+        .is_some_and(|c| c.cleared)
+}
 
-    theme::card()
-        .p_2()
-        .gap(px(6.0))
+fn protocols_chip(app: &BitLevelApp) -> Div {
+    let done = PROTOCOL_SPECS
+        .iter()
+        .filter(|s| s.is_core && cleared(app, s.level_id))
+        .count();
+    chip(
+        format!("{done} of 4"),
+        if done == 4 { theme::SIG_ONE } else { theme::INK_2 },
+    )
+}
+
+fn render_protocols_body(app: &BitLevelApp) -> Div {
+    let active = app.controller.active_level_id.0.clone();
+    let pill = |spec: &ProtocolBadgeSpec| {
+        let done = cleared(app, spec.level_id);
+        let here = active == spec.level_id;
+        let (prefix, bg, fg) = if done {
+            ("✓ ", theme::rgba_hex(theme::SIG_ONE, 0.16), theme::SIG_ONE)
+        } else if here {
+            ("▶ ", theme::rgba_hex(theme::AMBER, 0.18), theme::AMBER)
+        } else {
+            ("○ ", rgb(theme::STEEL_600), theme::INK_2)
+        };
+        div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px_2()
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .bg(bg)
+            .text_size(px(theme::T13))
+            .text_color(rgb(fg))
+            .child(format!("{prefix}{}", spec.label))
+    };
+    let group = |title: &'static str, core: bool| {
+        div()
+            .v_flex()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::INK_3))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .children(PROTOCOL_SPECS.iter().filter(|s| s.is_core == core).map(pill)),
+            )
+    };
+    div()
+        .v_flex()
+        .gap_3()
+        .child(group("Required", true))
+        .child(group("Bonus", false))
+}
+
+fn render_export_body(cx: &mut Context<BitLevelApp>) -> Div {
+    let last_dir = LAST_EXPORT_DIR.with(|c| c.borrow().clone());
+    div()
+        .v_flex()
+        .gap_2()
         .child(
             div()
                 .h_flex()
-                .items_center()
-                .justify_between()
+                .gap_3()
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("Tiny Tapeout export"),
+                        .id("asic-export-tt-bundle")
+                        .flex_shrink_0()
+                        .px_3()
+                        .py(px(6.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(rgb(theme::STEEL_500))
+                        .hover(|s| s.bg(rgb(theme::STEEL_RIM_HI)))
+                        .active(|s| s.bg(rgb(theme::STEEL_600)))
+                        .text_size(px(theme::T13))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::INK))
+                        .child("Export bundle")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            match app.controller.export_tiny_tapeout(None) {
+                                Ok(path) => {
+                                    LAST_EXPORT_DIR.with(|c| *c.borrow_mut() = Some(path.clone()));
+                                    app.set_status(
+                                        format!("Exported Tiny Tapeout bundle to {}", path.display()),
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                Err(err) => app.set_status(err, true, cx),
+                            }
+                        })),
                 )
                 .child(
                     div()
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("IHP SG13G2"),
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(theme::T11))
+                        .text_color(rgb(theme::INK_3))
+                        .child("tt_um_bitlevel_asic.v · test.py · info.yaml"),
                 ),
         )
-        .child(
-            theme::action_btn(
-                "asic-export-tt-bundle",
-                "Export Tiny Tapeout bundle",
-                Some(theme::ACCENT_PRIMARY),
-            )
-            .w_full()
-            .py(px(6.0))
-            .on_click(cx.listener(|app, _, _, cx| {
-                match app.controller.export_tiny_tapeout(None) {
-                    Ok(path) => {
-                        LAST_EXPORT_DIR.with(|c| *c.borrow_mut() = Some(path.clone()));
-                        app.set_status(
-                            format!("Exported Tiny Tapeout bundle to {}", path.display()),
-                            false,
-                            cx,
-                        );
-                    }
-                    Err(err) => app.set_status(err, true, cx),
-                }
-            })),
-        )
-        .child(
-            div()
-                .h_flex()
-                .flex_wrap()
-                .gap_1()
-                .font_family(mono.clone())
-                .text_xs()
-                .child(theme::icon_pill(
-                    "tt_um_bitlevel_asic.v",
-                    theme::BG_SURFACE,
-                    theme::TEXT_SECONDARY,
-                ))
-                .child(theme::icon_pill(
-                    "test.py",
-                    theme::BG_SURFACE,
-                    theme::TEXT_SECONDARY,
-                ))
-                .child(theme::icon_pill(
-                    "info.yaml",
-                    theme::BG_SURFACE,
-                    theme::TEXT_SECONDARY,
-                )),
-        )
-        .when_some(last_dir, |card, dir| {
-            card.child(
+        .when_some(last_dir, |d, dir| {
+            d.child(
                 div()
-                    .px_2()
-                    .py(px(4.0))
-                    .rounded_sm()
-                    .bg(rgb(theme::BG_SURFACE))
-                    .border_1()
-                    .border_color(rgb(theme::SUCCESS))
-                    .font_family(mono.clone())
-                    .text_xs()
+                    .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_color(rgb(theme::SUCCESS))
-                    .child(format!("✓ Saved: {}", dir.display())),
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::SIG_ONE))
+                    .child(format!("✓ Saved to {}", dir.display())),
             )
         })
 }
