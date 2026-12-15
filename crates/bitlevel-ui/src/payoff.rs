@@ -4,8 +4,8 @@
 //! sequence directly on the live circuit so the player watches traces sweep and the machine
 //! react in real time, then drops the chamfered metallic Mission Plate.
 
-use crate::app::{BitLevelApp, CodeSplitMode};
-use crate::controller::{BenchMode, EditorTab, GameController};
+use crate::app::BitLevelApp;
+use crate::controller::{BenchMode, GameController};
 use crate::materials::{self, Elevation, LampState, PlateKind};
 use crate::theme;
 use bitlevel_core::{LevelId, LogicVec, Medal, NetlistHash, TierId, VerificationReport};
@@ -688,16 +688,14 @@ fn render_mission_plate(
                                                     PlateKind::Secondary,
                                                     false,
                                                 )
-                                                .on_click(cx.listener(|app, _, _, cx| {
+                                                .on_click(cx.listener(|app, _, window, cx| {
                                                     app.payoff = None;
                                                     app.show_victory_stamp = false;
-                                                    app.controller
-                                                        .set_bench_mode(BenchMode::VerilogHw);
-                                                    app.controller.active_tab = EditorTab::Verilog;
-                                                    if app.code_layout == CodeSplitMode::Hidden {
-                                                        app.code_layout = CodeSplitMode::Split;
-                                                    }
-                                                    cx.notify();
+                                                    app.switch_bench_mode(
+                                                        BenchMode::VerilogHw,
+                                                        window,
+                                                        cx,
+                                                    );
                                                 })),
                                             )
                                         })

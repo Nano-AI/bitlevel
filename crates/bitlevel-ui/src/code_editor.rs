@@ -515,7 +515,7 @@ fn compile_and_run_active(app: &mut BitLevelApp, effective_tab: EditorTab, cx: &
         mutate_ui_state(|s| s.diagnostics_expanded = true);
         app.set_status(
             format!(
-                "{err_count} error{} — see diagnostics below.",
+                "{err_count} error{}: see diagnostics below.",
                 if err_count == 1 { "" } else { "s" }
             ),
             true,
@@ -931,7 +931,7 @@ fn compact_toggle_pill(
         .child(label)
 }
 
-/// Compact BitPIO Firmware Preset strip — shown ONLY on the BitPIO tab.
+/// Compact BitPIO Firmware Preset strip: shown ONLY on the BitPIO tab.
 fn render_pio_preset_strip(
     app: &BitLevelApp,
     effective_tab: EditorTab,

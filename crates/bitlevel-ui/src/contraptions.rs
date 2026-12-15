@@ -177,7 +177,7 @@ pub fn infer_contraption_kind(controller: &GameController) -> ContraptionKind {
     if controller.screen == AppScreen::Sandbox {
         return match controller.active_sandbox_idx {
             Some(1) => ContraptionKind::FlightComputer,
-            Some(2) => ContraptionKind::OledPanel,
+            Some(2) | Some(3) => ContraptionKind::OledPanel,
             _ => ContraptionKind::SevenSegBench,
         };
     }
@@ -910,11 +910,24 @@ pub fn render_bay(
     // Collect live input & output values and update transition timestamps.
     let mut in_map = app.controller.input_port_states.clone();
     let mut out_map: BTreeMap<String, LogicVec> = BTreeMap::new();
-    let ports = app
-        .controller
-        .active_level()
-        .map(|l| l.ports.clone())
-        .unwrap_or_default();
+    let (ports, scope_id) = if app.controller.screen == AppScreen::Sandbox {
+        let preset = app
+            .controller
+            .active_sandbox_idx
+            .and_then(|i| app.controller.sandbox_presets.get(i));
+        let ports = preset.map(|p| p.ports.clone()).unwrap_or_default();
+        let scope = preset
+            .map(|p| LevelId::new(p.id.as_str()))
+            .unwrap_or_else(|| app.controller.active_level_id.clone());
+        (ports, scope)
+    } else {
+        let ports = app
+            .controller
+            .active_level()
+            .map(|l| l.ports.clone())
+            .unwrap_or_default();
+        (ports, app.controller.active_level_id.clone())
+    };
 
     for p in &ports {
         match p.dir {
@@ -935,8 +948,8 @@ pub fn render_bay(
 
     let (last_changed, demo_step) = {
         let mut store = tween_store().lock().unwrap_or_else(|e| e.into_inner());
-        if store.level_id.as_ref() != Some(&app.controller.active_level_id) {
-            store.level_id = Some(app.controller.active_level_id.clone());
+        if store.level_id.as_ref() != Some(&scope_id) {
+            store.level_id = Some(scope_id);
             store.values.clear();
             store.changed_at.clear();
         }

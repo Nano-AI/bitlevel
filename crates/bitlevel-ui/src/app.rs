@@ -562,10 +562,18 @@ impl BitLevelApp {
         self.center_view_mode = match preset_idx {
             0 => CenterViewMode::SplitSchematicCode,
             1 => CenterViewMode::Code,
-            _ => CenterViewMode::AsicFloorplan,
+            2 => CenterViewMode::AsicFloorplan,
+            _ => CenterViewMode::Schematic,
         };
         if preset_idx == 2 {
             self.active_popout = Some(PopoutPanel::AsicDie);
+        }
+        if self.controller.bench_mode == BenchMode::VerilogHw {
+            self.parts_category = PartCategory::Snippets;
+            self.parts_bay_open = false;
+            self.code_layout = CodeSplitMode::Split;
+        } else if self.parts_category == PartCategory::Snippets {
+            self.parts_category = PartCategory::Gates;
         }
         self.sync_editors_from_controller(window, cx);
         self.vim_state.reset_to_normal();
