@@ -1,18 +1,29 @@
-//! Interactive GPU-accelerated 2D Schematic & Circuit Canvas (`PathBuilder`, `paint_quad`,
-//! `paint_path`, pan/zoom/drag, orthogonal Manhattan wiring, 4-state live signal colors,
-//! component palette, and live Verilog RTL mirror).
+//! Full-bleed GPU-accelerated 2D Schematic & Circuit Canvas ("Anodized Silicon Bench").
 //!
-//! Phase 3B UI module contract: keep
-//! `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
+//! Features:
+//! - 85%+ full-bleed matte graphite PCB (`#16181B`) with dual-scale dot & crosshair fiducial grid
+//! - Progressive floating Vector Component Dock (`unlocked_dock_kinds()`) with real drag-and-drop
+//!   onto the board (snapping translucent vector ghost + quick-click placement fallback)
+//! - True vector ANSI logic gates, tactile switches/dome LEDs, Pin-1 DIP ICs (`gate_shapes.rs`)
+//! - Animated signal-energy pulses along active wires + live inline multi-bit bus readout pills
+//! - Smooth macOS trackpad pan (`ScrollDelta::Pixels`), Cmd/Ctrl exponential zoom, mouse-wheel
+//!   clamped zoom (`ScrollDelta::Lines`), native trackpad `on_pinch`, middle-mouse & Space+drag pan
+//! - Dual wiring (drag-to-wire AND click-to-wire), wire hit-testing & right/double-click delete
+//! - Single-snapshot drag undo (`begin_drag_snapshot` + `move_node_live`), `Shift+drag` box
+//!   selection + multi-node move & delete, focus tracking, and `on_mouse_up_out` safety.
 
-use crate::app::BitLevelApp;
-use crate::controller::EditorTab;
+use crate::app::{BitLevelApp, DockDragState};
+use crate::controller::default_geometry_for_kind;
+use crate::gate_shapes::{
+    self, HardwareNodeStyle, VectorPinStub,
+};
 use crate::theme;
 use bitlevel_core::{
     CellKind, ComponentRef, LogicBit, LogicVec, NodeId, PinId, PortDir, SchematicGraph,
-    SchematicNode, SchematicNodeKind, Vec2, Viewport, Wire, TINY_TAPEOUT_CELL_BUDGET,
+    SchematicNode, SchematicNodeKind, Vec2, Viewport, Wire, WireId,
 };
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -20,52 +31,44 @@ use std::rc::Rc;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
-// Precision EDA Canvas Color Constants
+// Canvas Geometry & Interaction Constants
 // ---------------------------------------------------------------------------
-
-const CANVAS_BG: u32 = 0x090C12;
-const GRID_MINOR_DOT: u32 = 0x1A2233;
-const GRID_MAJOR_DOT: u32 = 0x2A364F;
-
-const SIG_ZERO_HEX: u32 = 0x475569;
-const SIG_ONE_HEX: u32 = 0x10B981;
-const SIG_X_HEX: u32 = 0xF59E0B;
-const SIG_Z_HEX: u32 = 0x8B5CF6;
-const SIG_BUS_HEX: u32 = 0x38BDF8;
-
-const CHIP_BG: u32 = 0x131924;
-const CHIP_BG_HOVER: u32 = 0x182130;
-const CHIP_HEADER_BG: u32 = 0x1A2232;
-const CHIP_BORDER: u32 = 0x2D3B52;
-const CHIP_BORDER_SELECTED: u32 = 0x38BDF8;
-
-const CAT_IO_ACCENT: u32 = 0x38BDF8;
-const CAT_GATE_ACCENT: u32 = 0x10B981;
-const CAT_ARITH_ACCENT: u32 = 0xF59E0B;
-const CAT_SEQ_ACCENT: u32 = 0xA855F7;
-const CAT_IC_ACCENT: u32 = 0x2DD4BF;
 
 const MIN_ZOOM: f32 = 0.35;
 const MAX_ZOOM: f32 = 2.75;
-const PIN_HIT_RADIUS_PX: f32 = 13.0;
+const PIN_HIT_RADIUS_PX: f32 = 15.0;
+const WIRE_HIT_THRESHOLD_PX: f32 = 8.0;
 const GRID_SIZE: f32 = 16.0;
+const DRAG_THRESHOLD_PX: f32 = 4.0;
+const WIRE_DRAG_THRESHOLD_PX: f32 = 6.0;
 
 // ---------------------------------------------------------------------------
 // Transient Per-Window Interactive Canvas State (stored via window.use_keyed_state)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum DragMode {
     None,
-    DraggingNode {
-        node_id: NodeId,
-        grab_offset: Vec2,
+    DraggingNodes {
+        /// `(node_id, world_grab_offset)` for every node moving together in this drag.
+        nodes: Vec<(NodeId, Vec2)>,
+        primary_node: NodeId,
         start_screen: Point<Pixels>,
         moved: bool,
     },
+    Wiring {
+        from: PinId,
+        start_screen: Point<Pixels>,
+        dragged: bool,
+    },
     Panning {
+        button: MouseButton,
         start_screen: Point<Pixels>,
         start_pan: Vec2,
+    },
+    BoxSelecting {
+        start_world: Vec2,
+        current_world: Vec2,
     },
 }
 
@@ -73,234 +76,48 @@ struct SchematicUiState {
     drag_mode: DragMode,
     mouse_screen: Option<Point<Pixels>>,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    dock_bounds: Rc<Cell<Bounds<Pixels>>>,
+    canvas_focus: FocusHandle,
     hovered_pin: Option<PinId>,
     hovered_node: Option<NodeId>,
-    show_verilog_mirror: bool,
+    hovered_wire: Option<WireId>,
+    selected_nodes: BTreeSet<NodeId>,
+    selected_wire: Option<WireId>,
+    space_held: bool,
+    show_ic_popover: bool,
     placement_seq: u32,
-    ic_package_seq: u32,
     sim_task_gen: u64,
 }
 
-impl Default for SchematicUiState {
-    fn default() -> Self {
+impl SchematicUiState {
+    fn new(focus_handle: FocusHandle) -> Self {
         Self {
             drag_mode: DragMode::None,
             mouse_screen: None,
             canvas_bounds: Rc::new(Cell::new(Bounds::new(
                 point(px(0.0), px(0.0)),
-                size(px(800.0), px(500.0)),
+                size(px(1000.0), px(640.0)),
             ))),
+            dock_bounds: Rc::new(Cell::new(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(0.0), px(0.0)),
+            ))),
+            canvas_focus: focus_handle,
             hovered_pin: None,
             hovered_node: None,
-            show_verilog_mirror: false,
+            hovered_wire: None,
+            selected_nodes: BTreeSet::new(),
+            selected_wire: None,
+            space_held: false,
+            show_ic_popover: false,
             placement_seq: 0,
-            ic_package_seq: 1,
             sim_task_gen: 0,
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Palette Metadata
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct PaletteEntry {
-    id: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-    accent: u32,
-    kind: PaletteSpawnKind,
-}
-
-#[derive(Clone)]
-enum PaletteSpawnKind {
-    InputPort,
-    OutputPort,
-    Clock,
-    ConstOne,
-    ConstZero,
-    Probe,
-    Primitive(CellKind, &'static str),
-    RefIc(&'static str),
-}
-
-fn palette_categories() -> Vec<(&'static str, u32, Vec<PaletteEntry>)> {
-    vec![
-        (
-            "I/O & CLOCK",
-            CAT_IO_ACCENT,
-            vec![
-                PaletteEntry {
-                    id: "pal-input",
-                    title: "INPUT",
-                    subtitle: "1b toggle switch",
-                    accent: CAT_IO_ACCENT,
-                    kind: PaletteSpawnKind::InputPort,
-                },
-                PaletteEntry {
-                    id: "pal-output",
-                    title: "OUTPUT",
-                    subtitle: "1b LED probe",
-                    accent: CAT_IO_ACCENT,
-                    kind: PaletteSpawnKind::OutputPort,
-                },
-                PaletteEntry {
-                    id: "pal-clk",
-                    title: "CLK",
-                    subtitle: "Clock source",
-                    accent: CAT_IO_ACCENT,
-                    kind: PaletteSpawnKind::Clock,
-                },
-                PaletteEntry {
-                    id: "pal-const1",
-                    title: "CONST 1",
-                    subtitle: "Tie HIGH (VCC)",
-                    accent: CAT_IO_ACCENT,
-                    kind: PaletteSpawnKind::ConstOne,
-                },
-                PaletteEntry {
-                    id: "pal-const0",
-                    title: "CONST 0",
-                    subtitle: "Tie LOW (GND)",
-                    accent: CAT_IO_ACCENT,
-                    kind: PaletteSpawnKind::ConstZero,
-                },
-                PaletteEntry {
-                    id: "pal-probe",
-                    title: "PROBE",
-                    subtitle: "Signal tap",
-                    accent: CAT_IO_ACCENT,
-                    kind: PaletteSpawnKind::Probe,
-                },
-            ],
-        ),
-        (
-            "LOGIC GATES",
-            CAT_GATE_ACCENT,
-            vec![
-                PaletteEntry {
-                    id: "pal-nand",
-                    title: "NAND",
-                    subtitle: "~(a & b)",
-                    accent: CAT_GATE_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(CellKind::Nand, "NAND"),
-                },
-                PaletteEntry {
-                    id: "pal-not",
-                    title: "NOT",
-                    subtitle: "~a inverter",
-                    accent: CAT_GATE_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(CellKind::Not, "NOT"),
-                },
-                PaletteEntry {
-                    id: "pal-and",
-                    title: "AND",
-                    subtitle: "a & b",
-                    accent: CAT_GATE_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(CellKind::And, "AND"),
-                },
-                PaletteEntry {
-                    id: "pal-or",
-                    title: "OR",
-                    subtitle: "a | b",
-                    accent: CAT_GATE_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(CellKind::Or, "OR"),
-                },
-                PaletteEntry {
-                    id: "pal-nor",
-                    title: "NOR",
-                    subtitle: "~(a | b)",
-                    accent: CAT_GATE_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(CellKind::Nor, "NOR"),
-                },
-                PaletteEntry {
-                    id: "pal-xor",
-                    title: "XOR",
-                    subtitle: "a ^ b parity",
-                    accent: CAT_GATE_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(CellKind::Xor, "XOR"),
-                },
-                PaletteEntry {
-                    id: "pal-xnor",
-                    title: "XNOR",
-                    subtitle: "~(a ^ b) eq",
-                    accent: CAT_GATE_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(CellKind::Xnor, "XNOR"),
-                },
-            ],
-        ),
-        (
-            "MUX & ARITH",
-            CAT_ARITH_ACCENT,
-            vec![
-                PaletteEntry {
-                    id: "pal-mux2",
-                    title: "MUX2",
-                    subtitle: "2:1 selector",
-                    accent: CAT_ARITH_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(CellKind::Mux { select_bits: 1 }, "MUX2"),
-                },
-                PaletteEntry {
-                    id: "pal-add8",
-                    title: "ADD8",
-                    subtitle: "8-bit adder IC",
-                    accent: CAT_ARITH_ACCENT,
-                    kind: PaletteSpawnKind::RefIc("ADD8"),
-                },
-                PaletteEntry {
-                    id: "pal-alu8",
-                    title: "ALU8",
-                    subtitle: "8-bit ALU IC",
-                    accent: CAT_ARITH_ACCENT,
-                    kind: PaletteSpawnKind::RefIc("ALU8"),
-                },
-            ],
-        ),
-        (
-            "SEQUENTIAL",
-            CAT_SEQ_ACCENT,
-            vec![
-                PaletteEntry {
-                    id: "pal-dff",
-                    title: "DFF",
-                    subtitle: "Edge flip-flop",
-                    accent: CAT_SEQ_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(
-                        CellKind::Dff {
-                            async_reset: true,
-                            reset_value: LogicVec::zeros(1),
-                        },
-                        "DFF",
-                    ),
-                },
-                PaletteEntry {
-                    id: "pal-reg8",
-                    title: "REG8",
-                    subtitle: "8-bit register",
-                    accent: CAT_SEQ_ACCENT,
-                    kind: PaletteSpawnKind::RefIc("REG8"),
-                },
-                PaletteEntry {
-                    id: "pal-sram",
-                    title: "SRAM",
-                    subtitle: "16x8 memory",
-                    accent: CAT_SEQ_ACCENT,
-                    kind: PaletteSpawnKind::Primitive(
-                        CellKind::Sram {
-                            depth: 16,
-                            width: 8,
-                        },
-                        "SRAM",
-                    ),
-                },
-            ],
-        ),
-    ]
-}
-
-// ---------------------------------------------------------------------------
-// Pure Coordinate, Routing & Hit-Testing Helpers (Unit Tested)
+// Pure Coordinate, Zoom/Pan, Routing, Hit-Testing & Selection Math (Unit Tested)
 // ---------------------------------------------------------------------------
 
 /// Convert world coordinates to window-space screen coordinates.
@@ -346,9 +163,67 @@ pub(crate) fn zoom_around_cursor(
     }
 }
 
+/// Apply trackpad pan vs Cmd/Ctrl logarithmic zoom vs mouse-wheel discrete zoom cleanly.
+///
+/// - `ScrollDelta::Pixels(p)` without Ctrl/Cmd: smooth two-finger trackpad pan.
+/// - `ScrollDelta::Pixels(p)` with Ctrl/Cmd: continuous logarithmic cursor-anchored zoom.
+/// - `ScrollDelta::Lines(l)`: clamped `1.12^lines` discrete mouse-wheel cursor-anchored zoom.
+pub(crate) fn apply_scroll_event(
+    viewport: Viewport,
+    delta: ScrollDelta,
+    cursor: Point<Pixels>,
+    origin: Point<Pixels>,
+    zoom_modifier: bool,
+) -> Viewport {
+    match delta {
+        ScrollDelta::Pixels(p) => {
+            if zoom_modifier {
+                let dy = p.y.as_f32();
+                if dy.abs() <= 0.01 {
+                    return viewport;
+                }
+                let factor = (dy * 0.005).exp().clamp(0.85, 1.18);
+                zoom_around_cursor(viewport, cursor, origin, factor)
+            } else {
+                Viewport {
+                    zoom: viewport.zoom,
+                    pan: Vec2::new(
+                        viewport.pan.x + p.x.as_f32(),
+                        viewport.pan.y + p.y.as_f32(),
+                    ),
+                }
+            }
+        }
+        ScrollDelta::Lines(l) => {
+            if l.y.abs() <= 0.001 {
+                return viewport;
+            }
+            let factor = 1.12_f32.powf(l.y.clamp(-4.0, 4.0));
+            zoom_around_cursor(viewport, cursor, origin, factor)
+        }
+    }
+}
+
+/// Apply a native macOS trackpad pinch-to-zoom delta anchored around `cursor`.
+pub(crate) fn apply_pinch_zoom(
+    viewport: Viewport,
+    delta: f32,
+    cursor: Point<Pixels>,
+    origin: Point<Pixels>,
+) -> Viewport {
+    if delta.abs() <= 1e-4 {
+        return viewport;
+    }
+    let factor = (1.0 + delta).clamp(0.75, 1.35);
+    zoom_around_cursor(viewport, cursor, origin, factor)
+}
+
 /// Compute a viewport that fits all schematic nodes comfortably inside `canvas_size`.
 pub(crate) fn compute_fit_viewport(graph: &SchematicGraph, canvas_size: Size<Pixels>) -> Viewport {
-    if graph.nodes.is_empty() || canvas_size.width.as_f32() <= 20.0 || canvas_size.height.as_f32() <= 20.0 {
+    if graph.nodes.is_empty()
+        || canvas_size.width.as_f32() <= 20.0
+        || canvas_size.height.as_f32() <= 20.0
+    {
         return Viewport::default();
     }
     let mut min_x = f32::INFINITY;
@@ -365,7 +240,7 @@ pub(crate) fn compute_fit_viewport(graph: &SchematicGraph, canvas_size: Size<Pix
 
     let content_w = (max_x - min_x).max(64.0);
     let content_h = (max_y - min_y).max(64.0);
-    let pad = 64.0;
+    let pad = 72.0;
     let avail_w = (canvas_size.width.as_f32() - pad * 2.0).max(80.0);
     let avail_h = (canvas_size.height.as_f32() - pad * 2.0).max(80.0);
     let zoom = (avail_w / content_w)
@@ -414,6 +289,36 @@ pub(crate) fn manhattan_wire_points(p0: Vec2, p1: Vec2) -> Vec<Vec2> {
     }
 }
 
+/// Compute the snapped world top-left coordinate so a dropped component of `node_size` lands
+/// centered directly under `cursor_screen`.
+pub(crate) fn drop_world_pos_for_cursor(
+    cursor_screen: Point<Pixels>,
+    viewport: Viewport,
+    origin: Point<Pixels>,
+    node_size: Vec2,
+) -> Vec2 {
+    let world = screen_to_world(cursor_screen, viewport, origin);
+    Vec2::new(world.x - node_size.x * 0.5, world.y - node_size.y * 0.5).snap(GRID_SIZE)
+}
+
+/// Squared Euclidean distance from point `p` to line segment `a..=b`.
+pub(crate) fn point_to_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let vx = b.x - a.x;
+    let vy = b.y - a.y;
+    let len_sq = vx * vx + vy * vy;
+    if len_sq <= 1e-6 {
+        let dx = p.x - a.x;
+        let dy = p.y - a.y;
+        return dx * dx + dy * dy;
+    }
+    let t = (((p.x - a.x) * vx + (p.y - a.y) * vy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a.x + vx * t;
+    let proj_y = a.y + vy * t;
+    let dx = p.x - proj_x;
+    let dy = p.y - proj_y;
+    dx * dx + dy * dy
+}
+
 /// Hit-test schematic pins in screen space, returning the closest pin within `radius_px`.
 pub(crate) fn hit_test_pin(
     graph: &SchematicGraph,
@@ -460,125 +365,118 @@ pub(crate) fn hit_test_node(graph: &SchematicGraph, world: Vec2) -> Option<NodeI
     None
 }
 
+/// Hit-test every Manhattan segment of every wire in screen space, returning the closest wire
+/// within `threshold_px`.
+pub(crate) fn hit_test_wire(
+    graph: &SchematicGraph,
+    screen: Point<Pixels>,
+    viewport: Viewport,
+    origin: Point<Pixels>,
+    threshold_px: f32,
+) -> Option<WireId> {
+    let p = Vec2::new(screen.x.as_f32(), screen.y.as_f32());
+    let max_d2 = threshold_px * threshold_px;
+    let mut best: Option<(WireId, f32)> = None;
+
+    for wire in &graph.wires {
+        let Some(p0) = graph.pin_world_pos(wire.from) else {
+            continue;
+        };
+        let Some(p1) = graph.pin_world_pos(wire.to) else {
+            continue;
+        };
+        let pts_screen: Vec<Vec2> = manhattan_wire_points(p0, p1)
+            .into_iter()
+            .map(|w| {
+                let sp = world_to_screen(w, viewport, origin);
+                Vec2::new(sp.x.as_f32(), sp.y.as_f32())
+            })
+            .collect();
+
+        for seg in pts_screen.windows(2) {
+            let d2 = point_to_segment_dist_sq(p, seg[0], seg[1]);
+            if d2 <= max_d2 && best.is_none_or(|(_, prev)| d2 < prev) {
+                best = Some((wire.id, d2));
+            }
+        }
+    }
+    best.map(|(wid, _)| wid)
+}
+
+/// Return every node whose bounding rectangle intersects the world-space box between `a` and `b`.
+pub(crate) fn nodes_in_world_rect(graph: &SchematicGraph, a: Vec2, b: Vec2) -> BTreeSet<NodeId> {
+    let min_x = a.x.min(b.x);
+    let max_x = a.x.max(b.x);
+    let min_y = a.y.min(b.y);
+    let max_y = a.y.max(b.y);
+    graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.position.x + n.size.x >= min_x
+                && n.position.x <= max_x
+                && n.position.y + n.size.y >= min_y
+                && n.position.y <= max_y
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
+fn is_node_deletable(kind: &SchematicNodeKind) -> bool {
+    !matches!(
+        kind,
+        SchematicNodeKind::InputPort { .. }
+            | SchematicNodeKind::OutputPort { .. }
+            | SchematicNodeKind::InOutPort { .. }
+    )
+}
+
+fn next_placement_world_pos(viewport: Viewport, bounds: Bounds<Pixels>, seq: u32) -> Vec2 {
+    let center_screen = point(
+        bounds.origin.x + bounds.size.width * 0.5,
+        bounds.origin.y + bounds.size.height * 0.5,
+    );
+    let base = screen_to_world(center_screen, viewport, bounds.origin);
+    let col = (seq % 4) as f32;
+    let row = ((seq / 4) % 4) as f32;
+    Vec2::new(
+        base.x - 40.0 + (col - 1.5) * 32.0,
+        base.y - 24.0 + (row - 1.5) * 32.0,
+    )
+    .snap(GRID_SIZE)
+}
+
 // ---------------------------------------------------------------------------
-// Signal & Category Styling Helpers
+// Signal & Text Helpers (100% Anodized Silicon Bench Palette)
 // ---------------------------------------------------------------------------
 
-fn signal_hex_for_vec(val: Option<&LogicVec>, width: usize) -> (u32, bool) {
+fn signal_hex_for_vec(val: Option<&LogicVec>, width: usize) -> (u32, bool, bool) {
     match val {
         Some(v) => {
             if v.has_unknown() {
-                (SIG_X_HEX, false)
+                (theme::SIG_X, false, false)
             } else if v.has_high_z() {
-                (SIG_Z_HEX, false)
+                (theme::SIG_Z, false, true)
             } else if v.width() > 1 || width > 1 {
                 if v.to_u128() == Some(0) {
-                    (SIG_ZERO_HEX, false)
+                    (theme::SIG_LOW, false, false)
                 } else {
-                    (SIG_BUS_HEX, true)
+                    (theme::SIG_BUS, true, false)
                 }
             } else if v.get(0) == LogicBit::One {
-                (SIG_ONE_HEX, true)
+                (theme::SIG_HIGH, true, false)
             } else {
-                (SIG_ZERO_HEX, false)
+                (theme::SIG_LOW, false, false)
             }
         }
         None => {
             if width > 1 {
-                (SIG_BUS_HEX, false)
+                (theme::SIG_BUS, false, false)
             } else {
-                (SIG_ZERO_HEX, false)
+                (theme::SIG_LOW, false, false)
             }
         }
     }
-}
-
-fn rgba_with_alpha(hex: u32, alpha: f32) -> Rgba {
-    let mut c = rgb(hex);
-    c.a = alpha;
-    c
-}
-
-fn node_category_accent(kind: &SchematicNodeKind) -> u32 {
-    match kind {
-        SchematicNodeKind::InputPort { .. }
-        | SchematicNodeKind::OutputPort { .. }
-        | SchematicNodeKind::InOutPort { .. }
-        | SchematicNodeKind::Probe { .. }
-        | SchematicNodeKind::ClockSource { .. } => CAT_IO_ACCENT,
-        SchematicNodeKind::CustomComponent(_) => CAT_IC_ACCENT,
-        SchematicNodeKind::Primitive(cell) => match cell {
-            CellKind::Mux { .. }
-            | CellKind::Add
-            | CellKind::Sub
-            | CellKind::Mul
-            | CellKind::Shl
-            | CellKind::Shr
-            | CellKind::Sar
-            | CellKind::Eq
-            | CellKind::Lt
-            | CellKind::Ltu => CAT_ARITH_ACCENT,
-            CellKind::Dff { .. }
-            | CellKind::Dlatch
-            | CellKind::Sram { .. }
-            | CellKind::Rom { .. } => CAT_SEQ_ACCENT,
-            _ => CAT_GATE_ACCENT,
-        },
-    }
-}
-
-fn primitive_short_title(kind: &CellKind) -> String {
-    match kind {
-        CellKind::Nand => "NAND".into(),
-        CellKind::And => "AND".into(),
-        CellKind::Or => "OR".into(),
-        CellKind::Nor => "NOR".into(),
-        CellKind::Xor => "XOR".into(),
-        CellKind::Xnor => "XNOR".into(),
-        CellKind::Not => "NOT".into(),
-        CellKind::Buf => "BUF".into(),
-        CellKind::Const(v) => format!("CONST {}", v),
-        CellKind::Mux { select_bits } => format!("MUX{}", 1usize << (*select_bits).min(4)),
-        CellKind::Add => "ADD".into(),
-        CellKind::Sub => "SUB".into(),
-        CellKind::Mul => "MUL".into(),
-        CellKind::Shl => "SHL".into(),
-        CellKind::Shr => "SHR".into(),
-        CellKind::Sar => "SAR".into(),
-        CellKind::Eq => "EQ".into(),
-        CellKind::Lt => "LT".into(),
-        CellKind::Ltu => "LTU".into(),
-        CellKind::Split { .. } => "SPLIT".into(),
-        CellKind::Concat => "CONCAT".into(),
-        CellKind::Dff { .. } => "DFF".into(),
-        CellKind::Dlatch => "DLATCH".into(),
-        CellKind::TriBuf => "TRIBUF".into(),
-        CellKind::PullUp => "PULLUP".into(),
-        CellKind::PullDown => "PULLDN".into(),
-        CellKind::Sram { depth, width } => format!("SRAM {depth}x{width}"),
-        CellKind::Rom { width, .. } => format!("ROM x{width}"),
-        CellKind::CustomInst {
-            component_id,
-            version,
-        } => format!("{component_id}@v{version}"),
-        CellKind::Bl16Core { pipelined } => {
-            if *pipelined {
-                "BL16-PIPE".into()
-            } else {
-                "BL16-CPU".into()
-            }
-        }
-        CellKind::BitPioCore { sm_count, .. } => format!("BitPIO x{sm_count}"),
-    }
-}
-
-fn has_inversion_bubble(kind: &SchematicNodeKind) -> bool {
-    matches!(
-        kind,
-        SchematicNodeKind::Primitive(
-            CellKind::Nand | CellKind::Not | CellKind::Nor | CellKind::Xnor
-        )
-    )
 }
 
 fn format_compact_val(val: Option<&LogicVec>, width: usize) -> String {
@@ -600,51 +498,34 @@ fn format_compact_val(val: Option<&LogicVec>, width: usize) -> String {
     }
 }
 
-fn next_unique_name(graph: &SchematicGraph, prefix: &str) -> String {
-    let used: BTreeSet<&str> = graph
-        .nodes
-        .iter()
-        .flat_map(|n| {
-            let port_name = match &n.kind {
-                SchematicNodeKind::InputPort { name, .. }
-                | SchematicNodeKind::OutputPort { name, .. }
-                | SchematicNodeKind::InOutPort { name, .. } => Some(name.as_str()),
-                _ => None,
-            };
-            [Some(n.label.as_str()), port_name].into_iter().flatten()
-        })
-        .collect();
-    for idx in 1..1000 {
-        let candidate = format!("{prefix}{idx}");
-        if !used.contains(candidate.as_str()) {
-            return candidate;
+fn signal_state_label(val: Option<&LogicVec>, width: usize) -> &'static str {
+    match val {
+        Some(v) => {
+            if v.has_unknown() {
+                "X"
+            } else if v.has_high_z() {
+                "HI-Z"
+            } else if v.width() > 1 || width > 1 {
+                if v.to_u128() == Some(0) {
+                    "ZERO"
+                } else {
+                    "BUS"
+                }
+            } else if v.get(0) == LogicBit::One {
+                "HIGH"
+            } else {
+                "LOW"
+            }
+        }
+        None => {
+            if width > 1 {
+                "BUS"
+            } else {
+                "LOW"
+            }
         }
     }
-    format!("{prefix}X")
 }
-
-fn next_placement_world_pos(
-    viewport: Viewport,
-    bounds: Bounds<Pixels>,
-    seq: u32,
-) -> Vec2 {
-    let center_screen = point(
-        bounds.origin.x + bounds.size.width * 0.5,
-        bounds.origin.y + bounds.size.height * 0.5,
-    );
-    let base = screen_to_world(center_screen, viewport, bounds.origin);
-    let col = (seq % 4) as f32;
-    let row = ((seq / 4) % 4) as f32;
-    Vec2::new(
-        base.x - 48.0 + (col - 1.5) * 32.0,
-        base.y - 24.0 + (row - 1.5) * 32.0,
-    )
-    .snap(GRID_SIZE)
-}
-
-// ---------------------------------------------------------------------------
-// Canvas Vector & Text Painting Helpers
-// ---------------------------------------------------------------------------
 
 fn mono_font(weight: FontWeight) -> Font {
     Font {
@@ -680,37 +561,6 @@ fn paint_text(
     let line = window
         .text_system()
         .shape_line(s, px(font_size), &[run], None);
-    let _ = line.paint(origin, px(font_size * 1.25), TextAlign::Left, None, window, cx);
-}
-
-fn paint_centered_text(
-    window: &mut Window,
-    cx: &mut App,
-    text: impl Into<SharedString>,
-    center: Point<Pixels>,
-    font_size: f32,
-    weight: FontWeight,
-    color: Rgba,
-) {
-    let s: SharedString = text.into();
-    if s.is_empty() || font_size < 5.0 {
-        return;
-    }
-    let run = TextRun {
-        len: s.len(),
-        font: mono_font(weight),
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window
-        .text_system()
-        .shape_line(s, px(font_size), &[run], None);
-    let origin = point(
-        px(center.x.as_f32() - line.width.as_f32() * 0.5),
-        px(center.y.as_f32() - font_size * 0.62),
-    );
     let _ = line.paint(origin, px(font_size * 1.25), TextAlign::Left, None, window, cx);
 }
 
@@ -765,7 +615,7 @@ fn build_orthogonal_path(
 }
 
 // ---------------------------------------------------------------------------
-// Snapshot for Canvas Paint Closure (cheap immutable data captured per frame)
+// Immutable Per-Frame Canvas Paint Snapshot
 // ---------------------------------------------------------------------------
 
 struct WirePaintItem {
@@ -773,6 +623,10 @@ struct WirePaintItem {
     width: usize,
     color_hex: u32,
     is_active_high: bool,
+    is_high_z: bool,
+    hovered: bool,
+    selected: bool,
+    bus_label: Option<String>,
 }
 
 struct PinPaintItem {
@@ -799,13 +653,23 @@ struct NodePaintItem {
     hovered: bool,
 }
 
+struct DockGhostSnapshot {
+    kind: SchematicNodeKind,
+    label: String,
+    world_pos: Vec2,
+    node_size: Vec2,
+}
+
 struct CanvasPaintSnapshot {
     viewport: Viewport,
+    pulse_phase: f32,
     wires: Vec<WirePaintItem>,
     nodes: Vec<NodePaintItem>,
     wiring_from: Option<(PinId, Vec2)>,
     mouse_screen: Option<Point<Pixels>>,
     hovered_pin: Option<PinId>,
+    selection_box: Option<(Vec2, Vec2)>,
+    dock_ghost: Option<DockGhostSnapshot>,
 }
 
 fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaintSnapshot {
@@ -821,12 +685,21 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
             let val = ctrl
                 .live_pin_value(w.from)
                 .or_else(|| ctrl.live_pin_value(w.to));
-            let (color_hex, is_active_high) = signal_hex_for_vec(val.as_ref(), w.width);
+            let (color_hex, is_active_high, is_high_z) = signal_hex_for_vec(val.as_ref(), w.width);
+            let bus_label = if w.width > 1 {
+                Some(gate_shapes::format_bus_pill_text(val.as_ref(), w.width))
+            } else {
+                None
+            };
             Some(WirePaintItem {
                 points_world: manhattan_wire_points(p0, p1),
                 width: w.width,
                 color_hex,
                 is_active_high,
+                is_high_z,
+                hovered: ui.hovered_wire == Some(w.id),
+                selected: ui.selected_wire == Some(w.id),
+                bus_label,
             })
         })
         .collect();
@@ -842,7 +715,7 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
                     index: idx as u16,
                 };
                 let val = ctrl.live_pin_value(pin_id);
-                let (color_hex, is_active_high) = signal_hex_for_vec(val.as_ref(), p.width);
+                let (color_hex, is_active_high, _) = signal_hex_for_vec(val.as_ref(), p.width);
                 pins.push(PinPaintItem {
                     pin_id,
                     name: p.name.clone(),
@@ -861,10 +734,9 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
                     .get(name)
                     .cloned()
                     .or_else(|| ctrl.live_pin_value(PinId { node: node.id, index: 0 })),
-                SchematicNodeKind::OutputPort { .. } | SchematicNodeKind::Probe { .. } => {
-                    ctrl.live_pin_value(PinId { node: node.id, index: 0 })
-                }
-                SchematicNodeKind::ClockSource { .. } => {
+                SchematicNodeKind::OutputPort { .. }
+                | SchematicNodeKind::Probe { .. }
+                | SchematicNodeKind::ClockSource { .. } => {
                     ctrl.live_pin_value(PinId { node: node.id, index: 0 })
                 }
                 _ => node
@@ -886,9 +758,11 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
                 | SchematicNodeKind::InOutPort { width, .. } => *width,
                 _ => 1,
             };
-            let (live_color_hex, live_is_high) =
+            let (live_color_hex, live_is_high, _) =
                 signal_hex_for_vec(primary_val.as_ref(), primary_width);
             let live_display_val = format_compact_val(primary_val.as_ref(), primary_width);
+            let is_selected =
+                ctrl.selected_node == Some(node.id) || ui.selected_nodes.contains(&node.id);
 
             NodePaintItem {
                 id: node.id,
@@ -900,7 +774,7 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
                 live_display_val,
                 live_color_hex,
                 live_is_high,
-                selected: ctrl.selected_node == Some(node.id),
+                selected: is_selected,
                 hovered: ui.hovered_node == Some(node.id),
             }
         })
@@ -910,18 +784,46 @@ fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaint
         .wiring_from_pin
         .and_then(|pid| graph.pin_world_pos(pid).map(|pos| (pid, pos)));
 
+    let selection_box = match ui.drag_mode {
+        DragMode::BoxSelecting {
+            start_world,
+            current_world,
+        } => Some((start_world, current_world)),
+        _ => None,
+    };
+
+    let dock_ghost = app.dock_drag.as_ref().and_then(|drag| {
+        if !drag.is_dragging {
+            return None;
+        }
+        let bounds = ui.canvas_bounds.get();
+        let lib = ctrl.build_component_library();
+        let (node_size, _) = default_geometry_for_kind(&drag.kind, &lib);
+        let world_pos =
+            drop_world_pos_for_cursor(drag.screen_pos, ctrl.viewport, bounds.origin, node_size);
+        Some(DockGhostSnapshot {
+            kind: drag.kind.clone(),
+            label: drag.label.to_string(),
+            world_pos,
+            node_size,
+        })
+    });
+
     CanvasPaintSnapshot {
         viewport: ctrl.viewport,
+        pulse_phase: app.pulse_phase,
         wires,
         nodes,
         wiring_from,
         mouse_screen: ui.mouse_screen,
         hovered_pin: ui.hovered_pin,
+        selection_box,
+        dock_ghost,
     }
 }
 
 // ---------------------------------------------------------------------------
-// Canvas Paint Routine
+// Canvas Vector & Signal Painting Pipeline
 // ---------------------------------------------------------------------------
 
 fn paint_schematic_canvas(
@@ -933,12 +835,11 @@ fn paint_schematic_canvas(
     let vp = snap.viewport;
     let origin = bounds.origin;
 
-    // 1. Background fill
-    window.paint_quad(fill(bounds, rgb(CANVAS_BG)));
+    // 1. Matte graphite PCB solder-mask background
+    window.paint_quad(fill(bounds, rgb(theme::BG_CANVAS)));
 
-    // Clip all canvas vector & text drawing tightly to the canvas viewport
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        // 2. Precision dot-grid scaled by viewport.zoom
+        // 2. Dual-scale millimeter dot & major `+` crosshair fiducial grid
         let minor_step_world = if vp.zoom < 0.55 {
             GRID_SIZE * 2.0
         } else {
@@ -959,7 +860,6 @@ fn paint_schematic_canvas(
             let start_y = (world_tl.y / minor_step_world).floor() as i32;
             let end_y = (world_br.y / minor_step_world).ceil() as i32;
 
-            // Cap dot count defensively for extreme zoom-outs
             if (end_x - start_x) * (end_y - start_y) <= 14_000 {
                 for gx in start_x..=end_x {
                     let wx = gx as f32 * minor_step_world;
@@ -969,84 +869,109 @@ fn paint_schematic_canvas(
                         let is_major = is_major_x
                             && (wy / major_step_world).round() * major_step_world == wy;
                         let sp = world_to_screen(Vec2::new(wx, wy), vp, origin);
-                        let dot_r = if is_major { 1.4 } else { 0.9 };
-                        let dot_col = if is_major {
-                            rgb(GRID_MAJOR_DOT)
+                        if is_major {
+                            // Subtle PCB fiducial `+` crosshair
+                            let arm = 2.6;
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(sp.x.as_f32() - arm), px(sp.y.as_f32() - 0.5)),
+                                    size(px(arm * 2.0), px(1.0)),
+                                ),
+                                rgb(theme::GRID_MAJOR),
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(sp.x.as_f32() - 0.5), px(sp.y.as_f32() - arm)),
+                                    size(px(1.0), px(arm * 2.0)),
+                                ),
+                                rgb(theme::GRID_MAJOR),
+                            ));
                         } else {
-                            rgb(GRID_MINOR_DOT)
-                        };
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(sp.x.as_f32() - dot_r), px(sp.y.as_f32() - dot_r)),
-                                size(px(dot_r * 2.0), px(dot_r * 2.0)),
-                            ),
-                            dot_col,
-                        ));
+                            let dot_r = 0.85;
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(sp.x.as_f32() - dot_r), px(sp.y.as_f32() - dot_r)),
+                                    size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                                ),
+                                rgb(theme::GRID_MINOR),
+                            ));
+                        }
                     }
                 }
             }
         }
 
-        // 3. Orthogonal Manhattan Wires
+        // 3. Orthogonal Manhattan Copper Traces + Animated Signal Pulses + Bus Readout Pills
         for wire in &snap.wires {
             let screen_pts: Vec<Point<Pixels>> = wire
                 .points_world
                 .iter()
                 .map(|&p| world_to_screen(p, vp, origin))
                 .collect();
-            let base_w = if wire.width > 1 { 3.0 } else { 2.0 } * vp.zoom.clamp(0.65, 1.5);
+            let base_w = if wire.width > 1 { 3.2 } else { 2.0 } * vp.zoom.clamp(0.65, 1.5);
             let corner_r = 6.0 * vp.zoom;
 
-            // Outer glow pass for active HIGH (`1`) or active bus wires
-            if wire.is_active_high
+            // Hover / selection highlight halo
+            if wire.selected || wire.hovered {
+                let hi_col = if wire.selected {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::TEXT_PRIMARY
+                };
+                if let Some(hi_path) =
+                    build_orthogonal_path(&screen_pts, px(base_w + 5.5), corner_r, false)
+                {
+                    window.paint_path(hi_path, theme::rgba_hex(hi_col, 0.28));
+                }
+            } else if wire.is_active_high
                 && let Some(glow_path) =
                     build_orthogonal_path(&screen_pts, px(base_w + 4.5), corner_r, false)
             {
-                window.paint_path(glow_path, rgba_with_alpha(wire.color_hex, 0.22));
+                window.paint_path(glow_path, theme::rgba_hex(wire.color_hex, 0.20));
             }
 
-            // Core crisp wire stroke
-            if let Some(path) = build_orthogonal_path(&screen_pts, px(base_w), corner_r, false) {
-                window.paint_path(path, rgb(wire.color_hex));
+            // Core trace stroke (dashed for High-Z `Z`)
+            let stroke_col = if wire.selected {
+                theme::ACCENT_AMBER
+            } else {
+                wire.color_hex
+            };
+            if let Some(path) =
+                build_orthogonal_path(&screen_pts, px(base_w), corner_r, wire.is_high_z)
+            {
+                window.paint_path(path, rgb(stroke_col));
             }
 
-            // Bus width badge pill at midpoint for multi-bit wires
-            if wire.width > 1 && screen_pts.len() >= 2 {
-                let mid_idx = screen_pts.len() / 2;
-                let a = screen_pts[mid_idx - 1];
-                let b = screen_pts[mid_idx];
-                let mid = point(px((a.x.as_f32() + b.x.as_f32()) * 0.5), px((a.y.as_f32() + b.y.as_f32()) * 0.5));
-                let pill_w = 24.0 * vp.zoom.clamp(0.75, 1.2);
-                let pill_h = 14.0 * vp.zoom.clamp(0.75, 1.2);
-                let pill_bounds = Bounds::new(
-                    point(px(mid.x.as_f32() - pill_w * 0.5), px(mid.y.as_f32() - pill_h * 0.5)),
-                    size(px(pill_w), px(pill_h)),
+            // Luminous traveling energy pulses along active HIGH / active BUS traces
+            if wire.is_active_high {
+                gate_shapes::paint_wire_energy_pulses(
+                    &screen_pts,
+                    snap.pulse_phase,
+                    wire.width > 1,
+                    vp.zoom,
+                    window,
                 );
-                window.paint_quad(quad(
-                    pill_bounds,
-                    px(3.0),
-                    rgb(0x0D1522),
-                    px(1.0),
-                    rgb(wire.color_hex),
-                    BorderStyle::Solid,
-                ));
-                paint_centered_text(
+            }
+
+            // Crisp inline live numeric value pill on multi-bit bus traces (`0x5A`, `0x0F`)
+            if let Some(label) = &wire.bus_label {
+                gate_shapes::paint_bus_value_pill(
+                    &screen_pts,
+                    label,
+                    stroke_col,
+                    vp.zoom,
                     window,
                     cx,
-                    format!("[{}]", wire.width),
-                    mid,
-                    8.5 * vp.zoom.clamp(0.75, 1.2),
-                    FontWeight::BOLD,
-                    rgb(wire.color_hex),
                 );
             }
         }
 
-        // 4. Rubber-band interactive wire preview while wiring
+        // 4. Orthogonal Rubber-Band Preview while Wiring
         if let Some((src_pin, src_world)) = snap.wiring_from {
-            let target_screen = snap
+            let valid_snap = snap
                 .hovered_pin
-                .filter(|&hp| hp != src_pin && hp.node != src_pin.node)
+                .filter(|&hp| hp != src_pin && hp.node != src_pin.node);
+            let target_screen = valid_snap
                 .and_then(|hp| {
                     snap.nodes.iter().find(|n| n.id == hp.node).and_then(|n| {
                         n.pins.get(hp.index as usize).map(|pl| {
@@ -1066,13 +991,15 @@ fn paint_schematic_canvas(
                     .into_iter()
                     .map(|p| world_to_screen(p, vp, origin))
                     .collect();
-                let snapped_to_pin = snap
+                let same_node_hover = snap
                     .hovered_pin
-                    .is_some_and(|hp| hp != src_pin && hp.node != src_pin.node);
-                let preview_col = if snapped_to_pin {
-                    SIG_ONE_HEX
+                    .is_some_and(|hp| hp != src_pin && hp.node == src_pin.node);
+                let preview_col = if valid_snap.is_some() {
+                    theme::SIG_HIGH
+                } else if same_node_hover {
+                    theme::SIG_X
                 } else {
-                    SIG_BUS_HEX
+                    theme::ACCENT_AMBER
                 };
                 if let Some(path) =
                     build_orthogonal_path(&route_screen, px(2.2), 6.0 * vp.zoom, true)
@@ -1082,9 +1009,44 @@ fn paint_schematic_canvas(
             }
         }
 
-        // 5. Hardware IC / Gate / Switch / Probe Nodes
+        // 5. Vector Hardware Nodes (ANSI Gates, Switches, Dome LEDs, DIP ICs) & Solder Pads
         for node in &snap.nodes {
             paint_node(node, snap, vp, origin, window, cx);
+        }
+
+        // 6. Snapping Translucent Vector Ghost during Dock-to-Canvas Drag-and-Drop
+        if let Some(ghost) = &snap.dock_ghost {
+            let tl = world_to_screen(ghost.world_pos, vp, origin);
+            let rect = Bounds::new(
+                tl,
+                size(px(ghost.node_size.x * vp.zoom), px(ghost.node_size.y * vp.zoom)),
+            );
+            gate_shapes::paint_dock_drag_ghost(
+                &ghost.kind,
+                &ghost.label,
+                rect,
+                vp.zoom,
+                window,
+                cx,
+            );
+        }
+
+        // 7. Shift+Drag Box-Selection Marquee
+        if let Some((a, b)) = snap.selection_box {
+            let sa = world_to_screen(a, vp, origin);
+            let sb = world_to_screen(b, vp, origin);
+            let x0 = sa.x.as_f32().min(sb.x.as_f32());
+            let y0 = sa.y.as_f32().min(sb.y.as_f32());
+            let x1 = sa.x.as_f32().max(sb.x.as_f32());
+            let y1 = sa.y.as_f32().max(sb.y.as_f32());
+            window.paint_quad(quad(
+                Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0))),
+                px(3.0),
+                theme::rgba_hex(theme::ACCENT_AMBER, 0.12),
+                px(1.2),
+                rgb(theme::ACCENT_AMBER),
+                BorderStyle::Solid,
+            ));
         }
     });
 }
@@ -1101,324 +1063,43 @@ fn paint_node(
     let w = node.size.x * vp.zoom;
     let h = node.size.y * vp.zoom;
     let rect = Bounds::new(tl, size(px(w), px(h)));
-    let accent = node_category_accent(&node.kind);
 
-    // Subtle selection outer halo
-    if node.selected {
-        let halo = Bounds::new(
-            point(px(tl.x.as_f32() - 3.0), px(tl.y.as_f32() - 3.0)),
-            size(px(w + 6.0), px(h + 6.0)),
-        );
-        window.paint_quad(quad(
-            halo,
-            px(8.0 * vp.zoom.clamp(0.7, 1.3)),
-            rgba_with_alpha(CHIP_BORDER_SELECTED, 0.14),
-            px(1.5),
-            rgb(CHIP_BORDER_SELECTED),
-            BorderStyle::Solid,
-        ));
-    }
+    let stubs: Vec<VectorPinStub> = node
+        .pins
+        .iter()
+        .map(|p| VectorPinStub {
+            name: p.name.clone(),
+            dir: p.dir,
+            offset: p.offset,
+            color_hex: p.color_hex,
+        })
+        .collect();
 
-    let body_bg = if node.hovered {
-        rgb(CHIP_BG_HOVER)
-    } else {
-        rgb(CHIP_BG)
-    };
-    let border_col = if node.selected {
-        rgb(CHIP_BORDER_SELECTED)
-    } else if node.hovered {
-        rgb(theme::BORDER_STRONG)
-    } else {
-        rgb(CHIP_BORDER)
+    let style = HardwareNodeStyle {
+        zoom: vp.zoom,
+        selected: node.selected,
+        hovered: node.hovered,
+        live_color_hex: node.live_color_hex,
+        live_is_high: node.live_is_high,
+        alpha: 1.0,
     };
 
-    match &node.kind {
-        // --- Interactive INPUT Toggle Switch ---
-        SchematicNodeKind::InputPort { name, width }
-        | SchematicNodeKind::InOutPort { name, width, .. } => {
-            let led_col = node.live_color_hex;
-            window.paint_quad(quad(
-                rect,
-                px(6.0 * vp.zoom),
-                body_bg,
-                px(1.2),
-                if node.live_is_high {
-                    rgb(led_col)
-                } else {
-                    border_col
-                },
-                BorderStyle::Solid,
-            ));
+    gate_shapes::paint_hardware_node_full(
+        &node.kind,
+        &node.label,
+        &node.live_display_val,
+        rect,
+        node.size,
+        &stubs,
+        style,
+        window,
+        cx,
+    );
 
-            // Left glowing tactile toggle switch cap
-            let cap_w = (w * 0.34).max(14.0 * vp.zoom);
-            let cap_rect = Bounds::new(
-                point(px(tl.x.as_f32() + 3.0 * vp.zoom), px(tl.y.as_f32() + 3.0 * vp.zoom)),
-                size(px(cap_w), px(h - 6.0 * vp.zoom)),
-            );
-            if node.live_is_high {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(cap_rect.origin.x.as_f32() - 2.0), px(cap_rect.origin.y.as_f32() - 2.0)),
-                        size(
-                            px(cap_rect.size.width.as_f32() + 4.0),
-                            px(cap_rect.size.height.as_f32() + 4.0),
-                        ),
-                    ),
-                    rgba_with_alpha(led_col, 0.25),
-                ));
-            }
-            window.paint_quad(quad(
-                cap_rect,
-                px(4.0 * vp.zoom),
-                if node.live_is_high {
-                    rgb(led_col)
-                } else {
-                    rgb(0x1E293B)
-                },
-                px(1.0),
-                if node.live_is_high {
-                    rgb(0x6EE7B7)
-                } else {
-                    rgb(0x334155)
-                },
-                BorderStyle::Solid,
-            ));
-            paint_centered_text(
-                window,
-                cx,
-                node.live_display_val.clone(),
-                point(
-                    px(cap_rect.origin.x.as_f32() + cap_rect.size.width.as_f32() * 0.5),
-                    px(tl.y.as_f32() + h * 0.5),
-                ),
-                (if *width > 1 { 8.5 } else { 11.0 }) * vp.zoom,
-                FontWeight::BOLD,
-                if node.live_is_high {
-                    rgb(0x06140E)
-                } else {
-                    rgb(theme::TEXT_SECONDARY)
-                },
-            );
-
-            // Port name on the right half
-            let label_center = point(
-                px(tl.x.as_f32() + cap_w + (w - cap_w) * 0.5),
-                px(tl.y.as_f32() + h * 0.5),
-            );
-            paint_centered_text(
-                window,
-                cx,
-                name.clone(),
-                label_center,
-                10.0 * vp.zoom,
-                FontWeight::SEMIBOLD,
-                rgb(theme::TEXT_PRIMARY),
-            );
-        }
-
-        // --- Output LED Probe ---
-        SchematicNodeKind::OutputPort { name, .. } | SchematicNodeKind::Probe { label: name } => {
-            let led_col = node.live_color_hex;
-            window.paint_quad(quad(
-                rect,
-                px(6.0 * vp.zoom),
-                body_bg,
-                px(1.2),
-                if node.live_is_high {
-                    rgb(led_col)
-                } else {
-                    border_col
-                },
-                BorderStyle::Solid,
-            ));
-
-            // Glowing LED jewel on the right
-            let led_d = (h * 0.56).min(18.0 * vp.zoom);
-            let led_x = tl.x.as_f32() + w - led_d - 6.0 * vp.zoom;
-            let led_y = tl.y.as_f32() + (h - led_d) * 0.5;
-            if node.live_is_high || led_col == SIG_X_HEX || led_col == SIG_Z_HEX {
-                let halo_pad = 3.5 * vp.zoom;
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(px(led_x - halo_pad), px(led_y - halo_pad)),
-                        size(px(led_d + halo_pad * 2.0), px(led_d + halo_pad * 2.0)),
-                    ),
-                    px((led_d + halo_pad * 2.0) * 0.5),
-                    rgba_with_alpha(led_col, 0.28),
-                    px(0.0),
-                    transparent_black(),
-                    BorderStyle::Solid,
-                ));
-            }
-            window.paint_quad(quad(
-                Bounds::new(point(px(led_x), px(led_y)), size(px(led_d), px(led_d))),
-                px(led_d * 0.5),
-                rgb(led_col),
-                px(1.0),
-                rgba_with_alpha(0xFFFFFF, 0.35),
-                BorderStyle::Solid,
-            ));
-
-            // Name & live readout on the left
-            paint_text(
-                window,
-                cx,
-                name.clone(),
-                point(px(tl.x.as_f32() + 8.0 * vp.zoom), px(tl.y.as_f32() + 4.0 * vp.zoom)),
-                9.5 * vp.zoom,
-                FontWeight::SEMIBOLD,
-                rgb(theme::TEXT_PRIMARY),
-            );
-            paint_text(
-                window,
-                cx,
-                node.live_display_val.clone(),
-                point(px(tl.x.as_f32() + 8.0 * vp.zoom), px(tl.y.as_f32() + h * 0.52)),
-                8.5 * vp.zoom,
-                FontWeight::BOLD,
-                rgb(led_col),
-            );
-        }
-
-        // --- Clock Source ---
-        SchematicNodeKind::ClockSource { .. } => {
-            window.paint_quad(quad(
-                rect,
-                px(6.0 * vp.zoom),
-                body_bg,
-                px(1.2),
-                rgb(CAT_IO_ACCENT),
-                BorderStyle::Solid,
-            ));
-            // Tiny square wave glyph
-            let gx = tl.x.as_f32() + 8.0 * vp.zoom;
-            let gy_hi = tl.y.as_f32() + 9.0 * vp.zoom;
-            let gy_lo = tl.y.as_f32() + h - 9.0 * vp.zoom;
-            let step = 6.0 * vp.zoom;
-            let mut pb = PathBuilder::stroke(px(1.6 * vp.zoom.clamp(0.7, 1.4)));
-            pb.move_to(point(px(gx), px(gy_lo)));
-            pb.line_to(point(px(gx + step), px(gy_lo)));
-            pb.line_to(point(px(gx + step), px(gy_hi)));
-            pb.line_to(point(px(gx + step * 2.0), px(gy_hi)));
-            pb.line_to(point(px(gx + step * 2.0), px(gy_lo)));
-            pb.line_to(point(px(gx + step * 3.0), px(gy_lo)));
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, rgb(SIG_ONE_HEX));
-            }
-            paint_text(
-                window,
-                cx,
-                "CLK",
-                point(px(tl.x.as_f32() + 30.0 * vp.zoom), px(tl.y.as_f32() + h * 0.28)),
-                10.0 * vp.zoom,
-                FontWeight::BOLD,
-                rgb(theme::TEXT_PRIMARY),
-            );
-        }
-
-        // --- Logic Gates, Arithmetic, Sequential & Custom ICs ---
-        SchematicNodeKind::Primitive(_) | SchematicNodeKind::CustomComponent(_) => {
-            let title = match &node.kind {
-                SchematicNodeKind::Primitive(ck) => primitive_short_title(ck),
-                SchematicNodeKind::CustomComponent(cref) => cref.display_tag(),
-                _ => node.label.clone(),
-            };
-
-            // Main IC silicon chassis
-            window.paint_quad(quad(
-                rect,
-                px(5.0 * vp.zoom),
-                body_bg,
-                px(1.2),
-                border_col,
-                BorderStyle::Solid,
-            ));
-
-            // Top precision accent stripe (hardware IC header)
-            let stripe_h = (3.5 * vp.zoom).max(2.0);
-            window.paint_quad(quad(
-                Bounds::new(tl, size(px(w), px(stripe_h))),
-                px(2.0),
-                rgb(accent),
-                px(0.0),
-                transparent_black(),
-                BorderStyle::Solid,
-            ));
-
-            // Subtle header strip background for taller ICs
-            if h >= 52.0 * vp.zoom {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(tl.x, px(tl.y.as_f32() + stripe_h)),
-                        size(px(w), px(14.0 * vp.zoom)),
-                    ),
-                    rgb(CHIP_HEADER_BG),
-                ));
-            }
-
-            // Pin-1 IC notch dot
-            window.paint_quad(quad(
-                Bounds::new(
-                    point(px(tl.x.as_f32() + 5.0 * vp.zoom), px(tl.y.as_f32() + stripe_h + 3.0 * vp.zoom)),
-                    size(px(3.5 * vp.zoom), px(3.5 * vp.zoom)),
-                ),
-                px(2.0 * vp.zoom),
-                rgba_with_alpha(accent, 0.7),
-                px(0.0),
-                transparent_black(),
-                BorderStyle::Solid,
-            ));
-
-            // Bold monospace gate/IC title centered
-            paint_centered_text(
-                window,
-                cx,
-                title,
-                point(px(tl.x.as_f32() + w * 0.5), px(tl.y.as_f32() + h * 0.44)),
-                10.5 * vp.zoom,
-                FontWeight::BOLD,
-                rgb(theme::TEXT_PRIMARY),
-            );
-
-            // Instance tag (`U1`, etc.) cleanly underneath
-            if !node.label.is_empty() && h >= 36.0 * vp.zoom {
-                paint_centered_text(
-                    window,
-                    cx,
-                    node.label.clone(),
-                    point(px(tl.x.as_f32() + w * 0.5), px(tl.y.as_f32() + h * 0.74)),
-                    8.0 * vp.zoom,
-                    FontWeight::MEDIUM,
-                    rgb(theme::TEXT_MUTED),
-                );
-            }
-
-            // Inversion bubble on right edge for inverting gates (NAND/NOT/NOR/XNOR)
-            if has_inversion_bubble(&node.kind) {
-                let br = 3.5 * vp.zoom;
-                let bx = tl.x.as_f32() + w - br;
-                let by = tl.y.as_f32() + h * 0.5 - br;
-                window.paint_quad(quad(
-                    Bounds::new(point(px(bx), px(by)), size(px(br * 2.0), px(br * 2.0))),
-                    px(br),
-                    rgb(CANVAS_BG),
-                    px(1.5),
-                    rgb(accent),
-                    BorderStyle::Solid,
-                ));
-            }
-        }
-    }
-
-    // --- Paint Pin Terminals & Inner Pin Labels ---
-    let is_compact_io = matches!(
-        node.kind,
-        SchematicNodeKind::InputPort { .. }
-            | SchematicNodeKind::OutputPort { .. }
-            | SchematicNodeKind::InOutPort { .. }
-            | SchematicNodeKind::Probe { .. }
-            | SchematicNodeKind::ClockSource { .. }
+    // Paint terminal solder pads & DIP IC inner pin labels
+    let is_dip_ic = matches!(
+        gate_shapes::classify_silhouette(&node.kind),
+        gate_shapes::HardwareSilhouetteKind::DipIc
     );
 
     for pin in &node.pins {
@@ -1429,14 +1110,20 @@ fn paint_node(
         let sp = world_to_screen(p_world, vp, origin);
         let is_hovered = snap.hovered_pin == Some(pin.pin_id);
         let is_wiring_src = snap.wiring_from.is_some_and(|(src, _)| src == pin.pin_id);
+        let is_invalid_target = is_hovered
+            && snap
+                .wiring_from
+                .is_some_and(|(src, _)| src != pin.pin_id && src.node == pin.pin_id.node);
 
         // Pin highlight ring on hover or active wiring source
         if is_hovered || is_wiring_src {
-            let hr = 7.5 * vp.zoom.clamp(0.75, 1.3);
-            let ring_col = if is_wiring_src {
-                SIG_BUS_HEX
+            let hr = 7.8 * vp.zoom.clamp(0.75, 1.3);
+            let ring_col = if is_invalid_target {
+                theme::SIG_X
+            } else if is_wiring_src {
+                theme::ACCENT_AMBER
             } else {
-                SIG_ONE_HEX
+                theme::SIG_HIGH
             };
             window.paint_quad(quad(
                 Bounds::new(
@@ -1444,7 +1131,7 @@ fn paint_node(
                     size(px(hr * 2.0), px(hr * 2.0)),
                 ),
                 px(hr),
-                rgba_with_alpha(ring_col, 0.25),
+                theme::rgba_hex(ring_col, 0.25),
                 px(1.5),
                 rgb(ring_col),
                 BorderStyle::Solid,
@@ -1453,29 +1140,34 @@ fn paint_node(
 
         // Live HIGH glow halo on energized pins
         if pin.is_active_high && !is_hovered && !is_wiring_src {
-            let gr = 5.8 * vp.zoom.clamp(0.7, 1.3);
+            let gr = 5.6 * vp.zoom.clamp(0.7, 1.3);
             window.paint_quad(quad(
                 Bounds::new(
                     point(px(sp.x.as_f32() - gr), px(sp.y.as_f32() - gr)),
                     size(px(gr * 2.0), px(gr * 2.0)),
                 ),
                 px(gr),
-                rgba_with_alpha(pin.color_hex, 0.24),
+                theme::rgba_hex(pin.color_hex, 0.24),
                 px(0.0),
                 transparent_black(),
                 BorderStyle::Solid,
             ));
         }
 
-        // Terminal solder pad (circular for Output/InOut drivers, crisp rounded-square socket for Inputs)
+        // Metallic gold solder pad (energized pins light up in signal color; resting pins gleam gold)
         let r = if is_hovered || is_wiring_src {
-            4.6
+            4.5
         } else {
-            3.6
+            3.5
         } * vp.zoom.clamp(0.7, 1.35);
         let pad_radius = match pin.dir {
             PortDir::Input => r * 0.45,
             PortDir::Output | PortDir::InOut => r,
+        };
+        let pad_fill = if pin.color_hex == theme::SIG_LOW {
+            theme::PIN_GOLD
+        } else {
+            pin.color_hex
         };
         window.paint_quad(quad(
             Bounds::new(
@@ -1483,196 +1175,63 @@ fn paint_node(
                 size(px(r * 2.0), px(r * 2.0)),
             ),
             px(pad_radius),
-            rgb(pin.color_hex),
+            rgb(pad_fill),
             px(1.0),
-            rgb(0x0B0F17),
+            rgb(theme::BG_VOID),
             BorderStyle::Solid,
         ));
 
-        // Named pin label inside chip edges (for gates & ICs)
-        if !is_compact_io && vp.zoom >= 0.6 {
+        // Inner pin silkscreen labels for multi-pin DIP IC packages (keeps curved ANSI gates clean!)
+        if is_dip_ic && vp.zoom >= 0.65 {
             let label = if pin.width > 1 {
                 format!("{}[{}]", pin.name, pin.width)
             } else {
                 pin.name.clone()
             };
-            let font_sz = 7.8 * vp.zoom;
+            let font_sz = 7.4 * vp.zoom;
+            let inset = (w * 0.11).max(7.0 * vp.zoom);
             if pin.offset.x <= 1.0 {
-                // Left edge input pin
+                let extra = if pin.name.eq_ignore_ascii_case("clk") {
+                    7.0 * vp.zoom
+                } else {
+                    0.0
+                };
                 paint_text(
                     window,
                     cx,
                     label,
-                    point(px(sp.x.as_f32() + 6.0 * vp.zoom), px(sp.y.as_f32() - font_sz * 0.6)),
+                    point(
+                        px(sp.x.as_f32() + inset + extra),
+                        px(sp.y.as_f32() - font_sz * 0.58),
+                    ),
                     font_sz,
                     FontWeight::MEDIUM,
                     rgb(theme::TEXT_SECONDARY),
                 );
             } else if (pin.offset.x - node.size.x).abs() <= 1.5 {
-                // Right edge output pin
                 let approx_w = (label.len() as f32) * font_sz * 0.62;
                 paint_text(
                     window,
                     cx,
                     label,
                     point(
-                        px(sp.x.as_f32() - approx_w - 6.0 * vp.zoom),
-                        px(sp.y.as_f32() - font_sz * 0.6),
+                        px(sp.x.as_f32() - approx_w - inset),
+                        px(sp.y.as_f32() - font_sz * 0.58),
                     ),
                     font_sz,
                     FontWeight::MEDIUM,
                     rgb(theme::TEXT_SECONDARY),
                 );
-            } else {
-                // Bottom edge select pin (e.g. MUX `sel`)
-                paint_centered_text(
-                    window,
-                    cx,
-                    label,
-                    point(sp.x, px(sp.y.as_f32() - 8.5 * vp.zoom)),
-                    font_sz,
-                    FontWeight::MEDIUM,
-                    rgb(theme::TEXT_SECONDARY),
-                );
             }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Palette Placement Helper
+// Compact Hover Readout Model & Overlay
 // ---------------------------------------------------------------------------
 
-fn spawn_palette_entry(
-    app: &mut BitLevelApp,
-    ui_state: &Entity<SchematicUiState>,
-    entry_kind: PaletteSpawnKind,
-    cx: &mut Context<BitLevelApp>,
-) {
-    let (bounds, seq) = ui_state.update(cx, |s, _| {
-        let seq = s.placement_seq;
-        s.placement_seq = s.placement_seq.wrapping_add(1);
-        (s.canvas_bounds.get(), seq)
-    });
-
-    let pos = next_placement_world_pos(app.controller.viewport, bounds, seq);
-    let (node_kind, label) = match entry_kind {
-        PaletteSpawnKind::InputPort => {
-            let name = next_unique_name(&app.controller.schematic, "in");
-            (
-                SchematicNodeKind::InputPort {
-                    name: name.clone(),
-                    width: 1,
-                },
-                name,
-            )
-        }
-        PaletteSpawnKind::OutputPort => {
-            let name = next_unique_name(&app.controller.schematic, "out");
-            (
-                SchematicNodeKind::OutputPort {
-                    name: name.clone(),
-                    width: 1,
-                },
-                name,
-            )
-        }
-        PaletteSpawnKind::Clock => {
-            let name = next_unique_name(&app.controller.schematic, "CLK");
-            (SchematicNodeKind::ClockSource { period_ticks: 2 }, name)
-        }
-        PaletteSpawnKind::ConstOne => {
-            let name = next_unique_name(&app.controller.schematic, "HI");
-            (
-                SchematicNodeKind::Primitive(CellKind::Const(LogicVec::ones(1))),
-                name,
-            )
-        }
-        PaletteSpawnKind::ConstZero => {
-            let name = next_unique_name(&app.controller.schematic, "LO");
-            (
-                SchematicNodeKind::Primitive(CellKind::Const(LogicVec::zeros(1))),
-                name,
-            )
-        }
-        PaletteSpawnKind::Probe => {
-            let name = next_unique_name(&app.controller.schematic, "P");
-            (SchematicNodeKind::Probe { label: name.clone() }, name)
-        }
-        PaletteSpawnKind::Primitive(cell_kind, prefix) => {
-            let tag = match prefix {
-                "DFF" => "FF",
-                "SRAM" => "MEM",
-                _ => "U",
-            };
-            let label = next_unique_name(&app.controller.schematic, tag);
-            (SchematicNodeKind::Primitive(cell_kind), label)
-        }
-        PaletteSpawnKind::RefIc(ic_id) => {
-            let label = next_unique_name(&app.controller.schematic, "IC");
-            (
-                SchematicNodeKind::CustomComponent(ComponentRef::new(ic_id, 1)),
-                label,
-            )
-        }
-    };
-
-    app.controller.place_component(node_kind, label, pos);
-    cx.notify();
-}
-
-fn spawn_custom_ic(
-    app: &mut BitLevelApp,
-    ui_state: &Entity<SchematicUiState>,
-    comp_ref: ComponentRef,
-    cx: &mut Context<BitLevelApp>,
-) {
-    let (bounds, seq) = ui_state.update(cx, |s, _| {
-        let seq = s.placement_seq;
-        s.placement_seq = s.placement_seq.wrapping_add(1);
-        (s.canvas_bounds.get(), seq)
-    });
-    let pos = next_placement_world_pos(app.controller.viewport, bounds, seq);
-    let label = next_unique_name(&app.controller.schematic, "IC");
-    app.controller
-        .place_component(SchematicNodeKind::CustomComponent(comp_ref), label, pos);
-    cx.notify();
-}
-
-// ---------------------------------------------------------------------------
-// Sub-Views: Toolbar, Component Palette, Live Verilog Mirror, Status HUD
-// ---------------------------------------------------------------------------
-
-fn signal_state_label(val: Option<&LogicVec>, width: usize) -> &'static str {
-    match val {
-        Some(v) => {
-            if v.has_unknown() {
-                "UNKNOWN"
-            } else if v.has_high_z() {
-                "HI-Z"
-            } else if v.width() > 1 || width > 1 {
-                if v.to_u128() == Some(0) {
-                    "ZERO"
-                } else {
-                    "BUS"
-                }
-            } else if v.get(0) == LogicBit::One {
-                "HIGH"
-            } else {
-                "LOW"
-            }
-        }
-        None => {
-            if width > 1 {
-                "BUS"
-            } else {
-                "LOW"
-            }
-        }
-    }
-}
-
-/// Structured live readout displayed in the top-right canvas Hover HUD.
+/// Structured live readout displayed in the compact Hover Readout Pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HoverReadout {
     pub kind_tag: &'static str,
@@ -1684,27 +1243,28 @@ pub(crate) struct HoverReadout {
     pub action_hint: &'static str,
 }
 
-/// Build the live Pin/Node hover HUD readout for immediate tactile wiring & inspection feedback.
+/// Build the live Pin/Wire/Node hover readout pill data.
 pub(crate) fn describe_hover_target(
     ctrl: &crate::controller::GameController,
     hovered_pin: Option<PinId>,
     hovered_node: Option<NodeId>,
+    hovered_wire: Option<WireId>,
 ) -> Option<HoverReadout> {
     if let Some(pin_id) = hovered_pin {
         let node = ctrl.schematic.node(pin_id.node)?;
         let pin = node.pins.get(pin_id.index as usize)?;
         let val = ctrl.live_pin_value(pin_id);
-        let (accent_hex, _) = signal_hex_for_vec(val.as_ref(), pin.width);
+        let (accent_hex, _, _) = signal_hex_for_vec(val.as_ref(), pin.width);
         let kind_tag = match pin.dir {
             PortDir::Input => "IN",
             PortDir::Output => "OUT",
             PortDir::InOut => "IO",
         };
         let action_hint = match ctrl.wiring_from_pin {
-            Some(src) if src == pin_id => "Click to cancel wire",
-            Some(src) if src.node == pin_id.node => "Click another component pin to connect",
-            Some(_) => "Click to connect wire",
-            None => "Click to start wire",
+            Some(src) if src == pin_id => "Click to cancel",
+            Some(src) if src.node == pin_id.node => "Pick another gate",
+            Some(_) => "Release/click to wire",
+            None => "Drag or click to wire",
         };
         return Some(HoverReadout {
             kind_tag,
@@ -1714,6 +1274,32 @@ pub(crate) fn describe_hover_target(
             state_label: signal_state_label(val.as_ref(), pin.width),
             accent_hex,
             action_hint,
+        });
+    }
+
+    if let Some(wire_id) = hovered_wire {
+        let wire = ctrl.schematic.wires.iter().find(|w| w.id == wire_id)?;
+        let val = ctrl
+            .live_pin_value(wire.from)
+            .or_else(|| ctrl.live_pin_value(wire.to));
+        let (accent_hex, _, _) = signal_hex_for_vec(val.as_ref(), wire.width);
+        let src_name = ctrl
+            .schematic
+            .node(wire.from.node)
+            .and_then(|n| {
+                n.pins
+                    .get(wire.from.index as usize)
+                    .map(|p| format!("{}.{}", n.label, p.name))
+            })
+            .unwrap_or_else(|| "trace".into());
+        return Some(HoverReadout {
+            kind_tag: "WIRE",
+            title: src_name,
+            width_bits: wire.width,
+            value_text: format_compact_val(val.as_ref(), wire.width),
+            state_label: signal_state_label(val.as_ref(), wire.width),
+            accent_hex,
+            action_hint: "Right-click or double-click to cut",
         });
     }
 
@@ -1728,7 +1314,7 @@ pub(crate) fn describe_hover_target(
                 .get(name)
                 .cloned()
                 .or_else(|| ctrl.live_pin_value(PinId { node: node.id, index: 0 })),
-            "Click to toggle 0/1 • Drag to move",
+            "Click to toggle 0/1",
         ),
         SchematicNodeKind::InOutPort { name, width, .. } => (
             "INOUT",
@@ -1738,28 +1324,28 @@ pub(crate) fn describe_hover_target(
                 .get(name)
                 .cloned()
                 .or_else(|| ctrl.live_pin_value(PinId { node: node.id, index: 0 })),
-            "Click to toggle • Drag to move",
+            "Click to toggle",
         ),
         SchematicNodeKind::OutputPort { name, width } => (
             "OUTPUT",
             name.clone(),
             *width,
             ctrl.live_pin_value(PinId { node: node.id, index: 0 }),
-            "Fixed output probe • Drag to move",
+            "Live lamp",
         ),
         SchematicNodeKind::Probe { label } => (
             "PROBE",
             label.clone(),
             1,
             ctrl.live_pin_value(PinId { node: node.id, index: 0 }),
-            "Drag to move • Del to remove",
+            "Del or right-click to remove",
         ),
         SchematicNodeKind::ClockSource { .. } => (
             "CLK",
             node.label.clone(),
             1,
             ctrl.live_pin_value(PinId { node: node.id, index: 0 }),
-            "Drives clock edges • Drag to move",
+            "Clock oscillator",
         ),
         SchematicNodeKind::Primitive(cell) => {
             let out_val = node
@@ -1780,10 +1366,10 @@ pub(crate) fn describe_hover_target(
             };
             (
                 tag,
-                format!("{} ({})", primitive_short_title(cell), node.label),
+                format!("{} {}", gate_shapes::dock_tile_label(&node.kind), node.label),
                 out_val.as_ref().map_or(1, LogicVec::width),
                 out_val,
-                "Drag to move • Del to remove",
+                "Drag to move · Del/R-click delete",
             )
         }
         SchematicNodeKind::CustomComponent(comp_ref) => {
@@ -1800,15 +1386,15 @@ pub(crate) fn describe_hover_target(
                 });
             (
                 "IC",
-                format!("{} ({})", comp_ref.display_tag(), node.label),
+                format!("{} {}", comp_ref.id.0, node.label),
                 out_val.as_ref().map_or(1, LogicVec::width),
                 out_val,
-                "Drag to move • Del to remove",
+                "Drag to move · Del/R-click delete",
             )
         }
     };
 
-    let (accent_hex, _) = signal_hex_for_vec(val.as_ref(), width_bits);
+    let (accent_hex, _, _) = signal_hex_for_vec(val.as_ref(), width_bits);
     Some(HoverReadout {
         kind_tag,
         title,
@@ -1820,7 +1406,51 @@ pub(crate) fn describe_hover_target(
     })
 }
 
-fn render_mini_toolbar(
+fn render_hover_pill(readout: Option<HoverReadout>) -> Option<impl IntoElement> {
+    let info = readout?;
+    Some(
+        theme::floating_tray()
+            .absolute()
+            .top(px(50.0))
+            .right(px(12.0))
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .border_color(rgb(info.accent_hex))
+            .child(
+                div()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(rgb(info.accent_hex)),
+            )
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child(format!(
+                        "{} · {}b · {} {}",
+                        info.title, info.width_bits, info.value_text, info.state_label
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(info.action_hint),
+            ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Floating Top-Right Mini Controls Pill (32px)
+// ---------------------------------------------------------------------------
+
+fn render_floating_controls(
     app: &mut BitLevelApp,
     ui_state: Entity<SchematicUiState>,
     cx: &mut Context<BitLevelApp>,
@@ -1828,477 +1458,417 @@ fn render_mini_toolbar(
     let zoom_pct = (app.controller.viewport.zoom * 100.0).round() as i32;
     let can_undo = !app.controller.undo_stack.is_empty();
     let can_redo = !app.controller.redo_stack.is_empty();
-    let can_delete = app.controller.selected_node.is_some_and(|id| {
-        app.controller.schematic.node(id).is_some_and(|n| {
-            !matches!(
-                n.kind,
-                SchematicNodeKind::InputPort { .. }
-                    | SchematicNodeKind::OutputPort { .. }
-                    | SchematicNodeKind::InOutPort { .. }
-            )
-        })
-    });
     let is_running = app.controller.sim_running;
-    let show_mirror = ui_state.read(cx).show_verilog_mirror;
 
     let ui_zoom_out = ui_state.clone();
     let ui_zoom_in = ui_state.clone();
     let ui_fit = ui_state.clone();
     let ui_run = ui_state.clone();
-    let ui_pkg = ui_state.clone();
-    let ui_mirror = ui_state.clone();
+
+    let mini_btn = |id: &'static str, label: String, active: bool, enabled: bool| {
+        let mut el = theme::top_bar_btn(id, label, active)
+            .h(px(24.0))
+            .px_1p5()
+            .min_w(px(24.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if !enabled {
+            el = el.opacity(0.35);
+        }
+        el
+    };
 
     let undo_btn = {
-        let btn = theme::action_btn("sch-undo", "Undo", None);
+        let btn = mini_btn("flt-undo", "↶".into(), false, can_undo);
         if can_undo {
             btn.on_click(cx.listener(|app, _, _, cx| {
                 app.controller.undo();
                 cx.notify();
             }))
         } else {
-            btn.opacity(0.4).cursor(CursorStyle::Arrow)
+            btn
         }
     };
     let redo_btn = {
-        let btn = theme::action_btn("sch-redo", "Redo", None);
+        let btn = mini_btn("flt-redo", "↷".into(), false, can_redo);
         if can_redo {
             btn.on_click(cx.listener(|app, _, _, cx| {
                 app.controller.redo();
                 cx.notify();
             }))
         } else {
-            btn.opacity(0.4).cursor(CursorStyle::Arrow)
-        }
-    };
-    let delete_btn = {
-        let btn = theme::action_btn(
-            "sch-delete",
-            "Delete",
-            if can_delete {
-                Some(theme::DANGER)
-            } else {
-                None
-            },
-        );
-        if can_delete {
-            btn.on_click(cx.listener(|app, _, _, cx| {
-                app.controller.delete_selected();
-                cx.notify();
-            }))
-        } else {
-            btn.opacity(0.4).cursor(CursorStyle::Arrow)
+            btn
         }
     };
 
-    div()
+    let run_btn = {
+        let mut btn = mini_btn(
+            "flt-run",
+            if is_running { "⏸".into() } else { "▶".into() },
+            is_running,
+            true,
+        );
+        if is_running {
+            btn = btn
+                .border_color(rgb(theme::SIG_HIGH))
+                .text_color(rgb(theme::SIG_HIGH));
+        }
+        btn.on_click(cx.listener(move |app, _, window, cx| {
+            app.controller.sim_running = !app.controller.sim_running;
+            if app.controller.sim_running {
+                let task_gen = ui_run.update(cx, |s, _| {
+                    s.sim_task_gen = s.sim_task_gen.wrapping_add(1);
+                    s.sim_task_gen
+                });
+                let ui_check = ui_run.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(240))
+                            .await;
+                        let keep_going = cx
+                            .update(|_window, cx| {
+                                if ui_check.read(cx).sim_task_gen != task_gen {
+                                    return false;
+                                }
+                                this.update(cx, |app, cx| {
+                                    if !app.controller.sim_running {
+                                        return false;
+                                    }
+                                    app.controller.step_clock();
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            cx.notify();
+        }))
+    };
+
+    theme::floating_tray()
+        .absolute()
+        .top(px(12.0))
+        .right(px(12.0))
+        .h(px(32.0))
+        .px_1p5()
         .h_flex()
         .items_center()
-        .justify_between()
-        .gap_2()
-        .px_3()
-        .py_1()
-        .min_w_0()
-        .overflow_hidden()
-        .bg(rgb(theme::BG_TOOLBAR))
-        .border_b_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
+        .gap_0p5()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(mini_btn("flt-zoom-out", "−".into(), false, true).on_click(cx.listener(
+            move |app, _, _, cx| {
+                let bounds = ui_zoom_out.read(cx).canvas_bounds.get();
+                let center = point(
+                    bounds.origin.x + bounds.size.width * 0.5,
+                    bounds.origin.y + bounds.size.height * 0.5,
+                );
+                app.controller.viewport =
+                    zoom_around_cursor(app.controller.viewport, center, bounds.origin, 0.85);
+                cx.notify();
+            },
+        )))
         .child(
-            // Left: Zoom & Edit Controls
-            div()
-                .h_flex()
-                .items_center()
-                .gap_1()
-                .flex_shrink_0()
-                .child(theme::action_btn("sch-zoom-out", "−", None).on_click(cx.listener(
-                    move |app, _, _, cx| {
-                        let bounds = ui_zoom_out.read(cx).canvas_bounds.get();
-                        let center = point(
-                            bounds.origin.x + bounds.size.width * 0.5,
-                            bounds.origin.y + bounds.size.height * 0.5,
-                        );
-                        app.controller.viewport = zoom_around_cursor(
-                            app.controller.viewport,
-                            center,
-                            bounds.origin,
-                            0.85,
-                        );
-                        cx.notify();
-                    },
-                )))
-                .child(
-                    theme::action_btn("sch-zoom-100", format!("{zoom_pct}%"), None).on_click(
-                        cx.listener(|app, _, _, cx| {
-                            app.controller.viewport.zoom = 1.0;
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(theme::action_btn("sch-zoom-in", "+", None).on_click(cx.listener(
-                    move |app, _, _, cx| {
-                        let bounds = ui_zoom_in.read(cx).canvas_bounds.get();
-                        let center = point(
-                            bounds.origin.x + bounds.size.width * 0.5,
-                            bounds.origin.y + bounds.size.height * 0.5,
-                        );
-                        app.controller.viewport = zoom_around_cursor(
-                            app.controller.viewport,
-                            center,
-                            bounds.origin,
-                            1.18,
-                        );
-                        cx.notify();
-                    },
-                )))
-                .child(theme::action_btn("sch-zoom-fit", "Fit", None).on_click(cx.listener(
-                    move |app, _, _, cx| {
-                        let bounds = ui_fit.read(cx).canvas_bounds.get();
-                        app.controller.viewport =
-                            compute_fit_viewport(&app.controller.schematic, bounds.size);
-                        cx.notify();
-                    },
-                )))
-                .child(div().w(px(1.0)).h_4().mx_1().bg(rgb(theme::BORDER_SUBTLE)))
-                .child(undo_btn)
-                .child(redo_btn)
-                .child(delete_btn),
+            mini_btn("flt-zoom-100", format!("{zoom_pct}%"), false, true)
+                .font_family("Menlo")
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.controller.viewport.zoom = 1.0;
+                    cx.notify();
+                })),
         )
-        .child(
-            // Center: Live Simulation Transport
-            div()
-                .h_flex()
-                .items_center()
-                .gap_1()
-                .flex_shrink_0()
-                .child(theme::action_btn("sch-step-clk", "Step clock", None).on_click(cx.listener(
-                    |app, _, _, cx| {
-                        app.controller.step_clock();
-                        cx.notify();
-                    },
-                )))
-                .child(
-                    theme::action_btn(
-                        "sch-run-toggle",
-                        if is_running { "Pause" } else { "Run" },
-                        if is_running {
-                            Some(SIG_ONE_HEX)
-                        } else {
-                            None
-                        },
-                    )
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.controller.sim_running = !app.controller.sim_running;
-                        if app.controller.sim_running {
-                            let task_gen = ui_run.update(cx, |s, _| {
-                                s.sim_task_gen = s.sim_task_gen.wrapping_add(1);
-                                s.sim_task_gen
-                            });
-                            let ui_check = ui_run.clone();
-                            cx.spawn_in(window, async move |this, cx| {
-                                loop {
-                                    cx.background_executor()
-                                        .timer(Duration::from_millis(240))
-                                        .await;
-                                    let keep_going = cx
-                                        .update(|_window, cx| {
-                                            if ui_check.read(cx).sim_task_gen != task_gen {
-                                                return false;
-                                            }
-                                            this.update(cx, |app, cx| {
-                                                if !app.controller.sim_running {
-                                                    return false;
-                                                }
-                                                app.controller.step_clock();
-                                                cx.notify();
-                                                true
-                                            })
-                                            .unwrap_or(false)
-                                        })
-                                        .unwrap_or(false);
-                                    if !keep_going {
-                                        break;
-                                    }
-                                }
-                            })
-                            .detach();
-                        }
-                        cx.notify();
-                    })),
-                )
-                .child(theme::action_btn("sch-reset-sim", "Reset sim", None).on_click(
-                    cx.listener(|app, _, _, cx| {
-                        app.controller.reset_sim();
-                        cx.notify();
-                    }),
-                )),
-        )
-        .child(
-            // Right: IC Packaging, Reference, & Verilog Mirror Toggle
-            div()
-                .h_flex()
-                .items_center()
-                .gap_1()
-                .flex_shrink_0()
-                .child(
-                    theme::action_btn("sch-package-ic", "Package IC", None).on_click(
-                        cx.listener(move |app, _, _, cx| {
-                            let seq = ui_pkg.update(cx, |s, _| {
-                                let v = s.ic_package_seq;
-                                s.ic_package_seq += 1;
-                                v
-                            });
-                            let stem = app
-                                .controller
-                                .active_level()
-                                .map(|l| l.id.0.replace('.', "_"))
-                                .unwrap_or_else(|| format!("MOD_{seq}"));
-                            let ic_name = format!("CUSTOM_{stem}");
-                            match app.controller.package_custom_ic(ic_name) {
-                                Ok(comp_ref) => app.set_status(
-                                    format!(
-                                        "Packaged {} into Component Factory.",
-                                        comp_ref.display_tag()
-                                    ),
-                                    false,
-                                    cx,
-                                ),
-                                Err(err) => app.set_status(err, true, cx),
-                            }
-                        }),
-                    ),
-                )
-                .child(theme::action_btn("sch-load-ref", "Load reference", None).on_click(
-                    cx.listener(|app, _, window, cx| {
-                        app.controller.load_reference_solution();
-                        app.sync_editors_from_controller(window, cx);
-                        app.set_status(
-                            "Loaded reference solution into workspace.",
-                            false,
-                            cx,
-                        );
-                    }),
-                ))
-                .child(
-                    theme::action_btn(
-                        "sch-verilog-mirror",
-                        "Verilog mirror",
-                        if show_mirror {
-                            Some(theme::ACCENT_PRIMARY)
-                        } else {
-                            None
-                        },
-                    )
-                    .on_click(cx.listener(move |_app, _, _, cx| {
-                        ui_mirror.update(cx, |s, _| {
-                            s.show_verilog_mirror = !s.show_verilog_mirror;
-                        });
-                        cx.notify();
-                    })),
-                ),
-        )
+        .child(mini_btn("flt-zoom-in", "+".into(), false, true).on_click(cx.listener(
+            move |app, _, _, cx| {
+                let bounds = ui_zoom_in.read(cx).canvas_bounds.get();
+                let center = point(
+                    bounds.origin.x + bounds.size.width * 0.5,
+                    bounds.origin.y + bounds.size.height * 0.5,
+                );
+                app.controller.viewport =
+                    zoom_around_cursor(app.controller.viewport, center, bounds.origin, 1.18);
+                cx.notify();
+            },
+        )))
+        .child(mini_btn("flt-fit", "Fit".into(), false, true).on_click(cx.listener(
+            move |app, _, _, cx| {
+                let bounds = ui_fit.read(cx).canvas_bounds.get();
+                app.controller.viewport =
+                    compute_fit_viewport(&app.controller.schematic, bounds.size);
+                cx.notify();
+            },
+        )))
+        .child(div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(rgb(theme::BORDER_SUBTLE)))
+        .child(undo_btn)
+        .child(redo_btn)
+        .child(div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(rgb(theme::BORDER_SUBTLE)))
+        .child(mini_btn("flt-step", "⏭".into(), false, true).on_click(cx.listener(
+            |app, _, _, cx| {
+                app.controller.step_clock();
+                cx.notify();
+            },
+        )))
+        .child(run_btn)
 }
 
-fn render_component_palette(
+// ---------------------------------------------------------------------------
+// Progressive Floating Vector Component Dock (Drag-and-Drop + Quick-Click)
+// ---------------------------------------------------------------------------
+
+fn render_floating_dock(
     app: &mut BitLevelApp,
     ui_state: Entity<SchematicUiState>,
     cx: &mut Context<BitLevelApp>,
 ) -> impl IntoElement {
-    let categories = palette_categories();
+    let dock_kinds = app.controller.unlocked_dock_kinds();
+    let horizontal = dock_kinds.len() <= 4;
+    let show_ic_trigger = app.controller.is_code_unlocked();
+    let ic_open = ui_state.read(cx).show_ic_popover;
+    let dock_bounds_cell = ui_state.read(cx).dock_bounds.clone();
+    let canvas_focus = ui_state.read(cx).canvas_focus.clone();
 
-    // Collect player-packaged Custom ICs and Reference Library ICs
-    let mut custom_ics: Vec<(ComponentRef, String, bool)> = Vec::new();
+    let mut tiles = if horizontal {
+        div()
+            .id("floating-dock-horiz")
+            .h_flex()
+            .items_center()
+            .gap_1p5()
+    } else {
+        div()
+            .id("floating-dock-scroll")
+            .v_flex()
+            .items_center()
+            .gap_1()
+            .max_h(px(440.0))
+            .overflow_y_scroll()
+    };
+
+    for (idx, kind) in dock_kinds.into_iter().enumerate() {
+        let label = gate_shapes::dock_tile_label(&kind);
+        let tile_id: SharedString = format!("dock-tile-{idx}-{label}").into();
+        let kind_drag = kind.clone();
+        let label_drag: SharedString = label.clone().into();
+        let focus_clone = canvas_focus.clone();
+        let is_active_drag = app
+            .dock_drag
+            .as_ref()
+            .is_some_and(|d| d.kind == kind && d.is_dragging);
+
+        tiles = tiles.child(
+            div()
+                .id(tile_id)
+                .v_flex()
+                .items_center()
+                .justify_center()
+                .gap(px(2.0))
+                .w(px(56.0))
+                .h(px(48.0))
+                .flex_shrink_0()
+                .rounded_sm()
+                .cursor(CursorStyle::Arrow)
+                .bg(if is_active_drag {
+                    rgb(theme::BG_ACTIVE)
+                } else {
+                    rgb(theme::BG_SURFACE)
+                })
+                .border_1()
+                .border_color(if is_active_drag {
+                    rgb(theme::ACCENT_AMBER)
+                } else {
+                    rgb(theme::BORDER_SUBTLE)
+                })
+                .hover(|s| {
+                    s.bg(rgb(theme::BG_HOVER))
+                        .border_color(rgb(theme::ACCENT_AMBER))
+                })
+                .active(|s| s.bg(rgb(theme::BG_ACTIVE)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&focus_clone, cx);
+                        app.dock_drag = Some(DockDragState {
+                            kind: kind_drag.clone(),
+                            label: label_drag.clone(),
+                            screen_pos: ev.position,
+                            start_pos: ev.position,
+                            is_dragging: false,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .child(gate_shapes::dock_gate_icon(
+                    &kind,
+                    size(px(40.0), px(24.0)),
+                ))
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
+        );
+    }
+
+    if show_ic_trigger {
+        let ui_ic = ui_state.clone();
+        tiles = tiles.child(
+            div()
+                .id("dock-ics-toggle")
+                .v_flex()
+                .items_center()
+                .justify_center()
+                .w(px(56.0))
+                .h(px(30.0))
+                .flex_shrink_0()
+                .rounded_sm()
+                .cursor(CursorStyle::Arrow)
+                .bg(if ic_open {
+                    rgb(theme::BG_ACTIVE)
+                } else {
+                    rgb(theme::BG_RECESSED)
+                })
+                .border_1()
+                .border_color(if ic_open {
+                    rgb(theme::ACCENT_AMBER)
+                } else {
+                    rgb(theme::BORDER_SUBTLE)
+                })
+                .hover(|s| {
+                    s.bg(rgb(theme::BG_HOVER))
+                        .border_color(rgb(theme::BORDER_RIM))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |_app, _, _, cx| {
+                    ui_ic.update(cx, |s, _| s.show_ic_popover = !s.show_ic_popover);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if ic_open {
+                            rgb(theme::ACCENT_AMBER)
+                        } else {
+                            rgb(theme::PIN_GOLD)
+                        })
+                        .child("ICs ▸"),
+                ),
+        );
+    }
+
+    // Track dock screen bounds so dropping a dragged tile back onto the dock cancels cleanly
+    let bounds_tracker = canvas(
+        move |bounds, _, _| {
+            dock_bounds_cell.set(bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0();
+
+    theme::floating_tray()
+        .relative()
+        .p_1p5()
+        .child(bounds_tracker)
+        .child(tiles)
+}
+
+fn render_custom_ic_popover(
+    app: &mut BitLevelApp,
+    ui_state: Entity<SchematicUiState>,
+    cx: &mut Context<BitLevelApp>,
+) -> Option<impl IntoElement> {
+    if !ui_state.read(cx).show_ic_popover || !app.controller.is_code_unlocked() {
+        return None;
+    }
+
+    let mut custom_ics: Vec<(ComponentRef, String)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for versions in app.controller.save_bundle.user_components.versions.values() {
         for def in versions {
-            custom_ics.push((
-                def.component_ref.clone(),
-                def.display_name.clone(),
-                false,
-            ));
+            if seen.insert(def.component_ref.display_tag()) {
+                custom_ics.push((def.component_ref.clone(), def.display_name.clone()));
+            }
         }
     }
-    let available_refs = app.controller.available_components();
-    let mut seen_refs: BTreeSet<String> = custom_ics
-        .iter()
-        .map(|(r, _, _)| r.display_tag())
-        .collect();
-    for def in available_refs {
-        let tag = def.component_ref.display_tag();
-        if seen_refs.insert(tag) {
-            custom_ics.push((
-                def.component_ref.clone(),
-                def.display_name.clone(),
-                def.is_reference_library,
-            ));
+    for def in app.controller.available_components() {
+        if seen.insert(def.component_ref.display_tag()) {
+            custom_ics.push((def.component_ref.clone(), def.display_name.clone()));
         }
     }
-    // Also surface key Reference Library ICs so sandbox/exploration always has rich chips
     for entry in &app.controller.reference_library {
-        let tag = entry.component.component_ref.display_tag();
-        if seen_refs.insert(tag) {
+        if seen.insert(entry.component.component_ref.display_tag()) {
             custom_ics.push((
                 entry.component.component_ref.clone(),
                 entry.component.display_name.clone(),
-                true,
             ));
         }
     }
 
+    let canvas_focus = ui_state.read(cx).canvas_focus.clone();
+    let ui_close = ui_state.clone();
+
     let mut list = div()
-        .id("schematic-palette-scroll")
-        .v_flex()
-        .flex_1()
-        .overflow_y_scroll()
-        .p_2()
-        .gap_3();
-
-    for (cat_title, accent, entries) in categories {
-        let mut group = div()
-            .v_flex()
-            .gap_1()
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px_1()
-                    .pb(px(2.0))
-                    .child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(rgb(accent)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(cat_title),
-                    ),
-            );
-
-        for entry in entries {
-            let ui_clone = ui_state.clone();
-            let spawn_kind = entry.kind.clone();
-            group = group.child(
-                div()
-                    .id(entry.id)
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(theme::BG_PANEL))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
-                    .hover(move |s| {
-                        s.bg(rgb(theme::BG_HOVER))
-                            .border_color(rgb(entry.accent))
-                    })
-                    .active(move |s| s.bg(rgb(theme::BG_ACTIVE)))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        spawn_palette_entry(app, &ui_clone, spawn_kind.clone(), cx);
-                    }))
-                    .child(
-                        div()
-                            .v_flex()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .whitespace_nowrap()
-                                    .child(entry.title),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .text_size(px(10.0))
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(entry.subtitle),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(entry.accent))
-                            .child("+"),
-                    ),
-            );
-        }
-
-        list = list.child(group);
-    }
-
-    // Dynamic Custom & Reference ICs Category
-    let mut ic_group = div()
+        .id("dock-ic-popover-list")
         .v_flex()
         .gap_1()
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .px_1()
-                .pb(px(2.0))
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(rgb(CAT_IC_ACCENT)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("CUSTOM & REF ICs"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(format!("{}", custom_ics.len())),
-                ),
-        );
+        .max_h(px(300.0))
+        .overflow_y_scroll();
 
-    for (idx, (comp_ref, display_name, is_ref)) in custom_ics.into_iter().enumerate() {
-        let ui_clone = ui_state.clone();
-        let tag = comp_ref.display_tag();
-        let pill_col = if is_ref { CAT_IC_ACCENT } else { theme::MEDAL_GOLD };
-        let id: SharedString = format!("pal-ic-{idx}-{tag}").into();
-        ic_group = ic_group.child(
+    for (idx, (comp_ref, display_name)) in custom_ics.into_iter().enumerate() {
+        let kind = SchematicNodeKind::CustomComponent(comp_ref.clone());
+        let tag = comp_ref.id.0.clone();
+        let row_id: SharedString = format!("ic-pop-{idx}-{tag}").into();
+        let label_drag: SharedString = tag.clone().into();
+        let focus_clone = canvas_focus.clone();
+        let ui_hide = ui_state.clone();
+
+        list = list.child(
             div()
-                .id(id)
+                .id(row_id)
                 .h_flex()
                 .items_center()
-                .justify_between()
                 .gap_2()
                 .px_2()
                 .py_1()
                 .rounded_sm()
-                .bg(rgb(theme::BG_PANEL))
+                .cursor(CursorStyle::Arrow)
+                .bg(rgb(theme::BG_SURFACE))
                 .border_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
-                .hover(move |s| s.bg(rgb(theme::BG_HOVER)).border_color(rgb(pill_col)))
-                .active(move |s| s.bg(rgb(theme::BG_ACTIVE)))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    spawn_custom_ic(app, &ui_clone, comp_ref.clone(), cx);
-                }))
+                .hover(|s| {
+                    s.bg(rgb(theme::BG_HOVER))
+                        .border_color(rgb(theme::ACCENT_AMBER))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&focus_clone, cx);
+                        ui_hide.update(cx, |s, _| s.show_ic_popover = false);
+                        app.dock_drag = Some(DockDragState {
+                            kind: kind.clone(),
+                            label: label_drag.clone(),
+                            screen_pos: ev.position,
+                            start_pos: ev.position,
+                            is_dragging: false,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .child(gate_shapes::dock_gate_icon(
+                    &SchematicNodeKind::CustomComponent(comp_ref),
+                    size(px(28.0), px(18.0)),
+                ))
                 .child(
                     div()
                         .v_flex()
@@ -2306,304 +1876,62 @@ fn render_component_palette(
                         .overflow_hidden()
                         .child(
                             div()
-                                .text_xs()
+                                .font_family("Menlo")
+                                .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(pill_col))
-                                .whitespace_nowrap()
-                                .text_ellipsis()
+                                .text_color(rgb(theme::PIN_GOLD))
                                 .child(tag),
                         )
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(px(9.5))
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .whitespace_nowrap()
                                 .text_ellipsis()
                                 .child(display_name),
                         ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pill_col))
-                        .child("+"),
                 ),
         );
     }
 
-    list = list.child(ic_group);
-
-    div()
-        .v_flex()
-        .w(px(184.0))
-        .flex_shrink_0()
-        .h_full()
-        .min_h_0()
-        .bg(rgb(theme::BG_SURFACE))
-        .border_r_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .child(theme::section_header("PALETTE"))
-        .child(list)
-}
-
-fn render_verilog_mirror_pane(
-    app: &BitLevelApp,
-    cx: &mut Context<BitLevelApp>,
-) -> impl IntoElement {
-    let source = if app.controller.live_verilog_mirror.trim().is_empty() {
-        "// Place gates and wire pins to emit live synthesizable Verilog RTL.\n".to_string()
-    } else {
-        app.controller.live_verilog_mirror.clone()
-    };
-
-    let lines: Vec<(usize, String)> = source
-        .lines()
-        .enumerate()
-        .map(|(i, line)| (i + 1, line.to_string()))
-        .collect();
-
-    div()
-        .v_flex()
-        .w(px(308.0))
-        .flex_shrink_0()
-        .h_full()
-        .min_h_0()
-        .bg(rgb(0x0D121B))
-        .border_l_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .child(
-            theme::section_header("VERILOG MIRROR")
-                .child(
-                    theme::action_btn("sch-copy-verilog", "Edit in RTL", None).on_click(
-                        cx.listener(|app, _, window, cx| {
-                            app.controller.verilog_source =
-                                app.controller.live_verilog_mirror.clone();
-                            app.controller.active_tab = EditorTab::Verilog;
-                            app.sync_editors_from_controller(window, cx);
-                            app.controller.sync_and_simulate();
-                            app.set_status(
-                                "Copied live Verilog mirror into Verilog RTL editor.",
-                                false,
-                                cx,
-                            );
-                        }),
-                    ),
-                ),
-        )
-        .child(
-            div()
-                .id("verilog-mirror-scroll")
-                .v_flex()
-                .flex_1()
-                .overflow_y_scroll()
-                .p_2()
-                .gap(px(2.0))
-                .children(lines.into_iter().map(|(lineno, line)| {
-                    let trimmed = line.trim_start();
-                    let col = if trimmed.starts_with("//") {
-                        theme::TEXT_MUTED
-                    } else if trimmed.starts_with("module ")
-                        || trimmed.starts_with("endmodule")
-                        || trimmed.starts_with("input ")
-                        || trimmed.starts_with("output ")
-                        || trimmed.starts_with("inout ")
-                    {
-                        theme::ACCENT_PRIMARY
-                    } else if trimmed.starts_with("assign ") || trimmed.starts_with("wire ") {
-                        SIG_ONE_HEX
-                    } else if trimmed.starts_with("always") {
-                        SIG_Z_HEX
-                    } else {
-                        theme::TEXT_PRIMARY
-                    };
-
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .text_size(px(11.0))
-                        .font_family("Menlo")
-                        .child(
-                            div()
-                                .w(px(24.0))
-                                .text_right()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child(format!("{lineno}")),
-                        )
-                        .child(div().text_color(rgb(col)).child(line))
-                })),
-        )
-}
-
-fn render_status_hud(app: &BitLevelApp) -> impl IntoElement {
-    let m = &app.controller.cell_metrics;
-    let delay_ps = m.propagation_delay.saturating_mul(18);
-    let cells = m.standard_cells;
-    let budget = m.budget_limit.max(TINY_TAPEOUT_CELL_BUDGET);
-    let (cell_col, budget_tag) = if cells > budget {
-        (theme::DANGER, "OVER")
-    } else if cells > (budget * 3) / 4 {
-        (theme::WARNING, "NEAR")
-    } else {
-        (SIG_ONE_HEX, "OK")
-    };
-
-    div()
-        .absolute()
-        .bottom_2()
-        .left_2()
-        .v_flex()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(rgba(0x0B0F17EB))
-        .border_1()
-        .border_color(rgb(theme::BORDER_DEFAULT))
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_3()
-                .text_xs()
-                .font_family("Menlo")
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_1()
-                        .child(div().text_color(rgb(theme::TEXT_MUTED)).child("GATES"))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child(format!("{}", m.gate_count)),
-                        ),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_1()
-                        .child(div().text_color(rgb(theme::TEXT_MUTED)).child("DELAY"))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::ACCENT_PRIMARY))
-                                .child(format!("{delay_ps} ps")),
-                        ),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().text_color(rgb(theme::TEXT_MUTED)).child("CELLS"))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(cell_col))
-                                .child(format!("{cells} / {budget}")),
-                        )
-                        .child(
-                            div()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(rgb(theme::BG_SURFACE))
-                                .border_1()
-                                .border_color(rgb(cell_col))
-                                .text_size(px(9.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(cell_col))
-                                .child(budget_tag),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(10.0))
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child("Pin→pin to wire • Click INPUT to toggle • Drag to move or pan • Scroll to zoom"),
-        )
-}
-
-fn render_hover_hud(readout: Option<HoverReadout>) -> Option<impl IntoElement> {
-    let info = readout?;
     Some(
-        div()
+        theme::floating_tray()
             .absolute()
-            .top_2()
-            .right_2()
+            .left(px(86.0))
+            .bottom(px(14.0))
+            .w(px(210.0))
             .v_flex()
-            .gap_1()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(rgba(0x0B0F17EE))
-            .border_1()
-            .border_color(rgb(info.accent_hex))
+            .gap_1p5()
+            .p_2()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_2()
+                    .justify_between()
                     .child(
                         div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(rgb(theme::BG_ELEVATED))
-                            .text_size(px(9.5))
                             .font_family("Menlo")
+                            .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(info.kind_tag),
+                            .child("IC LIBRARY · DRAG TO BOARD"),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .font_family("Menlo")
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(info.title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .font_family("Menlo")
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!("{}b", info.width_bits)),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(rgb(0x090C12))
-                            .border_1()
-                            .border_color(rgb(info.accent_hex))
-                            .font_family("Menlo")
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(info.accent_hex))
-                            .child(format!("{} {}", info.value_text, info.state_label)),
+                        theme::icon_toggle_btn("ic-pop-close", "×", false)
+                            .h(px(20.0))
+                            .min_w(px(20.0))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                ui_close.update(cx, |s, _| s.show_ic_popover = false);
+                                cx.notify();
+                            })),
                     ),
             )
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(info.action_hint),
-            ),
+            .child(list),
     )
 }
 
-fn render_wiring_banner(
-    app: &BitLevelApp,
-    cx: &mut Context<BitLevelApp>,
-) -> Option<impl IntoElement> {
+fn render_wiring_chip(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Option<impl IntoElement> {
     let src_pin = app.controller.wiring_from_pin?;
     let node = app.controller.schematic.node(src_pin.node)?;
     let pin_name = node
@@ -2613,43 +1941,38 @@ fn render_wiring_banner(
         .unwrap_or("pin");
 
     Some(
-        div()
+        theme::floating_tray()
             .absolute()
-            .top_2()
-            .left_2()
+            .top(px(12.0))
+            .left(px(12.0))
             .h_flex()
             .items_center()
             .gap_2()
-            .px_3()
-            .py(px(5.0))
-            .rounded_md()
-            .bg(rgba(0x0C1B2BE8))
-            .border_1()
-            .border_color(rgb(SIG_BUS_HEX))
+            .px_2p5()
+            .py_1()
+            .border_color(rgb(theme::ACCENT_AMBER))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .w(px(7.0))
-                    .h(px(7.0))
+                    .size(px(6.0))
                     .rounded_full()
-                    .bg(rgb(SIG_BUS_HEX)),
+                    .bg(rgb(theme::ACCENT_AMBER)),
             )
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
                     .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child(format!(
-                        "Wiring from {}.{} — click target pin to connect (Esc to cancel)",
-                        node.label, pin_name
-                    )),
+                    .child(format!("Wire {}.{} → target pin (Esc)", node.label, pin_name)),
             )
             .child(
-                theme::action_btn("sch-cancel-wire", "Cancel", None).on_click(cx.listener(
-                    |app, _, _, cx| {
+                theme::icon_toggle_btn("sch-cancel-wire", "×", false)
+                    .h(px(20.0))
+                    .min_w(px(20.0))
+                    .on_click(cx.listener(|app, _, _, cx| {
                         app.controller.wiring_from_pin = None;
                         cx.notify();
-                    },
-                )),
+                    })),
             ),
     )
 }
@@ -2658,59 +1981,130 @@ fn render_wiring_banner(
 // Public Entry Point
 // ---------------------------------------------------------------------------
 
-/// Render the interactive Schematic Editor canvas, component palette, and live Verilog mirror.
+/// Render the 85%+ full-bleed interactive Schematic PCB Canvas, progressive floating Vector
+/// Component Dock, and compact floating canvas controls.
 pub fn render(
     app: &mut BitLevelApp,
     window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
-    let ui_state = window.use_keyed_state("bitlevel-schematic-ui", cx, |_, _| {
-        SchematicUiState::default()
+    let ui_state = window.use_keyed_state("bitlevel-schematic-ui-v2", cx, |_, cx| {
+        SchematicUiState::new(cx.focus_handle())
     });
 
+    // Keep multi-selection pruned if nodes were deleted/reset by undo or level switch
+    {
+        let valid_ids: BTreeSet<NodeId> =
+            app.controller.schematic.nodes.iter().map(|n| n.id).collect();
+        let valid_wires: BTreeSet<WireId> =
+            app.controller.schematic.wires.iter().map(|w| w.id).collect();
+        ui_state.update(cx, |s, _| {
+            s.selected_nodes.retain(|id| valid_ids.contains(id));
+            if let Some(wid) = s.selected_wire
+                && !valid_wires.contains(&wid)
+            {
+                s.selected_wire = None;
+            }
+            if let Some(wid) = s.hovered_wire
+                && !valid_wires.contains(&wid)
+            {
+                s.hovered_wire = None;
+            }
+        });
+    }
+
     let snapshot = build_paint_snapshot(app, ui_state.read(cx));
-    let (show_mirror, bounds_cell, hovered_pin, hovered_node, drag_mode) = {
+    let (
+        bounds_cell,
+        canvas_focus,
+        hovered_pin,
+        hovered_node,
+        hovered_wire,
+        drag_mode_active,
+        space_held,
+    ) = {
         let ui = ui_state.read(cx);
         (
-            ui.show_verilog_mirror,
             ui.canvas_bounds.clone(),
+            ui.canvas_focus.clone(),
             ui.hovered_pin,
             ui.hovered_node,
-            ui.drag_mode,
+            ui.hovered_wire,
+            ui.drag_mode != DragMode::None,
+            ui.space_held,
         )
     };
-    let hover_readout = describe_hover_target(&app.controller, hovered_pin, hovered_node);
-    let canvas_cursor = if app.controller.wiring_from_pin.is_some() || hovered_pin.is_some() {
-        CursorStyle::Crosshair
-    } else if drag_mode != DragMode::None {
+
+    let hover_readout = if drag_mode_active || app.dock_drag.is_some() {
+        None
+    } else {
+        describe_hover_target(&app.controller, hovered_pin, hovered_node, hovered_wire)
+    };
+
+    let canvas_cursor = if app.dock_drag.as_ref().is_some_and(|d| d.is_dragging) {
         CursorStyle::ClosedHand
+    } else if app.controller.wiring_from_pin.is_some() || hovered_pin.is_some() {
+        CursorStyle::Crosshair
+    } else if drag_mode_active {
+        CursorStyle::ClosedHand
+    } else if space_held {
+        CursorStyle::OpenHand
     } else {
         CursorStyle::Arrow
     };
 
     let ui_down = ui_state.clone();
+    let ui_mid = ui_state.clone();
     let ui_right = ui_state.clone();
     let ui_move = ui_state.clone();
     let ui_up = ui_state.clone();
+    let ui_up_mid = ui_state.clone();
+    let ui_up_out = ui_state.clone();
+    let ui_up_mid_out = ui_state.clone();
     let ui_scroll = ui_state.clone();
+    let ui_pinch = ui_state.clone();
+    let ui_key_down = ui_state.clone();
+    let ui_key_up = ui_state.clone();
+
+    let focus_left = canvas_focus.clone();
+    let focus_mid = canvas_focus.clone();
+    let focus_right = canvas_focus.clone();
 
     let interactive_canvas = div()
         .id("schematic-canvas-surface")
         .relative()
-        .flex_1()
+        .size_full()
         .min_w_0()
         .min_h_0()
-        .size_full()
         .overflow_hidden()
         .cursor(canvas_cursor)
-        .bg(rgb(CANVAS_BG))
+        .bg(rgb(theme::BG_CANVAS))
+        .track_focus(&canvas_focus)
+        // Left mouse down: Pin wiring, Wire select/double-click delete, Node select/drag,
+        // Shift+drag box-select, Space+drag / empty-canvas pan
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |app, ev: &MouseDownEvent, _window, cx| {
+            cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                window.focus(&focus_left, cx);
                 let bounds = ui_down.read(cx).canvas_bounds.get();
                 let vp = app.controller.viewport;
+                let space_pan = ui_down.read(cx).space_held;
 
-                // 1. Check pin hit first (wiring has top priority)
+                // Space+Left-Drag always pans cleanly from anywhere on the board
+                if space_pan {
+                    ui_down.update(cx, |s, _| {
+                        s.drag_mode = DragMode::Panning {
+                            button: MouseButton::Left,
+                            start_screen: ev.position,
+                            start_pan: vp.pan,
+                        };
+                        s.mouse_screen = Some(ev.position);
+                    });
+                    cx.notify();
+                    return;
+                }
+
+                // 1. Pin hit has top priority (supports BOTH drag-to-wire AND click-to-wire!)
                 if let Some(pin_id) = hit_test_pin(
                     &app.controller.schematic,
                     ev.position,
@@ -2721,55 +2115,157 @@ pub fn render(
                     if let Some(src_pin) = app.controller.wiring_from_pin {
                         if src_pin == pin_id {
                             app.controller.wiring_from_pin = None;
-                        } else if app.controller.connect_pins(src_pin, pin_id).is_none() {
-                            // If incompatible/same-node, restart wiring from clicked pin
+                            ui_down.update(cx, |s, _| s.drag_mode = DragMode::None);
+                        } else if app.controller.connect_pins(src_pin, pin_id).is_some() {
+                            app.controller.wiring_from_pin = None;
+                            ui_down.update(cx, |s, _| s.drag_mode = DragMode::None);
+                        } else {
+                            // Same node or duplicate: restart drag-wiring from clicked pin
                             app.controller.wiring_from_pin = Some(pin_id);
+                            ui_down.update(cx, |s, _| {
+                                s.drag_mode = DragMode::Wiring {
+                                    from: pin_id,
+                                    start_screen: ev.position,
+                                    dragged: false,
+                                };
+                            });
                         }
                     } else {
                         app.controller.wiring_from_pin = Some(pin_id);
+                        ui_down.update(cx, |s, _| {
+                            s.drag_mode = DragMode::Wiring {
+                                from: pin_id,
+                                start_screen: ev.position,
+                                dragged: false,
+                            };
+                        });
                     }
                     ui_down.update(cx, |s, _| {
-                        s.drag_mode = DragMode::None;
+                        s.selected_wire = None;
                         s.mouse_screen = Some(ev.position);
                     });
                     cx.notify();
                     return;
                 }
 
-                // 2. Clicking non-pin while wiring cancels wiring cleanly
+                // 2. Clicking non-pin while in click-wiring mode cancels wiring cleanly
                 if app.controller.wiring_from_pin.is_some() {
                     app.controller.wiring_from_pin = None;
+                    ui_down.update(cx, |s, _| s.drag_mode = DragMode::None);
                     cx.notify();
                     return;
                 }
 
-                // 3. Check node hit: select & start drag (INPUT toggles on clean click-release!)
+                // 3. Node hit: select (or Shift-toggle) & prepare single-snapshot drag
                 let world_pt = screen_to_world(ev.position, vp, bounds.origin);
                 if let Some(node_id) = hit_test_node(&app.controller.schematic, world_pt) {
+                    let shift = ev.modifiers.shift;
+                    let dragged_ids: Vec<NodeId> = ui_down.update(cx, |s, _| {
+                        s.selected_wire = None;
+                        if shift {
+                            if !s.selected_nodes.remove(&node_id) {
+                                s.selected_nodes.insert(node_id);
+                            }
+                        } else if !s.selected_nodes.contains(&node_id) {
+                            s.selected_nodes.clear();
+                            s.selected_nodes.insert(node_id);
+                        }
+                        if s.selected_nodes.is_empty() {
+                            vec![node_id]
+                        } else {
+                            s.selected_nodes.iter().copied().collect()
+                        }
+                    });
                     app.controller.selected_node = Some(node_id);
-                    if let Some(node) = app.controller.schematic.node(node_id) {
-                        let grab_offset = Vec2::new(
-                            world_pt.x - node.position.x,
-                            world_pt.y - node.position.y,
-                        );
+
+                    let nodes_with_offsets: Vec<(NodeId, Vec2)> = dragged_ids
+                        .into_iter()
+                        .filter_map(|id| {
+                            app.controller.schematic.node(id).map(|n| {
+                                (
+                                    id,
+                                    Vec2::new(
+                                        world_pt.x - n.position.x,
+                                        world_pt.y - n.position.y,
+                                    ),
+                                )
+                            })
+                        })
+                        .collect();
+
+                    ui_down.update(cx, |s, _| {
+                        s.drag_mode = DragMode::DraggingNodes {
+                            nodes: nodes_with_offsets,
+                            primary_node: node_id,
+                            start_screen: ev.position,
+                            moved: false,
+                        };
+                        s.mouse_screen = Some(ev.position);
+                    });
+                    cx.notify();
+                    return;
+                }
+
+                // 4. Wire hit: select wire, or double-click wire to delete immediately!
+                if let Some(wire_id) = hit_test_wire(
+                    &app.controller.schematic,
+                    ev.position,
+                    vp,
+                    bounds.origin,
+                    WIRE_HIT_THRESHOLD_PX,
+                ) {
+                    app.controller.selected_node = None;
+                    if ev.click_count >= 2 {
+                        app.controller.delete_wire(wire_id);
                         ui_down.update(cx, |s, _| {
-                            s.drag_mode = DragMode::DraggingNode {
-                                node_id,
-                                grab_offset,
-                                start_screen: ev.position,
-                                moved: false,
-                            };
-                            s.mouse_screen = Some(ev.position);
+                            s.selected_nodes.clear();
+                            s.selected_wire = None;
+                            s.hovered_wire = None;
+                            s.drag_mode = DragMode::None;
+                        });
+                    } else {
+                        ui_down.update(cx, |s, _| {
+                            s.selected_nodes.clear();
+                            s.selected_wire = Some(wire_id);
+                            s.drag_mode = DragMode::None;
                         });
                     }
                     cx.notify();
                     return;
                 }
 
-                // 4. Empty canvas click: clear selection & start viewport pan
+                // 5. Empty canvas: Shift+drag starts Box-Selection Marquee; plain drag pans!
                 app.controller.selected_node = None;
                 ui_down.update(cx, |s, _| {
+                    s.selected_wire = None;
+                    s.selected_nodes.clear();
+                    s.show_ic_popover = false;
+                    if ev.modifiers.shift {
+                        s.drag_mode = DragMode::BoxSelecting {
+                            start_world: world_pt,
+                            current_world: world_pt,
+                        };
+                    } else {
+                        s.drag_mode = DragMode::Panning {
+                            button: MouseButton::Left,
+                            start_screen: ev.position,
+                            start_pan: vp.pan,
+                        };
+                    }
+                    s.mouse_screen = Some(ev.position);
+                });
+                cx.notify();
+            }),
+        )
+        // Middle mouse down: always pan smoothly
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                window.focus(&focus_mid, cx);
+                let vp = app.controller.viewport;
+                ui_mid.update(cx, |s, _| {
                     s.drag_mode = DragMode::Panning {
+                        button: MouseButton::Middle,
                         start_screen: ev.position,
                         start_pan: vp.pan,
                     };
@@ -2778,20 +2274,65 @@ pub fn render(
                 cx.notify();
             }),
         )
+        // Right mouse down: cancel wiring, delete wire under cursor, or delete gate under cursor
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |app, _ev: &MouseDownEvent, _window, cx| {
+            cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                window.focus(&focus_right, cx);
                 if app.controller.wiring_from_pin.is_some() {
                     app.controller.wiring_from_pin = None;
                     ui_right.update(cx, |s, _| s.drag_mode = DragMode::None);
                     cx.notify();
+                    return;
+                }
+                if app.dock_drag.is_some() {
+                    app.dock_drag = None;
+                    cx.notify();
+                    return;
+                }
+
+                let bounds = ui_right.read(cx).canvas_bounds.get();
+                let vp = app.controller.viewport;
+
+                if let Some(wire_id) = hit_test_wire(
+                    &app.controller.schematic,
+                    ev.position,
+                    vp,
+                    bounds.origin,
+                    WIRE_HIT_THRESHOLD_PX,
+                ) {
+                    app.controller.delete_wire(wire_id);
+                    ui_right.update(cx, |s, _| {
+                        s.selected_wire = None;
+                        s.hovered_wire = None;
+                    });
+                    cx.notify();
+                    return;
+                }
+
+                let world_pt = screen_to_world(ev.position, vp, bounds.origin);
+                if let Some(node_id) = hit_test_node(&app.controller.schematic, world_pt) {
+                    let deletable = app
+                        .controller
+                        .schematic
+                        .node(node_id)
+                        .is_some_and(|n| is_node_deletable(&n.kind));
+                    if deletable {
+                        app.controller.delete_nodes(&[node_id]);
+                        ui_right.update(cx, |s, _| {
+                            s.selected_nodes.remove(&node_id);
+                            s.hovered_node = None;
+                        });
+                        cx.notify();
+                    }
                 }
             }),
         )
+        // Mouse move inside canvas: update drag/wiring/marquee/pan & hover targets
         .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _window, cx| {
             let bounds = ui_move.read(cx).canvas_bounds.get();
             let vp = app.controller.viewport;
-            let drag = ui_move.read(cx).drag_mode;
+            let drag = ui_move.read(cx).drag_mode.clone();
 
             let hovered_pin = hit_test_pin(
                 &app.controller.schematic,
@@ -2806,13 +2347,24 @@ pub fn render(
             } else {
                 hit_test_node(&app.controller.schematic, world_pt)
             };
+            let hovered_wire = if hovered_pin.is_some() || hovered_node.is_some() {
+                None
+            } else {
+                hit_test_wire(
+                    &app.controller.schematic,
+                    ev.position,
+                    vp,
+                    bounds.origin,
+                    WIRE_HIT_THRESHOLD_PX,
+                )
+            };
 
             let mut needs_redraw = app.controller.wiring_from_pin.is_some();
 
             match drag {
-                DragMode::DraggingNode {
-                    node_id,
-                    grab_offset,
+                DragMode::DraggingNodes {
+                    nodes,
+                    primary_node,
                     start_screen,
                     moved,
                 } => {
@@ -2820,31 +2372,65 @@ pub fn render(
                         let dist = ((ev.position.x.as_f32() - start_screen.x.as_f32()).powi(2)
                             + (ev.position.y.as_f32() - start_screen.y.as_f32()).powi(2))
                         .sqrt();
-                        if moved || dist > 4.0 {
-                            let target = Vec2::new(
-                                world_pt.x - grab_offset.x,
-                                world_pt.y - grab_offset.y,
-                            );
-                            app.controller.move_node(node_id, target);
-                            ui_move.update(cx, |s, _| {
-                                s.drag_mode = DragMode::DraggingNode {
-                                    node_id,
-                                    grab_offset,
-                                    start_screen,
-                                    moved: true,
-                                };
-                            });
+                        if moved || dist > DRAG_THRESHOLD_PX {
+                            if !moved {
+                                // Capture ONE single undo snapshot for the entire drag gesture!
+                                app.controller.begin_drag_snapshot();
+                            }
+                            for (nid, grab_offset) in &nodes {
+                                let target = Vec2::new(
+                                    world_pt.x - grab_offset.x,
+                                    world_pt.y - grab_offset.y,
+                                );
+                                app.controller.move_node_live(*nid, target);
+                            }
+                            if !moved {
+                                ui_move.update(cx, |s, _| {
+                                    s.drag_mode = DragMode::DraggingNodes {
+                                        nodes,
+                                        primary_node,
+                                        start_screen,
+                                        moved: true,
+                                    };
+                                });
+                            }
                             needs_redraw = true;
                         }
                     } else {
                         ui_move.update(cx, |s, _| s.drag_mode = DragMode::None);
                     }
                 }
+                DragMode::Wiring {
+                    from,
+                    start_screen,
+                    dragged,
+                } => {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        if !dragged {
+                            let dist = ((ev.position.x.as_f32() - start_screen.x.as_f32()).powi(2)
+                                + (ev.position.y.as_f32() - start_screen.y.as_f32()).powi(2))
+                            .sqrt();
+                            if dist > WIRE_DRAG_THRESHOLD_PX {
+                                ui_move.update(cx, |s, _| {
+                                    s.drag_mode = DragMode::Wiring {
+                                        from,
+                                        start_screen,
+                                        dragged: true,
+                                    };
+                                });
+                            }
+                        }
+                        needs_redraw = true;
+                    } else {
+                        ui_move.update(cx, |s, _| s.drag_mode = DragMode::None);
+                    }
+                }
                 DragMode::Panning {
+                    button,
                     start_screen,
                     start_pan,
                 } => {
-                    if ev.pressed_button == Some(MouseButton::Left) {
+                    if ev.pressed_button == Some(button) {
                         let dx = ev.position.x.as_f32() - start_screen.x.as_f32();
                         let dy = ev.position.y.as_f32() - start_screen.y.as_f32();
                         app.controller.viewport.pan =
@@ -2854,13 +2440,33 @@ pub fn render(
                         ui_move.update(cx, |s, _| s.drag_mode = DragMode::None);
                     }
                 }
+                DragMode::BoxSelecting { start_world, .. } => {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let selected =
+                            nodes_in_world_rect(&app.controller.schematic, start_world, world_pt);
+                        app.controller.selected_node = selected.iter().next().copied();
+                        ui_move.update(cx, |s, _| {
+                            s.selected_nodes = selected;
+                            s.drag_mode = DragMode::BoxSelecting {
+                                start_world,
+                                current_world: world_pt,
+                            };
+                        });
+                        needs_redraw = true;
+                    } else {
+                        ui_move.update(cx, |s, _| s.drag_mode = DragMode::None);
+                    }
+                }
                 DragMode::None => {}
             }
 
             let hover_changed = ui_move.update(cx, |s, _| {
-                let changed = s.hovered_pin != hovered_pin || s.hovered_node != hovered_node;
+                let changed = s.hovered_pin != hovered_pin
+                    || s.hovered_node != hovered_node
+                    || s.hovered_wire != hovered_wire;
                 s.hovered_pin = hovered_pin;
                 s.hovered_node = hovered_node;
+                s.hovered_wire = hovered_wire;
                 s.mouse_screen = Some(ev.position);
                 changed
             });
@@ -2869,64 +2475,168 @@ pub fn render(
                 cx.notify();
             }
         }))
+        // Mouse up (Left): finish drag-wiring, toggle INPUT switch on clean click, or finish box-select
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(move |app, _ev: &MouseUpEvent, _window, cx| {
+            cx.listener(move |app, ev: &MouseUpEvent, _window, cx| {
+                let bounds = ui_up.read(cx).canvas_bounds.get();
                 let drag = ui_up.update(cx, |s, _| {
-                    let prev = s.drag_mode;
-                    s.drag_mode = DragMode::None;
-                    prev
+                    std::mem::replace(&mut s.drag_mode, DragMode::None)
                 });
 
-                if let DragMode::DraggingNode {
-                    node_id,
-                    moved: false,
-                    ..
-                } = drag
-                {
-                    let is_input = app.controller.schematic.node(node_id).is_some_and(|n| {
-                        matches!(
-                            n.kind,
-                            SchematicNodeKind::InputPort { .. }
-                                | SchematicNodeKind::InOutPort { .. }
-                        )
-                    });
-                    if is_input {
-                        app.controller.toggle_input_pin(node_id);
+                match drag {
+                    DragMode::Wiring { from, dragged, .. } => {
+                        if dragged {
+                            if let Some(target) = hit_test_pin(
+                                &app.controller.schematic,
+                                ev.position,
+                                app.controller.viewport,
+                                bounds.origin,
+                                PIN_HIT_RADIUS_PX,
+                            ) && target != from
+                            {
+                                app.controller.connect_pins(from, target);
+                            }
+                            // Releasing drag-to-wire always clears wiring cleanly (never stuck!)
+                            app.controller.wiring_from_pin = None;
+                            cx.notify();
+                        }
+                        // If !dragged: keep `wiring_from_pin = Some(from)` active for click-to-wire!
+                    }
+                    DragMode::DraggingNodes {
+                        primary_node,
+                        moved: false,
+                        ..
+                    } => {
+                        let is_input = app.controller.schematic.node(primary_node).is_some_and(|n| {
+                            matches!(
+                                n.kind,
+                                SchematicNodeKind::InputPort { .. }
+                                    | SchematicNodeKind::InOutPort { .. }
+                            )
+                        });
+                        if is_input {
+                            app.controller.toggle_input_pin(primary_node);
+                            cx.notify();
+                        }
+                    }
+                    DragMode::BoxSelecting { .. } => {
                         cx.notify();
                     }
+                    _ => {}
                 }
             }),
         )
+        .on_mouse_up(
+            MouseButton::Middle,
+            cx.listener(move |_app, _ev: &MouseUpEvent, _window, cx| {
+                ui_up_mid.update(cx, |s, _| s.drag_mode = DragMode::None);
+                cx.notify();
+            }),
+        )
+        // Pointer released outside canvas bounds: guarantee drags NEVER get stuck!
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(move |app, _ev: &MouseUpEvent, _window, cx| {
+                let drag = ui_up_out.update(cx, |s, _| {
+                    std::mem::replace(&mut s.drag_mode, DragMode::None)
+                });
+                if let DragMode::Wiring { dragged: true, .. } = drag {
+                    app.controller.wiring_from_pin = None;
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Middle,
+            cx.listener(move |_app, _ev: &MouseUpEvent, _window, cx| {
+                ui_up_mid_out.update(cx, |s, _| s.drag_mode = DragMode::None);
+                cx.notify();
+            }),
+        )
+        // Trackpad pan vs Cmd/Ctrl exponential zoom vs Mouse-wheel clamped zoom
         .on_scroll(cx.listener(move |app, ev: &ScrollEvent, _window, cx| {
             let bounds = ui_scroll.read(cx).canvas_bounds.get();
-            let dy = match ev.delta {
-                ScrollDelta::Pixels(p) => p.y.as_f32(),
-                ScrollDelta::Lines(l) => l.y * 24.0,
-            };
-            if dy.abs() > 0.01 {
-                let factor = if dy > 0.0 { 1.09 } else { 0.917 };
-                app.controller.viewport = zoom_around_cursor(
-                    app.controller.viewport,
-                    ev.position,
-                    bounds.origin,
-                    factor,
-                );
-                cx.notify();
-            }
+            let zoom_mod = ev.modifiers.platform || ev.modifiers.control;
+            app.controller.viewport = apply_scroll_event(
+                app.controller.viewport,
+                ev.delta,
+                ev.position,
+                bounds.origin,
+                zoom_mod,
+            );
+            cx.notify();
         }))
-        .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _window, cx| {
+        // Native macOS trackpad pinch-to-zoom anchored at cursor
+        .on_pinch(cx.listener(move |app, ev: &PinchEvent, _window, cx| {
+            let bounds = ui_pinch.read(cx).canvas_bounds.get();
+            app.controller.viewport = apply_pinch_zoom(
+                app.controller.viewport,
+                ev.delta,
+                ev.position,
+                bounds.origin,
+            );
+            cx.notify();
+        }))
+        // Keyboard shortcuts on focused canvas (`Delete`, `Backspace`, `Esc`, `Space` pan)
+        .on_key_down(cx.listener(move |app, ev: &KeyDownEvent, _window, cx| {
             match ev.keystroke.key.as_str() {
                 "escape" => {
-                    app.controller.wiring_from_pin = None;
-                    app.controller.selected_node = None;
-                    cx.notify();
+                    let had_local = app.dock_drag.is_some()
+                        || app.controller.wiring_from_pin.is_some()
+                        || app.controller.selected_node.is_some()
+                        || ui_key_down.read(cx).selected_wire.is_some()
+                        || !ui_key_down.read(cx).selected_nodes.is_empty();
+                    if had_local {
+                        app.dock_drag = None;
+                        app.controller.wiring_from_pin = None;
+                        app.controller.selected_node = None;
+                        ui_key_down.update(cx, |s, _| {
+                            s.selected_nodes.clear();
+                            s.selected_wire = None;
+                            s.drag_mode = DragMode::None;
+                            s.show_ic_popover = false;
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
                 "backspace" | "delete" => {
-                    app.controller.delete_selected();
+                    let (sel_nodes, sel_wire) = ui_key_down.update(cx, |s, _| {
+                        let nodes: Vec<NodeId> = s.selected_nodes.iter().copied().collect();
+                        let wire = s.selected_wire.take();
+                        s.selected_nodes.clear();
+                        (nodes, wire)
+                    });
+                    if !sel_nodes.is_empty() {
+                        app.controller.delete_nodes(&sel_nodes);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if let Some(wid) = sel_wire {
+                        app.controller.delete_wire(wid);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if app.controller.selected_node.is_some() {
+                        app.controller.delete_selected();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+                "space" if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control => {
+                    ui_key_down.update(cx, |s, _| s.space_held = true);
+                    // Suppress repeated clock ticks while holding Space to pan
+                    if ev.is_held || !app.controller.is_waveform_unlocked() {
+                        cx.stop_propagation();
+                    }
                     cx.notify();
                 }
                 _ => {}
+            }
+        }))
+        .on_key_up(cx.listener(move |_app, ev: &KeyUpEvent, _window, cx| {
+            if ev.keystroke.key.as_str() == "space" {
+                ui_key_up.update(cx, |s, _| s.space_held = false);
+                cx.notify();
             }
         }))
         .child(
@@ -2939,38 +2649,107 @@ pub fn render(
                 },
             )
             .size_full(),
-        )
-        .children(render_wiring_banner(app, cx))
-        .children(render_hover_hud(hover_readout))
-        .child(render_status_hud(app));
+        );
 
-    let mut body = div()
-        .h_flex()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .size_full()
-        .overflow_hidden()
-        .child(render_component_palette(app, ui_state.clone(), cx))
-        .child(interactive_canvas);
-
-    if show_mirror {
-        body = body.child(render_verilog_mirror_pane(app, cx));
-    }
+    // Outer wrapper captures Dock-to-Canvas drag move & drop seamlessly across both dock and canvas!
+    let ui_dock_move = ui_state.clone();
+    let ui_dock_up = ui_state.clone();
+    let ui_dock_up_out = ui_state.clone();
 
     div()
-        .v_flex()
+        .id("schematic-workbench-root")
+        .relative()
         .size_full()
         .min_w_0()
         .min_h_0()
-        .bg(rgb(CANVAS_BG))
-        .child(render_mini_toolbar(app, ui_state, cx))
-        .child(body)
+        .overflow_hidden()
+        .bg(rgb(theme::BG_CANVAS))
+        .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _window, cx| {
+            if let Some(drag) = app.dock_drag.as_mut() {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    drag.screen_pos = ev.position;
+                    if !drag.is_dragging {
+                        let dx = ev.position.x.as_f32() - drag.start_pos.x.as_f32();
+                        let dy = ev.position.y.as_f32() - drag.start_pos.y.as_f32();
+                        if (dx * dx + dy * dy).sqrt() > DRAG_THRESHOLD_PX {
+                            drag.is_dragging = true;
+                        }
+                    }
+                    ui_dock_move.update(cx, |s, _| s.mouse_screen = Some(ev.position));
+                    cx.notify();
+                } else {
+                    app.dock_drag = None;
+                    cx.notify();
+                }
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |app, ev: &MouseUpEvent, _window, cx| {
+                let Some(drag) = app.dock_drag.take() else {
+                    return;
+                };
+                let (canvas_bounds, dock_bounds, seq) = ui_dock_up.update(cx, |s, _| {
+                    let seq = s.placement_seq;
+                    s.placement_seq = s.placement_seq.wrapping_add(1);
+                    (s.canvas_bounds.get(), s.dock_bounds.get(), seq)
+                });
+                let lib = app.controller.build_component_library();
+                let (node_size, _) = default_geometry_for_kind(&drag.kind, &lib);
+
+                if drag.is_dragging {
+                    // Drop onto board if inside canvas and not dragged back onto the dock tray
+                    if canvas_bounds.contains(&ev.position) && !dock_bounds.contains(&ev.position) {
+                        let drop_pos = drop_world_pos_for_cursor(
+                            ev.position,
+                            app.controller.viewport,
+                            canvas_bounds.origin,
+                            node_size,
+                        );
+                        app.controller.place_component_at(drag.kind, drop_pos);
+                    }
+                } else {
+                    // Clean quick click without dragging places neatly near canvas center
+                    let pos =
+                        next_placement_world_pos(app.controller.viewport, canvas_bounds, seq);
+                    app.controller.place_component_at(drag.kind, pos);
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(move |app, _ev: &MouseUpEvent, _window, cx| {
+                let cleared_drag = app.dock_drag.take().is_some();
+                let cleared_mode = ui_dock_up_out.update(cx, |s, _| {
+                    let had = s.drag_mode != DragMode::None;
+                    s.drag_mode = DragMode::None;
+                    had
+                });
+                if cleared_drag || cleared_mode {
+                    cx.notify();
+                }
+            }),
+        )
+        .child(interactive_canvas)
+        .child(
+            div()
+                .absolute()
+                .left(px(12.0))
+                .bottom(px(14.0))
+                .child(render_floating_dock(app, ui_state.clone(), cx)),
+        )
+        .children(render_custom_ic_popover(app, ui_state.clone(), cx))
+        .child(render_floating_controls(app, ui_state, cx))
+        .children(render_wiring_chip(app, cx))
+        .when(hover_readout.is_some(), |root| {
+            root.children(render_hover_pill(hover_readout))
+        })
         .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
-// Unit Tests (Note: `use gpui_kit::*;` shadows `#[test]`, use full attribute path)
+// Unit Tests (`use gpui_kit::*;` shadows `#[test]`, use full attribute path)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2999,12 +2778,57 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn trackpad_pixels_pan_cmd_pixels_zoom_lines_zoom_and_pinch_zoom() {
+        let origin = point(px(0.0), px(0.0));
+        let cursor = point(px(300.0), px(200.0));
+        let vp = Viewport {
+            pan: Vec2::new(10.0, 20.0),
+            zoom: 1.0,
+        };
+
+        // 1. Plain two-finger trackpad pixel scroll pans smoothly without altering zoom
+        let panned = apply_scroll_event(
+            vp,
+            ScrollDelta::Pixels(point(px(14.0), px(-9.0))),
+            cursor,
+            origin,
+            false,
+        );
+        assert!((panned.zoom - 1.0).abs() < 1e-5);
+        assert!((panned.pan.x - 24.0).abs() < 1e-4);
+        assert!((panned.pan.y - 11.0).abs() < 1e-4);
+
+        // 2. Cmd/Ctrl + pixel scroll applies smooth clamped logarithmic zoom (never explodes!)
+        let world_anchor = screen_to_world(cursor, vp, origin);
+        let cmd_zoom = apply_scroll_event(
+            vp,
+            ScrollDelta::Pixels(point(px(0.0), px(20.0))),
+            cursor,
+            origin,
+            true,
+        );
+        assert!(cmd_zoom.zoom > 1.05 && cmd_zoom.zoom <= 1.18);
+        let after_cmd = world_to_screen(world_anchor, cmd_zoom, origin);
+        assert!((after_cmd.x.as_f32() - cursor.x.as_f32()).abs() < 1e-2);
+        assert!((after_cmd.y.as_f32() - cursor.y.as_f32()).abs() < 1e-2);
+
+        // 3. Mouse wheel discrete lines zooms smoothly by 1.12^lines clamped to [-4, 4]
+        let wheel = apply_scroll_event(vp, ScrollDelta::Lines(point(0.0, 2.0)), cursor, origin, false);
+        assert!((wheel.zoom - 1.12_f32.powi(2)).abs() < 1e-4);
+
+        // 4. Native trackpad pinch clamps extreme deltas safely and anchors cursor
+        let pinched = apply_pinch_zoom(vp, 0.15, cursor, origin);
+        assert!((pinched.zoom - 1.15).abs() < 1e-4);
+        let extreme_pinch = apply_pinch_zoom(vp, 10.0, cursor, origin);
+        assert!((extreme_pinch.zoom - 1.35).abs() < 1e-4);
+    }
+
+    #[::core::prelude::v1::test]
     fn manhattan_router_handles_forward_and_feedback_wires() {
         let fwd = manhattan_wire_points(Vec2::new(80.0, 40.0), Vec2::new(220.0, 120.0));
         assert_eq!(fwd.len(), 4);
         assert_eq!(fwd[0], Vec2::new(80.0, 40.0));
         assert_eq!(fwd[3], Vec2::new(220.0, 120.0));
-        // Orthogonal check: each segment changes only X or only Y
         for seg in fwd.windows(2) {
             assert!((seg[0].x - seg[1].x).abs() < 1e-3 || (seg[0].y - seg[1].y).abs() < 1e-3);
         }
@@ -3017,7 +2841,7 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn pin_and_node_hit_testing_selects_expected_targets() {
+    fn pin_node_wire_hit_testing_and_box_selection() {
         let mut graph = SchematicGraph::new("hit_test");
         let n0 = graph.add_node(
             "U1",
@@ -3039,6 +2863,24 @@ mod tests {
                 },
             ],
         );
+        let n1 = graph.add_node(
+            "U2",
+            SchematicNodeKind::Primitive(CellKind::Not),
+            Vec2::new(260.0, 160.0),
+            Vec2::new(64.0, 40.0),
+            vec![PinLayout {
+                name: "a".into(),
+                dir: PortDir::Input,
+                width: 1,
+                offset: Vec2::new(0.0, 20.0),
+            }],
+        );
+        let wire_id = graph.add_wire(
+            PinId { node: n0, index: 1 },
+            PinId { node: n1, index: 0 },
+            1,
+            Vec::new(),
+        );
 
         let origin = point(px(0.0), px(0.0));
         let vp = Viewport::default();
@@ -3050,10 +2892,48 @@ mod tests {
         );
         assert_eq!(hit_test_node(&graph, Vec2::new(140.0, 120.0)), Some(n0));
         assert_eq!(hit_test_node(&graph, Vec2::new(10.0, 10.0)), None);
+
+        // Wire route starts at (180, 124) -> mid_x=224 -> (224, 180) -> (260, 180)
+        // Clicking near the vertical segment at (224, 152) must hit `wire_id`
+        let on_wire = world_to_screen(Vec2::new(227.0, 152.0), vp, origin);
+        assert_eq!(
+            hit_test_wire(&graph, on_wire, vp, origin, WIRE_HIT_THRESHOLD_PX),
+            Some(wire_id)
+        );
+        let far_off = world_to_screen(Vec2::new(224.0, 300.0), vp, origin);
+        assert_eq!(
+            hit_test_wire(&graph, far_off, vp, origin, WIRE_HIT_THRESHOLD_PX),
+            None
+        );
+
+        // Box selection covering both nodes selects both
+        let boxed = nodes_in_world_rect(&graph, Vec2::new(90.0, 90.0), Vec2::new(340.0, 220.0));
+        assert!(boxed.contains(&n0));
+        assert!(boxed.contains(&n1));
     }
 
     #[::core::prelude::v1::test]
-    fn hover_hud_describes_live_pin_and_node_states() {
+    fn dock_drop_centers_component_and_snaps_to_grid() {
+        let origin = point(px(20.0), px(40.0));
+        let vp = Viewport {
+            pan: Vec2::new(0.0, 0.0),
+            zoom: 1.0,
+        };
+        let drop_pos = drop_world_pos_for_cursor(
+            point(px(260.0), px(200.0)),
+            vp,
+            origin,
+            Vec2::new(80.0, 48.0),
+        );
+        // World cursor = (240, 160), centered top-left = (200, 136), snapped to 16 = (208, 144) or (192, 128)
+        assert_eq!(drop_pos.x % GRID_SIZE, 0.0);
+        assert_eq!(drop_pos.y % GRID_SIZE, 0.0);
+        assert!((drop_pos.x - 200.0).abs() <= GRID_SIZE * 0.5 + 1e-3);
+        assert!((drop_pos.y - 136.0).abs() <= GRID_SIZE * 0.5 + 1e-3);
+    }
+
+    #[::core::prelude::v1::test]
+    fn hover_hud_describes_live_pin_wire_and_node_states() {
         let dir = std::env::temp_dir().join(format!(
             "bitlevel_hover_hud_test_{}",
             std::process::id()
@@ -3070,23 +2950,46 @@ mod tests {
             .expect("input node")
             .id;
 
-        // Hovering INPUT node shows toggle guidance and initial LOW value
-        let node_hud = describe_hover_target(&ctrl, None, Some(in_node)).expect("node readout");
+        let node_hud =
+            describe_hover_target(&ctrl, None, Some(in_node), None).expect("node readout");
         assert_eq!(node_hud.kind_tag, "INPUT");
         assert_eq!(node_hud.value_text, "0");
         assert_eq!(node_hud.state_label, "LOW");
 
-        // Toggling input updates live pin readout to HIGH
+        // Place a NAND via drag-and-drop API and connect a wire from `in_node` to NAND.a
+        let nand = ctrl.place_component_at(
+            SchematicNodeKind::Primitive(CellKind::Nand),
+            Vec2::new(208.0, 112.0),
+        );
+        let wire_id = ctrl
+            .connect_pins(
+                PinId {
+                    node: in_node,
+                    index: 0,
+                },
+                PinId {
+                    node: nand,
+                    index: 0,
+                },
+            )
+            .expect("wire connected");
+
+        // Toggling input updates live pin and wire readouts to HIGH
         ctrl.toggle_input_pin(in_node);
         let pin = PinId {
             node: in_node,
             index: 0,
         };
-        let pin_hud = describe_hover_target(&ctrl, Some(pin), None).expect("pin readout");
+        let pin_hud = describe_hover_target(&ctrl, Some(pin), None, None).expect("pin readout");
         assert_eq!(pin_hud.kind_tag, "OUT");
         assert_eq!(pin_hud.value_text, "1");
         assert_eq!(pin_hud.state_label, "HIGH");
-        assert_eq!(pin_hud.action_hint, "Click to start wire");
+
+        let wire_hud =
+            describe_hover_target(&ctrl, None, None, Some(wire_id)).expect("wire readout");
+        assert_eq!(wire_hud.kind_tag, "WIRE");
+        assert_eq!(wire_hud.value_text, "1");
+        assert_eq!(wire_hud.state_label, "HIGH");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
