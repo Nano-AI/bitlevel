@@ -555,18 +555,20 @@ pub fn render_concept(
             .child(lesson_panel::render_markdown(&spec.lesson_markdown))
     });
 
-    // The mission's story explains what the board's switches and lamps are (e.g. who holds KEY 1).
+    // "The mission": what we're trying to make happen, in plain words, then the story that explains
+    // what the board's switches and lamps are (e.g. who holds KEY 1).
+    let objective = bitlevel_curriculum::mission_objective(&spec.id);
     let situation = app
         .controller
         .active_mission
         .as_ref()
         .map(|m| m.situation.clone())
         .filter(|s| !s.trim().is_empty());
-    let story = situation.map(|text| {
+    let story = (objective.is_some() || situation.is_some()).then(|| {
         div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_1p5()
             .pb_3()
             .border_b_1()
             .border_color(rgb(theme::STEEL_600))
@@ -574,15 +576,27 @@ pub fn render_concept(
                 div()
                     .text_size(px(theme::T13))
                     .text_color(rgb(theme::INK_3))
-                    .child(format!("Mission {} · the situation", spec.id.0)),
+                    .child(format!("Mission {}", spec.id.0)),
             )
-            .child(
-                div()
-                    .text_size(px(theme::T15))
-                    .line_height(px(22.0))
-                    .text_color(rgb(theme::INK_2))
-                    .child(text),
-            )
+            .when_some(objective, |el, text| {
+                el.child(
+                    div()
+                        .text_size(px(17.0))
+                        .line_height(px(24.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::INK))
+                        .child(text),
+                )
+            })
+            .when_some(situation, |el, text| {
+                el.child(
+                    div()
+                        .text_size(px(theme::T15))
+                        .line_height(px(22.0))
+                        .text_color(rgb(theme::INK_2))
+                        .child(text),
+                )
+            })
     });
     let card = div()
         .id("guide-concept-card")

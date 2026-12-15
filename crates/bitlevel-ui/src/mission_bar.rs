@@ -62,8 +62,12 @@ pub(crate) fn soften_caps(raw: &str) -> String {
         .join(" ")
 }
 
-/// `(level id, title, goal sentence)` for the active mission or sandbox preset.
-pub(crate) fn mission_header_copy(app: &BitLevelApp) -> (Option<String>, String, String) {
+/// `(level id, title, goal sentence, technical spec)` for the active mission or sandbox preset.
+/// The goal sentence is the plain-language objective when one exists; the spec is then the
+/// precise technical goal, shown on hover.
+pub(crate) fn mission_header_copy(
+    app: &BitLevelApp,
+) -> (Option<String>, String, String, Option<String>) {
     let mission = app.controller.active_mission.as_ref();
     match app.controller.active_level() {
         Some(level) if app.controller.screen != AppScreen::Sandbox => {
@@ -80,7 +84,10 @@ pub(crate) fn mission_header_copy(app: &BitLevelApp) -> (Option<String>, String,
                         level.subtitle.trim().to_string()
                     }
                 });
-            (Some(level.id.0.clone()), soften_caps(&title), goal)
+            match bitlevel_curriculum::mission_objective(&level.id) {
+                Some(plain) => (Some(level.id.0.clone()), soften_caps(&title), plain.into(), Some(goal)),
+                None => (Some(level.id.0.clone()), soften_caps(&title), goal, None),
+            }
         }
         _ => {
             let title = app
@@ -93,7 +100,7 @@ pub(crate) fn mission_header_copy(app: &BitLevelApp) -> (Option<String>, String,
                 .map(|m| m.goal.clone())
                 .filter(|g| !g.trim().is_empty())
                 .unwrap_or_else(|| "Free bench: build anything.".into());
-            (None, soften_caps(&title), goal)
+            (None, soften_caps(&title), goal, None)
         }
     }
 }
@@ -377,7 +384,7 @@ pub fn render(
     let map_open = app.active_popout == Some(PopoutPanel::Map);
     let has_prev = app.prev_level_id().is_some();
     let has_next = app.next_level_id().is_some();
-    let (level_id, title, goal) = mission_header_copy(app);
+    let (level_id, title, goal, spec) = mission_header_copy(app);
     let payoff_caption = payoff::caption(app);
 
     let (passed, total) = cached_truth_checks(app);
@@ -461,6 +468,12 @@ pub fn render(
 
     // Middle: one goal sentence (or the live payoff caption), up to two lines.
     let goal_el = div()
+        .id("mission-goal")
+        .when_some(spec, |el, spec| {
+            el.tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(format!("Spec: {spec}")).build(window, cx)
+            })
+        })
         .flex_1()
         .min_w_0()
         .pl_2()
