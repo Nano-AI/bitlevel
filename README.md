@@ -1,22 +1,102 @@
 # BitLevel
 
-**BitLevel** is a native desktop learning environment and engineering game built in **Rust** and **GPUI**. It takes learners from foundational Boolean logic gates all the way to synthesizable Verilog RTL, custom CPU architecture, assembly/C compilation, and cycle-accurate ASIC protocol emulation.
+**BitLevel** is a native desktop hardware engineering studio and gamified learning environment built in pure **Rust** and **[GPUI](https://gpui.rs/)**. Inspired by *Turing Complete* and programmable ASIC protocol-emulation challenges (such as Tiny Tapeout / IHP 130nm 32K-cell tapeouts), BitLevel guides learners continuously from a single NAND gate to synthesizable Verilog RTL, a custom 16-bit RISC CPU, an assembler and Tiny-C compiler, and a cycle-exact ASIC protocol emulator — with **zero external EDA binaries required**.
 
-## Learning Progression
+---
 
-1. **Combinational Logic** — Build gates, multiplexers, decoders, adders, and ALUs from NAND primitives while optimizing gate count and propagation delay.
-2. **Sequential Logic & Timing** — Design latches, flip-flops, registers, counters, and finite state machines with live timing diagrams.
-3. **Verilog RTL Bridge** — Transition between visual schematics and synthesizable Verilog modules, backed by waveform inspection and automated testbenches.
-4. **CPU Architecture & Custom ISA** — Assemble a complete programmable processor with datapath, control unit, register file, memory, and pipelining concepts.
-5. **Assembly & High-Level Abstraction** — Write programs using a built-in assembler and a tiny C-subset compiler targeting your custom ISA.
-6. **ASIC Protocol Emulator** — Build a pin-timing programmable core capable of bit-banging and emulating real hardware protocols (UART, SPI, I2C, and stretch protocols) under realistic area and timing budgets.
+## Key Features
 
-## Stack
+- **86-Level, 6-Tier Engineering Campaign**
+  - **62 Core Spine levels** + **18 Side-Quests & Stretch Bosses** + **6 Fast-Track Placement Trials** (`T1-SKIP`–`T6-SKIP`) so experienced engineers can test out of foundational tiers while beginners get full scaffolding.
+  - **4-Tier Progressive Hint System** (*Concept Primer* → *Socratic Prompt* → *Blueprint Skeleton* → *Worked Solution* + one-click *Apply Reference Solution*) — never leaves learners stuck.
+  - **25 Verified Reference Library ICs** (from `NOT` and `ALU8` to `FIFO_8x8`, `BL16_CPU`, `BITPIO_CORE`, and `PROTOCOL_ASIC_TOP`), plus **3 Sandbox Labs** (*Logic & RTL*, *BL-16 Computer*, *Tiny Tapeout ASIC*) and a *Free Explore (Unlock All)* toggle.
+  - **Medals, XP & Crash-Safe Persistence**: Bronze, Silver, Gold, and Silicon efficiency medals scored on gate count, critical-path delay, cycles, and standard-cell budget, saved atomically to local storage.
 
-- **Language:** Rust
-- **UI Framework:** [GPUI](https://gpui.rs/)
-- **Workflow:** Interactive schematic canvas, live waveform viewer, embedded code editor, and seamless external editor sync.
+- **Interactive 2D GPU Schematic Canvas & Live Verilog Mirror**
+  - Hardware-accelerated GPUI vector canvas with zoom-scaled dot grid, tactile clickable `INPUT` switches, glowing `OUTPUT`/`PROBE` LEDs, DIP-styled gates/ICs, orthogonal Manhattan wire routing, and live **4-state signal glow** (`0` slate, `1` emerald, `X` amber, `Z` violet, multi-bit cyan buses).
+  - Package custom circuits into immutable versioned ICs (`IC@v1`, `IC@v2`), undo/redo edits, and inspect a live **Schematic ↔ Verilog RTL Mirror** side by side.
 
-## Status
+- **Built-In Tree-Sitter Code Editor & Seamless External Editor Sync**
+  - Syntax-highlighted embedded editor powered by `gpui-kit` and Tree-sitter for **Verilog RTL (`.v`)**, **BL-16 Assembly (`.asm`)**, **BitPIO Assembly (`.pio`)**, and **Tiny-C (`.c`)**.
+  - **3-Pane Transparent Compiler View**: edit Tiny-C and watch live Three-Address IR and PC-annotated BL-16 Assembly update side by side with source-line mapping.
+  - **One-Click "Open in Zed"** (also supports VS Code and `$EDITOR`): mirrors active level source files to disk and hot-reloads + recompiles immediately on save via `notify` with hash-based echo suppression.
 
-Initial repository setup complete. Workspace crates and simulation/UI architecture are under active development.
+- **Self-Contained Verilog Synthesizer, Hardware Linter, STA/CDC & Mutation Testing**
+  - Built-in Rust Verilog-2005 / SystemVerilog-subset lexer, parser, linter, and gate-level synthesizer (`assign`, `always_comb`, `always_ff`, `if`/`case`, `for` loops, parameterized submodules, tri-state buses, adders, comparators, barrel shifters).
+  - Real hardware diagnostics for inferred latches, blocking/non-blocking hazards, width mismatches, multi-driver contention, static timing setup/hold analysis, and 2-FF clock-domain crossing checks.
+  - Automated fault-injection mutation testing scores testbench thoroughness against stuck-at-0, stuck-at-1, inverted-gate, and swapped-branch mutants.
+
+- **Multi-Channel Logic Analyzer & Wire-Level Protocol Decoders**
+  - Interactive oscilloscope with 1-bit square waves, multi-bit hex/bin/ASCII bus bands, time-travel cycle scrubbing (`seek_cycle`), and **IEEE VCD export**.
+  - Decodes live wire waveforms for **UART**, **SPI (Modes 0–3)**, **I2C (open-drain + clock stretching)**, **PS/2**, **JTAG**, **CAN**, **PWM**, **WS2812B**, and **Mystery Manchester** protocols directly in the waveform overlay.
+
+- **Tiny Tapeout IHP 130nm Silicon Floorplan & Tapeout Exporter**
+  - Live **8×4 (32-tile, 32,000 standard-cell)** die floorplan visualizer with `ui_in`/`uo_out`/`uio` bond pads and area-budget gauge.
+  - Deterministic structural `NetlistHash` enforces the single-netlist multi-firmware ASIC rule: one fixed RTL hardware image running UART, SPI, I2C, and Mystery protocols via firmware swap on the 9-instruction cycle-exact **BitPIO** core.
+  - One-click **Export Tiny Tapeout Bundle** writes `tt_um_bitlevel_asic.v`, a ready-to-run `test.py` cocotb testbench, and `info.yaml`.
+
+---
+
+## 6-Tier Learning Progression
+
+| Tier | Focus | Core Topics & Capstone |
+| :--- | :--- | :--- |
+| **Tier 1** | **Combinational Logic** | NAND primitives, basic gates, Boolean minimization & K-maps, MUX/decoders, adders, shifters, 8-bit ALU |
+| **Tier 2** | **Sequential Logic & Timing** | SR/D latches, D flip-flops, registers, counters, register file, setup/hold timing, Moore/Mealy FSMs, 2-FF CDC sync, synchronous FIFO |
+| **Tier 3** | **Verilog RTL Bridge** | Schematic ↔ Verilog mirror, structural & behavioral RTL, latch/hazard linting, parameterized modules, mutation-scored testbenches, 16-bit RTL datapath |
+| **Tier 4** | **CPU Architecture (`BL-16`)** | Phased 16-bit RISC datapath assembly, custom ISA opcode slots, single-cycle vs. 3-stage pipelined execution (forwarding, stalls, branch flush), cache concepts |
+| **Tier 5** | **Assembly & Tiny-C** | Two-pass BL-16 assembler, stack frames & recursion, MMIO & interrupts, Tiny-C → IR → ASM transparent compiler |
+| **Tier 6** | **ASIC Protocol Emulator** | 9-instruction cycle-exact `BitPIO` core (`.side()`, `[delay]`, OSR/ISR, TX/RX FIFOs, open-drain `pindirs`), single-netlist UART/SPI/I2C/Mystery verification, stretch bosses (PS/2, JTAG, CAN, USB-LS, 10M Ethernet), 32K-cell Tiny Tapeout export |
+
+---
+
+## Workspace Architecture
+
+BitLevel is organized as a 6-crate Rust 2024 workspace separating pure simulation/compiler crates from the native GPUI desktop application:
+
+| Crate | Purpose | Key Responsibilities |
+| :--- | :--- | :--- |
+| `crates/bitlevel-core` | Shared IR & Domain Model | 4-state `LogicBit`/`LogicVec`, canonical `Netlist` IR, deterministic `NetlistHash`, `SchematicGraph` & versioned `IC@vN`, `CellMetrics` (32K-cell budget), unified `Diagnostic`, `Bl16`/`BitPio` ISA encodings, `WaveformTrace` + VCD export, `Level`/`PlayerProgress` types |
+| `crates/bitlevel-sim` | Simulation & Protocol Engine | Compiled levelized 4-state `SimEngine` with O(1) time-travel snapshots, schematic DRC compiler, STA setup/hold & CDC analyzer, `Bl16Cpu` (single-cycle + 3-stage pipelined), cycle-exact `BitPioMachine`, wire-level protocol decoders & fixtures, unified verification harness |
+| `crates/bitlevel-hdl` | Verilog Frontend & Synthesizer | Self-contained Verilog-2005/SV-subset lexer, parser, hardware linter, gate-level synthesizer, bidirectional `Schematic`/`Netlist` → Verilog emitter, mutation fault injector, Tiny Tapeout bundle exporter |
+| `crates/bitlevel-asm` | Assembler & Tiny-C Compiler | Two-pass BL-16 RISC assembler/disassembler with custom ISA remapping, BitPIO timing ISA assembler + reference protocol firmware, transparent Tiny-C → Three-Address IR → BL-16 compiler with line-span maps |
+| `crates/bitlevel-curriculum` | Campaign & Progress Store | 86-level declarative 6-tier campaign catalog, 4-tier progressive hints, 25 Reference Library ICs, Fast-Track placement trials, 3 sandbox presets, crash-safe atomic JSON `ProgressStore` |
+| `crates/bitlevel-ui` | Native GPUI Desktop App | `bitlevel` binary built on `gpui-kit`, Tree-sitter syntax registry, `GameController`, `ExternalEditorBridge` (Zed/VS Code/`$EDITOR` hot-reload), Tech-Tree, Guided Lesson Drawer, 2D Schematic Canvas, Waveform Oscilloscope, Code Editor, CPU/PIO/Netlist Inspector, and ASIC Floorplan |
+
+---
+
+## Building, Testing & Running
+
+### Prerequisites
+
+- **Rust toolchain** (Edition 2024; verified on `rustc 1.98+`)
+- **macOS**: Xcode Command Line Tools with Metal toolchain (`xcrun metal`) for GPUI rendering
+- *(Optional)* **Zed** or **VS Code** installed for one-click external-editor live sync
+
+### Run the Full Test Suite
+
+```bash
+cargo test --workspace
+```
+
+### Launch BitLevel
+
+```bash
+# Development build (optimized GPUI & simulation crates for responsive interaction)
+cargo run -p bitlevel-ui
+
+# Full release build
+cargo run --release -p bitlevel-ui
+```
+
+### Lint Check
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+---
+
+## License
+
+Dual-licensed under **Apache-2.0** or **MIT** at your option.
