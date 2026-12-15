@@ -1,14 +1,17 @@
-//! Single-Tier Campaign Map Pop-Out (`Esc` or backdrop click to close).
+//! Campaign map pop-out (`Esc` or backdrop click closes).
 //!
-//! Draws one tier at a time on a solder-mask PCB grid with copper/phosphor prerequisite traces,
-//! chamfered mission patches showing ID and codename, a rectangular `V` replay tag on cleared
-//! Tier 1 missions, a `VERILOG STUDIO` header tile, and a single-line footer preview bar.
+//! One tier at a time, drawn as a game progression path: the core missions snake across two
+//! rows as medallions (done = medal disc + check, current = amber ring, available = bright,
+//! locked = dim + lock), the cleared path is lit green, the next mission carries a "Next" tag,
+//! and optional side missions sit small in a lane under the mission that opens them.
+//! Click a medallion to preview it in the footer; double-click or `Start` to play it.
 
 use crate::app::BitLevelApp;
 use crate::materials::{self, Elevation, PlateKind};
 use crate::theme;
 use bitlevel_core::{LevelId, LevelTrack, Medal, PlayMode, TierId};
 use bitlevel_curriculum::{mission_for, LevelSpec};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,16 +19,28 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-const NODE_W: f32 = 96.0;
-const NODE_H: f32 = 52.0;
-const PATCH_CHAMFER: f32 = 7.0;
+/// System UI sans for map labels (DESIGN.md: body text in the default UI sans).
+const UI_FONT: &str = ".SystemUIFont";
+/// Core mission medallion radius.
+const CORE_R: f32 = 15.0;
+/// Optional (side / skip-test) medallion radius.
+const SIDE_R: f32 = 10.0;
+/// Widest a mission name may run on one line before it wraps to two.
+const LABEL_MAX_W: f32 = 124.0;
+/// Horizontal hit half-width around a medallion (covers its label).
+const HIT_HALF_W: f32 = 62.0;
+/// Minimum spacing between optional-lane medallions.
+const SIDE_GAP: f32 = 140.0;
+const MARGIN_X: f32 = 76.0;
 
 // ---------------------------------------------------------------------------
-// Transient Per-Window Map State
+// Transient per-window map state
 // ---------------------------------------------------------------------------
 
 struct MapUiState {
     hovered_level: Option<LevelId>,
+    selected_level: Option<LevelId>,
+    menu_open: bool,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -33,26 +48,28 @@ impl Default for MapUiState {
     fn default() -> Self {
         Self {
             hovered_level: None,
+            selected_level: None,
+            menu_open: false,
             canvas_bounds: Rc::new(Cell::new(Bounds::new(
                 point(px(0.0), px(0.0)),
-                size(px(960.0), px(460.0)),
+                size(px(1000.0), px(460.0)),
             ))),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Pure Deterministic Single-Tier Constellation Layout (Unit Tested)
+// Pure deterministic single-tier layout (unit tested)
 // ---------------------------------------------------------------------------
 
-/// Positioned mission patch inside the single-tier campaign graph (canvas-local coordinates).
+/// Positioned mission medallion inside the single-tier map (canvas-local coordinates).
 #[derive(Debug, Clone)]
 pub(crate) struct ConstellationNode {
     pub id: LevelId,
-    pub codename: String,
-    pub short_codename: String,
-    pub title: String,
-    pub subtitle: String,
+    /// Player-facing mission name in title case ("Cargo Hatch").
+    pub name: String,
+    /// One-line goal for the footer.
+    pub summary: String,
     pub track: LevelTrack,
     pub xp_reward: u32,
     pub prerequisites: Vec<LevelId>,
@@ -61,14 +78,30 @@ pub(crate) struct ConstellationNode {
     pub cleared: bool,
     pub verilog_replay: bool,
     pub is_active: bool,
-    pub medal_colors: Vec<u32>,
+    /// First unlocked, uncleared core mission in this tier: the one the map points at.
+    pub is_next: bool,
+    pub best_medal: Option<Medal>,
 }
 
-/// Deterministic, non-overlapping constellation layout for one campaign tier inside `(width, height)`.
+impl ConstellationNode {
+    fn is_optional(&self) -> bool {
+        self.track != LevelTrack::CoreSpine
+    }
+
+    fn radius(&self) -> f32 {
+        if self.is_optional() {
+            SIDE_R
+        } else {
+            CORE_R
+        }
+    }
+}
+
+/// Deterministic, non-overlapping layout for one campaign tier inside `(width, height)`.
 ///
-/// - `CoreSpine` levels flow across two serpentine horizontal PCB rows (`y = 27%` and `56%`)
-/// - `SideQuest` / `StretchBoss` levels branch along a bottom lane (`y = 84%`)
-/// - `PlacementTrial` (`SKIP`) anchors at top-right (`x = 90%, y = 14%`)
+/// - `CoreSpine` missions snake across two rows (left→right at 22%, right→left at 54%).
+/// - `SideQuest` / `StretchBoss` / `PlacementTrial` sit in an optional lane at 84%, each under
+///   the mission that opens it (skip tests at the far right), spread so labels never collide.
 pub(crate) fn layout_tier_constellation(
     tier_levels: &[&LevelSpec],
     width: f32,
@@ -76,170 +109,145 @@ pub(crate) fn layout_tier_constellation(
     is_unlocked: impl Fn(&LevelId) -> bool,
     is_cleared: impl Fn(&LevelId) -> bool,
     active_id: &LevelId,
-    medals_for: impl Fn(&LevelId) -> Vec<u32>,
+    best_medal_for: impl Fn(&LevelId) -> Option<Medal>,
 ) -> Vec<ConstellationNode> {
-    let w = width.max(420.0);
-    let h = height.max(300.0);
+    let w = width.max(480.0);
+    let h = height.max(320.0);
 
-    let mut core: Vec<&LevelSpec> = Vec::new();
-    let mut bonus: Vec<&LevelSpec> = Vec::new();
-    let mut trials: Vec<&LevelSpec> = Vec::new();
+    let (core, optional): (Vec<&LevelSpec>, Vec<&LevelSpec>) = tier_levels
+        .iter()
+        .copied()
+        .partition(|l| l.track == LevelTrack::CoreSpine);
 
-    for &lvl in tier_levels {
-        match lvl.track {
-            LevelTrack::CoreSpine => core.push(lvl),
-            LevelTrack::SideQuest | LevelTrack::StretchBoss => bonus.push(lvl),
-            LevelTrack::PlacementTrial => trials.push(lvl),
-        }
-    }
-
-    let mut out = Vec::with_capacity(tier_levels.len());
-    let margin_x = 76.0_f32.min(w * 0.10);
-    let usable_w = (w - margin_x * 2.0).max(200.0);
+    let mut out: Vec<ConstellationNode> = Vec::with_capacity(tier_levels.len());
+    let usable_w = (w - MARGIN_X * 2.0).max(200.0);
 
     let split = core.len().div_ceil(2).max(1);
-    let top_row = &core[..split.min(core.len())];
-    let bot_row = if core.len() > split {
-        &core[split..]
-    } else {
-        &[]
+    let (top_row, bot_row) = core.split_at(split.min(core.len()));
+
+    let top_y = match (bot_row.is_empty(), optional.is_empty()) {
+        (true, true) => h * 0.40,
+        (true, false) => h * 0.30,
+        (false, true) => h * 0.28,
+        (false, false) => h * 0.22,
+    };
+    let bot_y = if optional.is_empty() { h * 0.64 } else { h * 0.54 };
+    // Both rows share one column grid so the serpentine turn lines up vertically.
+    let cols = top_row.len().max(bot_row.len()).max(1);
+    let col_x = |i: usize| {
+        if cols <= 1 {
+            w * 0.5
+        } else {
+            MARGIN_X + usable_w * (i as f32 / (cols - 1) as f32)
+        }
     };
 
-    let top_y = if bot_row.is_empty() {
-        h * 0.42
-    } else if bonus.is_empty() {
-        h * 0.34
-    } else {
-        h * 0.27
+    let mk = |lvl: &LevelSpec, center: (f32, f32)| {
+        let cleared = is_cleared(&lvl.id);
+        let brief = mission_for(&lvl.id);
+        ConstellationNode {
+            id: lvl.id.clone(),
+            name: title_case(
+                &brief
+                    .as_ref()
+                    .map(|m| m.codename.clone())
+                    .unwrap_or_else(|| lvl.title.clone()),
+            ),
+            summary: brief
+                .map(|m| m.goal)
+                .unwrap_or_else(|| lvl.summary.clone()),
+            track: lvl.track,
+            xp_reward: lvl.xp_reward,
+            prerequisites: lvl.prerequisites.clone(),
+            center,
+            unlocked: is_unlocked(&lvl.id),
+            cleared,
+            verilog_replay: lvl.tier == TierId::Tier1Logic && cleared,
+            is_active: lvl.id == *active_id,
+            is_next: false,
+            best_medal: if cleared { best_medal_for(&lvl.id) } else { None },
+        }
     };
-    let bot_y = if bonus.is_empty() {
-        h * 0.68
-    } else {
-        h * 0.56
-    };
-
-    let top_right_pad = if trials.is_empty() { 0.0 } else { 118.0 };
-    let top_span = (usable_w - top_right_pad).max(180.0);
 
     for (i, lvl) in top_row.iter().enumerate() {
-        let t = if top_row.len() <= 1 {
-            0.5
-        } else {
-            i as f32 / (top_row.len() - 1) as f32
-        };
-        let cx = margin_x + t * top_span;
-        out.push(make_node(
-            lvl,
-            (cx, top_y),
-            &is_unlocked,
-            &is_cleared,
-            active_id,
-            &medals_for,
-        ));
+        out.push(mk(lvl, (col_x(i), top_y)));
     }
-
     for (i, lvl) in bot_row.iter().enumerate() {
-        let t = if bot_row.len() <= 1 {
-            0.5
-        } else {
-            1.0 - (i as f32 / (bot_row.len() - 1) as f32)
-        };
-        let cx = margin_x + t * usable_w;
-        out.push(make_node(
-            lvl,
-            (cx, bot_y),
-            &is_unlocked,
-            &is_cleared,
-            active_id,
-            &medals_for,
-        ));
+        out.push(mk(lvl, (col_x(cols - 1 - i), bot_y)));
     }
 
-    if !bonus.is_empty() {
-        let bonus_y = h * 0.84;
-        let bonus_margin = (margin_x + 48.0).min(w * 0.16);
-        let bonus_span = (w - bonus_margin * 2.0).max(160.0);
-        for (i, lvl) in bonus.iter().enumerate() {
-            let t = if bonus.len() <= 1 {
-                0.5
-            } else {
-                i as f32 / (bonus.len() - 1) as f32
-            };
-            let cx = bonus_margin + t * bonus_span;
-            out.push(make_node(
-                lvl,
-                (cx, bonus_y),
-                &is_unlocked,
-                &is_cleared,
-                active_id,
-                &medals_for,
-            ));
+    if let Some(next) = out.iter_mut().find(|n| n.unlocked && !n.cleared) {
+        next.is_next = true;
+    }
+
+    // Optional lane: under the opening mission, skip tests at the far right.
+    if !optional.is_empty() {
+        let lane_y = h * 0.84;
+        let right = w - MARGIN_X;
+        let mut wanted: Vec<(f32, &LevelSpec)> = optional
+            .iter()
+            .map(|lvl| {
+                let xs: Vec<f32> = lvl
+                    .prerequisites
+                    .iter()
+                    .filter_map(|p| out.iter().find(|n| n.id == *p).map(|n| n.center.0))
+                    .collect();
+                let x = if lvl.track == LevelTrack::PlacementTrial || xs.is_empty() {
+                    right
+                } else {
+                    xs.iter().sum::<f32>() / xs.len() as f32
+                };
+                (x, *lvl)
+            })
+            .collect();
+        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut xs: Vec<f32> = Vec::with_capacity(wanted.len());
+        for (x, _) in &wanted {
+            let min_x = xs.last().map_or(MARGIN_X, |prev| prev + SIDE_GAP);
+            xs.push(x.max(min_x));
         }
-    }
-
-    for (i, lvl) in trials.iter().enumerate() {
-        let cx = (w - margin_x * 0.85).max(margin_x + 80.0);
-        let cy = (h * 0.14 + (i as f32) * 62.0).min(h - 40.0);
-        out.push(make_node(
-            lvl,
-            (cx, cy),
-            &is_unlocked,
-            &is_cleared,
-            active_id,
-            &medals_for,
-        ));
+        if let Some(&last) = xs.last()
+            && last > right
+        {
+            let shift = last - right;
+            for x in &mut xs {
+                *x -= shift;
+            }
+        }
+        for ((_, lvl), x) in wanted.into_iter().zip(xs) {
+            out.push(mk(lvl, (x, lane_y)));
+        }
     }
 
     out
 }
 
-fn make_node(
-    lvl: &LevelSpec,
-    center: (f32, f32),
-    is_unlocked: &impl Fn(&LevelId) -> bool,
-    is_cleared: &impl Fn(&LevelId) -> bool,
-    active_id: &LevelId,
-    medals_for: &impl Fn(&LevelId) -> Vec<u32>,
-) -> ConstellationNode {
-    let cleared = is_cleared(&lvl.id);
-    let codename = mission_for(&lvl.id)
-        .map(|m| m.codename)
-        .unwrap_or_else(|| lvl.title.to_uppercase());
-    let short_codename = compact_node_label(&codename);
-
-    ConstellationNode {
-        id: lvl.id.clone(),
-        codename,
-        short_codename,
-        title: lvl.title.clone(),
-        subtitle: lvl.subtitle.clone(),
-        track: lvl.track,
-        xp_reward: lvl.xp_reward,
-        prerequisites: lvl.prerequisites.clone(),
-        center,
-        unlocked: is_unlocked(&lvl.id),
-        cleared,
-        verilog_replay: lvl.tier == TierId::Tier1Logic && cleared,
-        is_active: lvl.id == *active_id,
-        medal_colors: medals_for(&lvl.id),
-    }
-}
-
-fn compact_node_label(raw: &str) -> String {
-    let trimmed = raw
-        .split('(')
-        .next()
-        .unwrap_or(raw)
-        .split(':')
-        .next()
-        .unwrap_or(raw)
-        .trim();
-    if trimmed.chars().count() <= 14 {
-        trimmed.to_string()
-    } else {
-        let short: String = trimmed.chars().take(13).collect();
-        format!("{}…", short.trim_end())
-    }
+/// "DOCKING LATCH" → "Docking Latch", keeping hardware acronyms ("UART", "BitPIO") intact.
+fn title_case(raw: &str) -> String {
+    const ACRONYMS: &[&str] = &[
+        "ALU", "ASIC", "CAN", "CPU", "CRC", "DSP", "FIFO", "GPIO", "I2C", "IRQ", "JTAG", "LED",
+        "MMIO", "PHY", "PS2", "PWM", "RAM", "ROM", "SPI", "SRAM", "UART", "USB", "VGA",
+    ];
+    raw.split_whitespace()
+        .map(|word| {
+            if word.eq_ignore_ascii_case("BITPIO") {
+                "BitPIO".to_string()
+            } else if ACRONYMS.iter().any(|a| a.eq_ignore_ascii_case(word))
+                || word.chars().any(|c| c.is_ascii_digit())
+            {
+                word.to_ascii_uppercase()
+            } else {
+                let lower = word.to_lowercase();
+                let mut chars = lower.chars();
+                chars
+                    .next()
+                    .map(|first| first.to_uppercase().chain(chars).collect())
+                    .unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn hit_test_constellation_node(
@@ -247,71 +255,104 @@ fn hit_test_constellation_node(
     local_x: f32,
     local_y: f32,
 ) -> Option<LevelId> {
-    let half_w = NODE_W * 0.5 + 4.0;
-    let half_h = NODE_H * 0.5 + 4.0;
-    for node in nodes.iter().rev() {
-        if (local_x - node.center.0).abs() <= half_w && (local_y - node.center.1).abs() <= half_h {
-            return Some(node.id.clone());
-        }
-    }
-    None
+    nodes
+        .iter()
+        .rev()
+        .find(|n| {
+            let r = n.radius();
+            (local_x - n.center.0).abs() <= HIT_HALF_W
+                && local_y >= n.center.1 - r - 4.0
+                && local_y <= n.center.1 + r + 40.0
+        })
+        .map(|n| n.id.clone())
 }
 
 // ---------------------------------------------------------------------------
-// Chamfered Polygon Helper & Constellation Painting
+// Painting
 // ---------------------------------------------------------------------------
-
-fn chamfer_polygon(bounds: Bounds<Pixels>, chamfer: f32) -> [Point<Pixels>; 8] {
-    let x0 = bounds.origin.x.as_f32();
-    let y0 = bounds.origin.y.as_f32();
-    let x1 = x0 + bounds.size.width.as_f32();
-    let y1 = y0 + bounds.size.height.as_f32();
-    let c = chamfer
-        .min((x1 - x0) * 0.35)
-        .min((y1 - y0) * 0.35)
-        .max(0.0);
-
-    [
-        point(px(x0 + c), px(y0)),
-        point(px(x1 - c), px(y0)),
-        point(px(x1), px(y0 + c)),
-        point(px(x1), px(y1 - c)),
-        point(px(x1 - c), px(y1)),
-        point(px(x0 + c), px(y1)),
-        point(px(x0), px(y1 - c)),
-        point(px(x0), px(y0 + c)),
-    ]
-}
-
-fn paint_chamfer_patch(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    chamfer: f32,
-    fill_color: Rgba,
-    border_width: f32,
-    border_color: Rgba,
-) {
-    let poly = chamfer_polygon(bounds, chamfer);
-
-    let mut fill_pb = PathBuilder::fill();
-    fill_pb.add_polygon(&poly, true);
-    if let Ok(path) = fill_pb.build() {
-        window.paint_path(path, fill_color);
-    }
-
-    if border_width > 0.0 {
-        let mut stroke_pb = PathBuilder::stroke(px(border_width));
-        stroke_pb.add_polygon(&poly, true);
-        if let Ok(path) = stroke_pb.build() {
-            window.paint_path(path, border_color);
-        }
-    }
-}
 
 struct MapPaintSnapshot {
     nodes: Vec<ConstellationNode>,
     hovered: Option<LevelId>,
-    tier_accent_hex: u32,
+    selected: Option<LevelId>,
+}
+
+fn circle(window: &mut Window, c: Point<Pixels>, r: f32, bg: Rgba, border_w: f32, border: Rgba) {
+    window.paint_quad(quad(
+        Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(r * 2.0), px(r * 2.0))),
+        px(r),
+        bg,
+        px(border_w),
+        border,
+        BorderStyle::Solid,
+    ));
+}
+
+fn paint_path(window: &mut Window, pb: PathBuilder, color: Rgba) {
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn glyph_check(window: &mut Window, x: f32, y: f32, color: Rgba) {
+    let mut pb = PathBuilder::stroke(px(2.2));
+    pb.move_to(point(px(x - 5.0), px(y + 0.2)));
+    pb.line_to(point(px(x - 1.6), px(y + 3.6)));
+    pb.line_to(point(px(x + 5.0), px(y - 3.6)));
+    paint_path(window, pb, color);
+}
+
+fn glyph_lock(window: &mut Window, x: f32, y: f32, color: Rgba) {
+    window.paint_quad(quad(
+        Bounds::new(point(px(x - 4.5), px(y - 1.0)), size(px(9.0), px(7.0))),
+        px(1.5),
+        color,
+        px(0.0),
+        transparent_black(),
+        BorderStyle::Solid,
+    ));
+    let mut pb = PathBuilder::stroke(px(1.5));
+    pb.move_to(point(px(x - 2.8), px(y - 0.5)));
+    pb.line_to(point(px(x - 2.8), px(y - 3.0)));
+    pb.curve_to(point(px(x + 2.8), px(y - 3.0)), point(px(x), px(y - 7.0)));
+    pb.line_to(point(px(x + 2.8), px(y - 0.5)));
+    paint_path(window, pb, color);
+}
+
+fn glyph_play(window: &mut Window, x: f32, y: f32, s: f32, color: Rgba) {
+    let mut pb = PathBuilder::fill();
+    pb.add_polygon(
+        &[
+            point(px(x - s * 0.55), px(y - s * 0.75)),
+            point(px(x + s * 0.85), px(y)),
+            point(px(x - s * 0.55), px(y + s * 0.75)),
+        ],
+        true,
+    );
+    paint_path(window, pb, color);
+}
+
+fn glyph_skip(window: &mut Window, x: f32, y: f32, color: Rgba) {
+    glyph_play(window, x - 2.6, y, 4.0, color);
+    glyph_play(window, x + 2.6, y, 4.0, color);
+}
+
+fn medal_hex(medal: Medal) -> u32 {
+    match medal {
+        Medal::Cleared => theme::MEDAL_BRONZE,
+        Medal::EfficiencyStar => theme::MEDAL_SILVER,
+        Medal::SpeedStar => theme::MEDAL_GOLD,
+        Medal::ArchitectCrown => theme::MEDAL_SILICON,
+    }
+}
+
+fn medal_name(medal: Medal) -> &'static str {
+    match medal {
+        Medal::Cleared => "Bronze",
+        Medal::EfficiencyStar => "Silver",
+        Medal::SpeedStar => "Gold",
+        Medal::ArchitectCrown => "Crown",
+    }
 }
 
 fn paint_constellation(
@@ -320,387 +361,204 @@ fn paint_constellation(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let origin = bounds.origin;
-    let ox = origin.x.as_f32();
-    let oy = origin.y.as_f32();
+    let ox = bounds.origin.x.as_f32();
+    let oy = bounds.origin.y.as_f32();
     let bw = bounds.size.width.as_f32();
     let bh = bounds.size.height.as_f32();
+    let at = |n: &ConstellationNode| point(px(ox + n.center.0), px(oy + n.center.1));
 
-    // 1. Solder-mask PCB backdrop
     window.paint_quad(fill(bounds, rgb(theme::MASK_DEEP)));
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        // Hairline solder-mask grid (no dots)
-        let step = 28.0_f32;
-        let cols = (bw / step).ceil() as i32;
-        let rows = (bh / step).ceil() as i32;
-        for gx in 1..cols {
-            let x = ox + gx as f32 * step;
-            let is_major = gx % 4 == 0;
-            let col = if is_major {
-                rgb(theme::MASK_HAIR_MAJOR)
-            } else {
-                rgb(theme::MASK_HAIR)
-            };
+        // Quiet major grid only: board texture without noise.
+        let step = 112.0_f32;
+        for gx in 1..(bw / step).ceil() as i32 {
             window.paint_quad(fill(
-                Bounds::new(point(px(x), px(oy)), size(px(1.0), px(bh))),
-                col,
+                Bounds::new(point(px(ox + gx as f32 * step), px(oy)), size(px(1.0), px(bh))),
+                rgb(theme::MASK_HAIR),
             ));
         }
-        for gy in 1..rows {
-            let y = oy + gy as f32 * step;
-            let is_major = gy % 4 == 0;
-            let col = if is_major {
-                rgb(theme::MASK_HAIR_MAJOR)
-            } else {
-                rgb(theme::MASK_HAIR)
-            };
+        for gy in 1..(bh / step).ceil() as i32 {
             window.paint_quad(fill(
-                Bounds::new(point(px(ox), px(y)), size(px(bw), px(1.0))),
-                col,
+                Bounds::new(point(px(ox), px(oy + gy as f32 * step)), size(px(bw), px(1.0))),
+                rgb(theme::MASK_HAIR),
             ));
         }
 
-        // Index nodes by LevelId for prerequisite copper traces
-        let node_map: HashMap<&str, &ConstellationNode> = snap
-            .nodes
-            .iter()
-            .map(|n| (n.id.0.as_str(), n))
-            .collect();
+        let by_id: HashMap<&str, &ConstellationNode> =
+            snap.nodes.iter().map(|n| (n.id.0.as_str(), n)).collect();
 
-        // 2. Smooth cubic-Bezier PCB traces connecting prerequisites -> dependents
-        for node in &snap.nodes {
-            let p1 = point(px(ox + node.center.0), px(oy + node.center.1));
-
-            for prereq in &node.prerequisites {
-                let Some(src) = node_map.get(prereq.0.as_str()) else {
-                    continue;
-                };
-                let p0 = point(px(ox + src.center.0), px(oy + src.center.1));
-                let dx = p1.x.as_f32() - p0.x.as_f32();
-                let dy = p1.y.as_f32() - p0.y.as_f32();
-
-                let (c1, c2) = if dy.abs() < 16.0 {
-                    (
-                        point(px(p0.x.as_f32() + dx * 0.5), p0.y),
-                        point(px(p1.x.as_f32() - dx * 0.5), p1.y),
-                    )
-                } else if dx.abs() < 32.0 {
-                    (
-                        point(p0.x, px(p0.y.as_f32() + dy * 0.5)),
-                        point(p1.x, px(p1.y.as_f32() - dy * 0.5)),
-                    )
-                } else {
-                    (
-                        point(px(p0.x.as_f32() + dx * 0.55), p0.y),
-                        point(px(p1.x.as_f32() - dx * 0.15), px(p0.y.as_f32() + dy * 0.65)),
-                    )
-                };
-
-                let is_lit_emerald = src.cleared && node.cleared;
-                let is_frontier = src.cleared && node.unlocked && !node.cleared;
-                let trace_col = if is_lit_emerald {
-                    theme::SIG_ONE
-                } else if is_frontier {
-                    theme::AMBER
-                } else {
-                    theme::COPPER_DIM
-                };
-                let stroke_w = if is_lit_emerald || is_frontier {
-                    2.4
-                } else {
-                    1.6
-                };
-
-                if is_lit_emerald || is_frontier {
-                    let mut glow = PathBuilder::stroke(px(stroke_w + 4.0));
-                    glow.move_to(p0);
-                    glow.cubic_bezier_to(p1, c1, c2);
-                    if let Ok(path) = glow.build() {
-                        window.paint_path(path, theme::rgba_hex(trace_col, 0.22));
-                    }
-                }
-
-                let mut pb = PathBuilder::stroke(px(stroke_w));
-                if node.track == LevelTrack::SideQuest || node.track == LevelTrack::StretchBoss {
-                    pb = pb.dash_array(&[px(5.0), px(4.0)]);
-                }
-                pb.move_to(p0);
-                pb.cubic_bezier_to(p1, c1, c2);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, rgb(trace_col));
-                }
-            }
-        }
-
-        // Dashed bypass arc from top-right Fast-Track node to first core node
-        if let Some(trial) = snap
-            .nodes
-            .iter()
-            .find(|n| n.track == LevelTrack::PlacementTrial)
-            && let Some(first_core) = snap.nodes.iter().find(|n| n.track == LevelTrack::CoreSpine)
-        {
-            let p0 = point(
-                px(ox + first_core.center.0),
-                px(oy + first_core.center.1 - NODE_H * 0.5),
-            );
-            let p1 = point(
-                px(ox + trial.center.0 - NODE_W * 0.5),
-                px(oy + trial.center.1),
-            );
-            let mid_x = (p0.x.as_f32() + p1.x.as_f32()) * 0.5;
-            let mut pb = PathBuilder::stroke(px(1.5)).dash_array(&[px(5.0), px(5.0)]);
-            pb.move_to(p0);
-            pb.cubic_bezier_to(p1, point(px(mid_x), px(oy + 22.0)), point(px(mid_x), p1.y));
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, theme::rgba_hex(theme::AMBER, 0.45));
-            }
-        }
-
-        // Optional branch lane silkscreen legend
-        if snap
-            .nodes
-            .iter()
-            .any(|n| matches!(n.track, LevelTrack::SideQuest | LevelTrack::StretchBoss))
-        {
-            paint_canvas_text(
+        // Optional lane caption.
+        if let Some(lane) = snap.nodes.iter().find(|n| n.is_optional()) {
+            paint_text(
                 window,
                 cx,
-                "OPTIONAL BRANCHES",
-                point(px(ox + 20.0), px(oy + bh * 0.72)),
-                theme::FONT_MONO,
+                "Optional",
+                point(px(ox + 16.0), px(oy + lane.center.1 - 9.0)),
+                UI_FONT,
                 theme::T11,
-                FontWeight::SEMIBOLD,
-                rgb(theme::SILK_DIM),
+                FontWeight::MEDIUM,
+                rgb(theme::INK_3),
             );
         }
 
-        // 3. Chamfered Mission Patches
+        // Traces: dim first, then lit on top so the taken path reads continuous.
+        for pass in 0..2 {
+            for node in &snap.nodes {
+                for prereq in &node.prerequisites {
+                    let Some(src) = by_id.get(prereq.0.as_str()) else {
+                        continue;
+                    };
+                    let lit = src.cleared && node.cleared;
+                    if (pass == 1) != lit {
+                        continue;
+                    }
+                    let frontier = src.cleared && node.unlocked && !node.cleared;
+                    let p0 = at(src);
+                    let p1 = at(node);
+
+                    if node.is_optional() {
+                        // Short dotted drop from the opener's label to the optional medallion.
+                        let mut pb = PathBuilder::stroke(px(1.2)).dash_array(&[px(2.0), px(4.0)]);
+                        pb.move_to(point(p0.x, p0.y + px(src.radius() + 44.0)));
+                        pb.line_to(point(p1.x, p1.y - px(SIDE_R + 3.0)));
+                        let col = if lit { theme::SIG_ONE } else { theme::STEEL_RIM_HI };
+                        paint_path(window, pb, theme::rgba_hex(col, 0.55));
+                        continue;
+                    }
+
+                    let (col, width) = if lit {
+                        (rgb(theme::SIG_ONE), 3.0)
+                    } else if frontier {
+                        (theme::rgba_hex(theme::AMBER, 0.85), 2.0)
+                    } else {
+                        (rgb(theme::STEEL_500), 2.0)
+                    };
+                    let mut pb = PathBuilder::stroke(px(width));
+                    pb.move_to(p0);
+                    if (p0.y - p1.y).abs() < px(2.0) {
+                        pb.line_to(p1);
+                    } else {
+                        // Serpentine turn bulges outward past the row end.
+                        let dir = if p0.x.as_f32() > ox + bw * 0.5 { 1.0 } else { -1.0 };
+                        let bulge = px(dir * 56.0);
+                        pb.cubic_bezier_to(
+                            p1,
+                            point(p0.x + bulge, p0.y),
+                            point(p1.x + bulge, p1.y),
+                        );
+                    }
+                    paint_path(window, pb, col);
+                }
+            }
+        }
+
+        // Medallions + labels.
         for node in &snap.nodes {
-            let cx_px = ox + node.center.0;
-            let cy_px = oy + node.center.1;
-            let is_hovered = snap.hovered.as_ref() == Some(&node.id);
+            let c = at(node);
+            let (x, y) = (c.x.as_f32(), c.y.as_f32());
+            let r = node.radius();
+            let hovered = snap.hovered.as_ref() == Some(&node.id);
+            let selected = snap.selected.as_ref() == Some(&node.id);
             let is_trial = node.track == LevelTrack::PlacementTrial;
 
-            let rect = Bounds::new(
-                point(px(cx_px - NODE_W * 0.5), px(cy_px - NODE_H * 0.5)),
-                size(px(NODE_W), px(NODE_H)),
-            );
-
-            // Drop shadow silhouette under the patch
-            let shadow_rect = Bounds::new(
-                point(
-                    px(rect.origin.x.as_f32() + 2.0),
-                    px(rect.origin.y.as_f32() + 3.0),
-                ),
-                rect.size,
-            );
-            paint_chamfer_patch(
-                window,
-                shadow_rect,
-                PATCH_CHAMFER,
-                theme::rgba_hex(theme::SHADOW_INK, 0.55),
-                0.0,
-                rgba(0x0000_0000),
-            );
-
-            // Outer chamfered selection/hover frame
-            if node.is_active || (is_hovered && node.unlocked) {
-                let halo_col = if node.is_active {
-                    theme::AMBER
-                } else {
-                    snap.tier_accent_hex
-                };
-                let halo = Bounds::new(
-                    point(
-                        px(rect.origin.x.as_f32() - 4.0),
-                        px(rect.origin.y.as_f32() - 4.0),
-                    ),
-                    size(px(NODE_W + 8.0), px(NODE_H + 8.0)),
-                );
-                paint_chamfer_patch(
+            // Focus rings: current = amber, selected/hovered = light steel.
+            if node.is_active {
+                circle(window, c, r + 7.0, theme::rgba_hex(theme::AMBER, 0.14), 2.0, rgb(theme::AMBER));
+            } else if selected || hovered {
+                circle(
                     window,
-                    halo,
-                    PATCH_CHAMFER + 2.0,
-                    theme::rgba_hex(halo_col, 0.16),
-                    1.6,
-                    rgb(halo_col),
+                    c,
+                    r + 5.0,
+                    transparent_black().into(),
+                    1.5,
+                    if selected { rgb(theme::INK_2) } else { rgb(theme::STEEL_RIM_HI) },
                 );
             }
 
-            let fill_col = if node.is_active || (is_hovered && node.unlocked) {
-                rgb(theme::STEEL_600)
-            } else if node.unlocked {
-                rgb(theme::STEEL_700)
+            if node.cleared {
+                let medal = node.best_medal.map_or(theme::SIG_ONE, medal_hex);
+                circle(window, c, r, rgb(medal), 0.0, transparent_black().into());
+                glyph_check(window, x, y, rgb(theme::STEEL_950));
+            } else if !node.unlocked {
+                circle(window, c, r, rgb(theme::STEEL_900), 1.0, rgb(theme::STEEL_500));
+                glyph_lock(window, x, y, rgb(theme::INK_3));
+            } else if node.is_active {
+                circle(window, c, r, rgb(theme::AMBER), 0.0, transparent_black().into());
+                glyph_play(window, x + 0.5, y, if node.is_optional() { 4.0 } else { 6.0 }, rgb(theme::STEEL_950));
             } else {
-                rgb(theme::STEEL_900)
-            };
-
-            let border_col = if node.cleared {
-                rgb(theme::SIG_ONE)
-            } else if node.is_active || is_trial {
-                rgb(theme::AMBER)
-            } else if node.unlocked {
-                rgb(theme::STEEL_500)
-            } else {
-                rgb(theme::STEEL_700)
-            };
-
-            paint_chamfer_patch(
-                window,
-                rect,
-                PATCH_CHAMFER,
-                fill_col,
-                if node.cleared || node.is_active {
-                    1.6
+                circle(window, c, r, rgb(theme::STEEL_700), 2.0, rgb(theme::INK));
+                if is_trial {
+                    glyph_skip(window, x, y, rgb(theme::INK));
                 } else {
-                    1.2
-                },
-                border_col,
-            );
+                    glyph_play(window, x + 0.5, y, if node.is_optional() { 4.0 } else { 5.5 }, rgb(theme::INK));
+                }
+            }
 
-            // Top specular bevel edge along the flat upper rim
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(
-                        px(rect.origin.x.as_f32() + PATCH_CHAMFER),
-                        px(rect.origin.y.as_f32() + 1.0),
-                    ),
-                    size(px(NODE_W - PATCH_CHAMFER * 2.0), px(1.0)),
-                ),
-                theme::rgba_hex(theme::STEEL_RIM_HI, if node.unlocked { 0.45 } else { 0.18 }),
-            ));
-
-            // Left rectangular status bar (replaces circular Pin-1 dot)
-            let bar_col = if node.cleared {
-                rgb(theme::SIG_ONE)
-            } else if is_trial {
-                rgb(theme::AMBER)
-            } else if node.unlocked {
-                rgb(snap.tier_accent_hex)
-            } else {
-                rgb(theme::STEEL_600)
-            };
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(
-                        px(rect.origin.x.as_f32() + 4.0),
-                        px(rect.origin.y.as_f32() + PATCH_CHAMFER + 2.0),
-                    ),
-                    size(px(3.0), px(NODE_H - PATCH_CHAMFER * 2.0 - 4.0)),
-                ),
-                bar_col,
-            ));
-
-            // Top-right rectangular `V` tag on cleared Tier 1 nodes (Verilog replay available)
-            let mut right_cursor = rect.origin.x.as_f32() + NODE_W - 8.0;
-            if node.verilog_replay {
-                let tag_w = 15.0;
-                let tag_h = 14.0;
-                let tx = right_cursor - tag_w;
-                let ty = rect.origin.y.as_f32() + 5.0;
+            // "Next" tag above the mission the map points at.
+            if node.is_next {
+                let (tw, th) = (40.0, 18.0);
+                let tag = Bounds::new(
+                    point(px(x - tw * 0.5), px(y - r - 9.0 - th)),
+                    size(px(tw), px(th)),
+                );
                 window.paint_quad(quad(
-                    Bounds::new(point(px(tx), px(ty)), size(px(tag_w), px(tag_h))),
-                    px(1.5),
-                    rgb(theme::STEEL_950),
-                    px(1.0),
-                    rgb(theme::SIG_Z),
+                    tag,
+                    px(4.0),
+                    rgb(theme::AMBER),
+                    px(0.0),
+                    transparent_black(),
                     BorderStyle::Solid,
                 ));
-                paint_centered_text(
+                paint_centered(
                     window,
                     cx,
-                    "V",
-                    point(px(tx + tag_w * 0.5), px(ty + tag_h * 0.5)),
-                    theme::FONT_MONO,
+                    "Next",
+                    point(px(x), px(y - r - 9.0 - th * 0.5)),
+                    UI_FONT,
                     theme::T11,
                     FontWeight::BOLD,
-                    rgb(theme::SIG_Z),
-                );
-                right_cursor = tx - 4.0;
-            }
-
-            // Rectangular medal bars on top-right (replaces circular medal dots)
-            if !node.medal_colors.is_empty() {
-                for (m_idx, &m_hex) in node.medal_colors.iter().take(4).enumerate() {
-                    let mw = 5.0;
-                    let mh = 4.0;
-                    let mx = right_cursor - mw - (m_idx as f32) * (mw + 2.0);
-                    let my = rect.origin.y.as_f32() + 8.0;
-                    window.paint_quad(quad(
-                        Bounds::new(point(px(mx), px(my)), size(px(mw), px(mh))),
-                        px(0.5),
-                        rgb(m_hex),
-                        px(0.0),
-                        transparent_black(),
-                        BorderStyle::Solid,
-                    ));
-                }
-            } else if !node.unlocked {
-                paint_canvas_text(
-                    window,
-                    cx,
-                    "×",
-                    point(
-                        px(rect.origin.x.as_f32() + NODE_W - 15.0),
-                        px(rect.origin.y.as_f32() + 5.0),
-                    ),
-                    theme::FONT_MONO,
-                    theme::T11,
-                    FontWeight::BOLD,
-                    rgb(theme::INK_3),
+                    rgb(theme::STEEL_950),
                 );
             }
 
-            // Level ID (top-left inside patch)
-            let id_label = if is_trial {
-                "SKIP".to_string()
+            // Name (wraps to two lines if long), then id / caption underneath.
+            let (name_size, name_col) = if node.is_optional() {
+                (12.0, if node.unlocked { rgb(theme::INK_2) } else { rgb(theme::INK_3) })
+            } else {
+                (theme::T13, if node.unlocked || node.cleared { rgb(theme::INK) } else { rgb(theme::INK_3) })
+            };
+            let weight = if node.is_active || node.is_next {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            };
+            let lines = wrap_label(window, &node.name, name_size, weight);
+            let mut ly = y + r + 13.0;
+            for line in &lines {
+                paint_centered(window, cx, line, point(px(x), px(ly)), UI_FONT, name_size, weight, name_col);
+                ly += name_size + 3.0;
+            }
+            let caption = if is_trial {
+                "Skip test".to_string()
             } else {
                 node.id.0.clone()
             };
-            let id_col = if is_trial {
-                rgb(theme::AMBER)
-            } else if node.cleared {
-                rgb(theme::SIG_ONE)
-            } else if node.unlocked {
-                rgb(theme::AMBER)
-            } else {
-                rgb(theme::INK_3)
-            };
-            paint_canvas_text(
+            paint_centered(
                 window,
                 cx,
-                &id_label,
-                point(
-                    px(rect.origin.x.as_f32() + 11.0),
-                    px(rect.origin.y.as_f32() + 6.0),
-                ),
-                theme::FONT_MONO,
+                &caption,
+                point(px(x), px(ly + 1.0)),
+                if is_trial { UI_FONT } else { theme::FONT_MONO },
                 theme::T11,
-                FontWeight::BOLD,
-                id_col,
-            );
-
-            // Codename (lower band inside chamfered patch, Barlow Condensed display face)
-            paint_centered_text(
-                window,
-                cx,
-                &node.short_codename,
-                point(px(cx_px + 2.0), px(rect.origin.y.as_f32() + 34.0)),
-                theme::FONT_DISPLAY,
-                12.0,
-                FontWeight::BOLD,
-                if node.unlocked {
-                    rgb(theme::INK)
-                } else {
-                    rgb(theme::INK_3)
-                },
+                FontWeight::NORMAL,
+                rgb(theme::INK_3),
             );
         }
     });
 }
 
-fn canvas_font(family: &str, weight: FontWeight) -> Font {
+fn font(family: &str, weight: FontWeight) -> Font {
     Font {
         family: family.to_string().into(),
         features: FontFeatures::default(),
@@ -710,8 +568,37 @@ fn canvas_font(family: &str, weight: FontWeight) -> Font {
     }
 }
 
+fn shape(window: &mut Window, text: &str, family: &str, size_px: f32, weight: FontWeight, color: Rgba) -> ShapedLine {
+    let s: SharedString = text.to_string().into();
+    let run = TextRun {
+        len: s.len(),
+        font: font(family, weight),
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(s, px(size_px), &[run], None)
+}
+
+/// Split a name into at most two lines so each fits [`LABEL_MAX_W`].
+fn wrap_label(window: &mut Window, text: &str, size_px: f32, weight: FontWeight) -> Vec<String> {
+    let width = |w: &mut Window, s: &str| shape(w, s, UI_FONT, size_px, weight, rgb(theme::INK)).width.as_f32();
+    if width(window, text) <= LABEL_MAX_W || !text.contains(' ') {
+        return vec![text.to_string()];
+    }
+    // Break at the space that best balances the two lines.
+    let mid = text.len() / 2;
+    let split = text
+        .match_indices(' ')
+        .map(|(i, _)| i)
+        .min_by_key(|i| i.abs_diff(mid))
+        .unwrap_or(mid);
+    vec![text[..split].to_string(), text[split + 1..].to_string()]
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_canvas_text(
+fn paint_text(
     window: &mut Window,
     cx: &mut App,
     text: &str,
@@ -721,27 +608,13 @@ fn paint_canvas_text(
     weight: FontWeight,
     color: Rgba,
 ) {
-    if text.is_empty() {
-        return;
-    }
     let size_px = font_size.max(theme::T11);
-    let s: SharedString = text.to_string().into();
-    let run = TextRun {
-        len: s.len(),
-        font: canvas_font(family, weight),
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window
-        .text_system()
-        .shape_line(s, px(size_px), &[run], None);
+    let line = shape(window, text, family, size_px, weight, color);
     let _ = line.paint(origin, px(size_px * 1.2), TextAlign::Left, None, window, cx);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_centered_text(
+fn paint_centered(
     window: &mut Window,
     cx: &mut App,
     text: &str,
@@ -751,34 +624,20 @@ fn paint_centered_text(
     weight: FontWeight,
     color: Rgba,
 ) {
-    if text.is_empty() {
-        return;
-    }
     let size_px = font_size.max(theme::T11);
-    let s: SharedString = text.to_string().into();
-    let run = TextRun {
-        len: s.len(),
-        font: canvas_font(family, weight),
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window
-        .text_system()
-        .shape_line(s, px(size_px), &[run], None);
+    let line = shape(window, text, family, size_px, weight, color);
     let origin = point(
-        px(center.x.as_f32() - line.width.as_f32() * 0.5),
+        center.x - line.width * 0.5,
         px(center.y.as_f32() - size_px * 0.6),
     );
     let _ = line.paint(origin, px(size_px * 1.2), TextAlign::Left, None, window, cx);
 }
 
 // ---------------------------------------------------------------------------
-// Public Entry Point
+// Public entry point
 // ---------------------------------------------------------------------------
 
-/// Render the pop-out single-tier Campaign Map modal.
+/// Render the pop-out single-tier campaign map modal.
 pub fn render(
     app: &mut BitLevelApp,
     window: &mut Window,
@@ -795,19 +654,18 @@ pub fn render(
     let free_explore = app.controller.save_bundle.progress.play_mode == PlayMode::Sandbox;
     let summary = app.controller.campaign_summary();
 
-    // Detect if a dedicated Verilog Studio sandbox preset is registered yet.
-    let verilog_studio_idx = app
-        .controller
-        .sandbox_presets
-        .iter()
-        .position(|p| {
-            p.id.contains("verilog_studio")
-                || p.title.to_ascii_lowercase().contains("verilog studio")
-        });
+    let verilog_studio_idx = app.controller.sandbox_presets.iter().position(|p| {
+        p.id.contains("verilog_studio") || p.title.to_ascii_lowercase().contains("verilog studio")
+    });
 
-    let (bounds_cell, hovered_level) = {
+    let (bounds_cell, hovered_level, selected_level, menu_open) = {
         let st = ui_state.read(cx);
-        (st.canvas_bounds.clone(), st.hovered_level.clone())
+        (
+            st.canvas_bounds.clone(),
+            st.hovered_level.clone(),
+            st.selected_level.clone(),
+            st.menu_open,
+        )
     };
     let cur_bounds = bounds_cell.get();
 
@@ -818,34 +676,22 @@ pub fn render(
         .filter(|l| l.tier == active_tier)
         .collect();
 
+    let completions = &app.controller.save_bundle.progress.completions;
     let nodes = layout_tier_constellation(
         &tier_levels,
         cur_bounds.size.width.as_f32(),
         cur_bounds.size.height.as_f32(),
         |id| app.controller.is_level_unlocked(id),
-        |id| {
-            app.controller
-                .save_bundle
-                .progress
-                .completions
-                .get(id)
-                .is_some_and(|c| c.cleared)
-        },
+        |id| completions.get(id).is_some_and(|c| c.cleared),
         &app.controller.active_level_id,
-        |id| {
-            app.controller
-                .save_bundle
-                .progress
-                .completions
-                .get(id)
-                .map(|c| c.medals.iter().map(|m| medal_hex(*m)).collect())
-                .unwrap_or_default()
-        },
+        |id| completions.get(id).and_then(|c| c.medals.iter().max().copied()),
     );
 
-    let preview_node = hovered_level
+    // Footer shows the clicked mission, else the next one, else the current one.
+    let preview_node = selected_level
         .as_ref()
-        .and_then(|hid| nodes.iter().find(|n| n.id == *hid))
+        .and_then(|sid| nodes.iter().find(|n| n.id == *sid))
+        .or_else(|| nodes.iter().find(|n| n.is_next))
         .or_else(|| nodes.iter().find(|n| n.is_active))
         .or_else(|| nodes.first())
         .cloned();
@@ -853,18 +699,12 @@ pub fn render(
     let snapshot = MapPaintSnapshot {
         nodes: nodes.clone(),
         hovered: hovered_level.clone(),
-        tier_accent_hex: tier_accent_hex(active_tier),
+        selected: preview_node.as_ref().map(|n| n.id.clone()),
     };
 
-    let nodes_for_move = nodes.clone();
-    let nodes_for_click = nodes;
-    let ui_move = ui_state.clone();
-    let ui_click = ui_state;
-    let bounds_for_canvas = bounds_cell;
-
+    // ---- Header: tier tabs + quiet actions --------------------------------
     let tier_tabs = div()
         .h_flex()
-        .items_center()
         .gap_1()
         .children(TierId::ALL.into_iter().map(|tier| {
             let is_sel = tier == active_tier;
@@ -874,67 +714,135 @@ pub fn render(
                 .find(|t| t.tier == tier)
                 .map(|m| (m.cleared_levels, m.total_levels))
                 .unwrap_or((0, 0));
-            let id: SharedString = format!("map-tier-tab-{}", tier as u8).into();
-            let label = format!("{} · {cleared}/{total}", tier_pill_label(tier));
-            materials::plate_button(
-                id,
-                label,
-                if is_sel {
-                    PlateKind::Secondary
-                } else {
-                    PlateKind::Ghost
-                },
-                is_sel,
-            )
-            .h(px(28.0))
-            .px_2()
-            .text_size(px(theme::T11))
-            .when(is_sel, |btn| btn.border_color(rgb(theme::AMBER)))
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.selected_tier_filter = Some(tier);
-                cx.notify();
-            }))
+            let frac = if total == 0 { 0.0 } else { cleared as f32 / total as f32 };
+            let tip: SharedString = format!("{cleared} of {total} missions cleared").into();
+            div()
+                .id(SharedString::from(format!("map-tier-tab-{}", tier as u8)))
+                .v_flex()
+                .gap(px(6.0))
+                .px_3()
+                .pt(px(7.0))
+                .pb(px(7.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .when(is_sel, |d| d.bg(rgb(theme::STEEL_700)))
+                .hover(|d| d.bg(rgb(theme::STEEL_600)))
+                .child(
+                    div()
+                        .text_size(px(theme::T13))
+                        .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .text_color(if is_sel { rgb(theme::INK) } else { rgb(theme::INK_2) })
+                        .child(tier_label(tier)),
+                )
+                .child(
+                    div()
+                        .w(px(52.0))
+                        .h(px(3.0))
+                        .rounded(px(2.0))
+                        .bg(rgb(theme::STEEL_500))
+                        .child(div().h_full().w(relative(frac)).rounded(px(2.0)).bg(rgb(theme::SIG_ONE))),
+                )
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.selected_tier_filter = Some(tier);
+                    cx.notify();
+                }))
         }));
 
-    let verilog_studio_tile: AnyElement = if let Some(idx) = verilog_studio_idx {
-        materials::plate_button("map-verilog-studio", "VERILOG STUDIO", PlateKind::Primary, false)
-            .h(px(28.0))
+    let ui_menu = ui_state.clone();
+    let overflow_btn = materials::plate_button("map-more", "⋯", PlateKind::Ghost, menu_open)
+        .h(px(30.0))
+        .w(px(34.0))
+        .px_0()
+        .tooltip(|window, cx| Tooltip::new("More options").build(window, cx))
+        .on_click(cx.listener(move |_, _, _, cx| {
+            ui_menu.update(cx, |st, _| st.menu_open = !st.menu_open);
+            cx.notify();
+        }));
+
+    let ui_unlock = ui_state.clone();
+    let overflow_menu = menu_open.then(|| {
+        deferred(
+            materials::panel(Elevation::Floating)
+                .absolute()
+                .top(px(48.0))
+                .right(px(52.0))
+                .w(px(260.0))
+                .p_1()
+                .border_color(rgb(theme::STEEL_RIM_HI))
+                .child(
+                    div()
+                        .id("map-unlock-all")
+                        .h_flex()
+                        .gap_2p5()
+                        .px_2p5()
+                        .py_2()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(theme::STEEL_600)))
+                        .child(
+                            div()
+                                .size(px(16.0))
+                                .flex_shrink_0()
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(rgb(theme::STEEL_RIM_HI))
+                                .when(free_explore, |d| d.bg(rgb(theme::AMBER)).border_color(rgb(theme::AMBER)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(theme::T11))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::STEEL_950))
+                                .when(free_explore, |d| d.child("✓")),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::T13))
+                                        .text_color(rgb(theme::INK))
+                                        .child("Unlock all missions"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme::T11))
+                                        .text_color(rgb(theme::INK_3))
+                                        .child("Play any mission, skipping prerequisites"),
+                                ),
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let next = if app.controller.save_bundle.progress.play_mode == PlayMode::Sandbox {
+                                PlayMode::Guided
+                            } else {
+                                PlayMode::Sandbox
+                            };
+                            app.controller.set_play_mode(next);
+                            ui_unlock.update(cx, |st, _| st.menu_open = false);
+                            cx.notify();
+                        })),
+                ),
+        )
+        .with_priority(1)
+    });
+
+    let quiet_btn = |id: &'static str, label: &'static str| {
+        materials::plate_button(id, label, PlateKind::Ghost, false)
+            .h(px(30.0))
             .px_2p5()
-            .text_size(px(theme::T11))
-            .on_click(cx.listener(move |app, _, window, cx| {
-                app.select_sandbox(idx, window, cx);
-                app.active_popout = None;
-            }))
-            .into_any_element()
-    } else {
-        div()
-            .id("map-verilog-studio")
-            .h_flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .h(px(28.0))
-            .px_2p5()
-            .rounded(px(3.0))
-            .bg(rgb(theme::STEEL_900))
-            .border_1()
-            .border_color(rgb(theme::STEEL_500))
-            .opacity(0.65)
-            .font_family(theme::FONT_DISPLAY)
-            .font_weight(FontWeight::BOLD)
-            .text_size(px(theme::T11))
-            .text_color(rgb(theme::INK_3))
-            .child("VERILOG STUDIO · SOON")
-            .into_any_element()
+            .font_family(UI_FONT)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(theme::T13))
     };
 
     let header_bar = div()
+        .relative()
         .h_flex()
-        .items_center()
         .justify_between()
         .gap_3()
-        .h(px(46.0))
+        .h(px(56.0))
         .px_3()
         .bg(rgb(theme::STEEL_800))
         .border_b_1()
@@ -943,58 +851,52 @@ pub fn render(
         .child(
             div()
                 .h_flex()
-                .items_center()
                 .gap_1p5()
                 .flex_shrink_0()
-                .child(verilog_studio_tile)
-                .child(
-                    materials::plate_button("map-sandbox-0", "SANDBOX", PlateKind::Ghost, false)
-                        .h(px(28.0))
-                        .px_2()
-                        .text_size(px(theme::T11))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.select_sandbox(0, window, cx);
-                        })),
-                )
-                .child(
-                    materials::plate_button(
-                        "map-unlock-all",
-                        if free_explore {
-                            "UNLOCKED: ALL"
-                        } else {
-                            "UNLOCK ALL"
-                        },
-                        if free_explore {
-                            PlateKind::Secondary
-                        } else {
-                            PlateKind::Ghost
-                        },
-                        free_explore,
+                .when(free_explore, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(theme::T11))
+                            .text_color(rgb(theme::INK_3))
+                            .mr_1()
+                            .child("All missions unlocked"),
                     )
-                    .h(px(28.0))
-                    .px_2()
-                    .text_size(px(theme::T11))
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        let next =
-                            if app.controller.save_bundle.progress.play_mode == PlayMode::Sandbox {
-                                PlayMode::Guided
-                            } else {
-                                PlayMode::Sandbox
-                            };
-                        app.controller.set_play_mode(next);
-                        cx.notify();
-                    })),
-                )
+                })
+                .when_some(verilog_studio_idx, |row, idx| {
+                    row.child(quiet_btn("map-verilog-studio", "Verilog studio").on_click(
+                        cx.listener(move |app, _, window, cx| {
+                            app.select_sandbox(idx, window, cx);
+                            app.active_popout = None;
+                        }),
+                    ))
+                })
+                .child(quiet_btn("map-sandbox-0", "Sandbox").on_click(cx.listener(
+                    |app, _, window, cx| {
+                        app.select_sandbox(0, window, cx);
+                    },
+                )))
+                .child(overflow_btn)
                 .child(
                     materials::plate_button("map-close-btn", "×", PlateKind::Ghost, false)
-                        .h(px(28.0))
-                        .px_2()
+                        .h(px(30.0))
+                        .w(px(34.0))
+                        .px_0()
+                        .text_size(px(theme::T15))
+                        .tooltip(|window, cx| Tooltip::new("Close map (Esc)").build(window, cx))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.active_popout = None;
                             cx.notify();
                         })),
                 ),
-        );
+        )
+        .children(overflow_menu);
+
+    // ---- Map canvas ---------------------------------------------------------
+    let nodes_for_move = nodes.clone();
+    let nodes_for_click = nodes;
+    let ui_move = ui_state.clone();
+    let ui_click = ui_state.clone();
+    let bounds_for_canvas = bounds_cell;
 
     let map_canvas = div()
         .id("constellation-map-surface")
@@ -1010,9 +912,11 @@ pub fn render(
         })
         .on_mouse_move(cx.listener(move |_app, ev: &MouseMoveEvent, _window, cx| {
             let b = ui_move.read(cx).canvas_bounds.get();
-            let lx = ev.position.x.as_f32() - b.origin.x.as_f32();
-            let ly = ev.position.y.as_f32() - b.origin.y.as_f32();
-            let hit = hit_test_constellation_node(&nodes_for_move, lx, ly);
+            let hit = hit_test_constellation_node(
+                &nodes_for_move,
+                ev.position.x.as_f32() - b.origin.x.as_f32(),
+                ev.position.y.as_f32() - b.origin.y.as_f32(),
+            );
             let changed = ui_move.update(cx, |st, _| {
                 let c = st.hovered_level != hit;
                 st.hovered_level = hit;
@@ -1026,102 +930,132 @@ pub fn render(
             MouseButton::Left,
             cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
                 let b = ui_click.read(cx).canvas_bounds.get();
-                let lx = ev.position.x.as_f32() - b.origin.x.as_f32();
-                let ly = ev.position.y.as_f32() - b.origin.y.as_f32();
-                if let Some(hit_id) = hit_test_constellation_node(&nodes_for_click, lx, ly) {
-                    if app.controller.is_level_unlocked(&hit_id) {
-                        app.select_level(hit_id, window, cx);
-                    } else {
-                        app.set_status(
-                            format!(
-                                "Level {} is locked. Clear its prerequisite or toggle Unlock All.",
-                                hit_id
-                            ),
-                            true,
-                            cx,
-                        );
+                let hit = hit_test_constellation_node(
+                    &nodes_for_click,
+                    ev.position.x.as_f32() - b.origin.x.as_f32(),
+                    ev.position.y.as_f32() - b.origin.y.as_f32(),
+                );
+                ui_click.update(cx, |st, _| {
+                    st.menu_open = false;
+                    if hit.is_some() {
+                        st.selected_level = hit.clone();
                     }
+                });
+                if let Some(id) = hit
+                    && ev.click_count >= 2
+                    && app.controller.is_level_unlocked(&id)
+                {
+                    app.select_level(id, window, cx);
                 }
+                cx.notify();
             }),
         )
         .child(
             canvas(
-                move |bounds, _window, _cx| {
-                    bounds_for_canvas.set(bounds);
-                },
-                move |bounds, _prepaint, window, cx| {
-                    paint_constellation(bounds, &snapshot, window, cx);
-                },
+                move |bounds, _window, _cx| bounds_for_canvas.set(bounds),
+                move |bounds, _prepaint, window, cx| paint_constellation(bounds, &snapshot, window, cx),
             )
             .size_full(),
         );
 
+    // ---- Footer: selected mission detail -----------------------------------
     let footer_bar = div()
         .h_flex()
-        .items_center()
         .justify_between()
-        .gap_3()
-        .h(px(46.0))
+        .gap_4()
+        .h(px(68.0))
         .px_4()
         .bg(rgb(theme::STEEL_800))
         .border_t_1()
         .border_color(rgb(theme::STEEL_500))
         .when_some(preview_node, |bar, node| {
             let launch_id = node.id.clone();
+            let is_current = node.is_active;
+            let blocker = node
+                .prerequisites
+                .iter()
+                .find(|p| !app.controller.save_bundle.progress.completions.get(*p).is_some_and(|c| c.cleared))
+                .map(|p| p.0.clone());
+            let action: AnyElement = if !node.unlocked {
+                div()
+                    .text_size(px(theme::T13))
+                    .text_color(rgb(theme::INK_3))
+                    .child(match blocker {
+                        Some(p) => format!("Locked: finish {p} first"),
+                        None => "Locked".to_string(),
+                    })
+                    .into_any_element()
+            } else {
+                let label = if is_current {
+                    "Continue"
+                } else if node.cleared {
+                    "Replay"
+                } else {
+                    "Start"
+                };
+                materials::plate_button("map-play-selected", label, PlateKind::Primary, false)
+                    .h(px(36.0))
+                    .px_5()
+                    .font_family(UI_FONT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(theme::T15))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if is_current {
+                            app.active_popout = None;
+                            cx.notify();
+                        } else {
+                            app.select_level(launch_id.clone(), window, cx);
+                        }
+                    }))
+                    .into_any_element()
+            };
+
+            let mut meta: Vec<String> = vec![node.id.0.clone()];
+            if node.is_optional() {
+                meta.push(if node.track == LevelTrack::PlacementTrial {
+                    "Optional skip test".into()
+                } else {
+                    "Optional".into()
+                });
+            }
+            if let Some(m) = node.best_medal {
+                meta.push(format!("{} medal", medal_name(m)));
+            }
+            if node.verilog_replay {
+                meta.push("Replay in Verilog unlocked".into());
+            }
+
             bar.child(
                 div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
+                    .v_flex()
+                    .gap(px(3.0))
                     .min_w_0()
-                    .overflow_hidden()
+                    .flex_1()
                     .child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(2.0))
-                            .bg(rgb(theme::STEEL_950))
-                            .border_1()
-                            .border_color(if node.cleared {
-                                rgb(theme::SIG_ONE)
-                            } else {
-                                rgb(theme::AMBER)
-                            })
-                            .font_family(theme::FONT_MONO)
-                            .text_size(px(theme::T11))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if node.cleared {
-                                rgb(theme::SIG_ONE)
-                            } else {
-                                rgb(theme::AMBER)
-                            })
-                            .child(node.id.0.clone()),
+                            .h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(theme::T15))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::INK))
+                                    .child(node.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(theme::T11))
+                                    .text_color(rgb(theme::INK_3))
+                                    .child(meta.join(" · ")),
+                            ),
                     )
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .font_family(theme::FONT_DISPLAY)
-                            .text_size(px(theme::T15))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::INK))
-                            .child(node.codename.clone()),
-                    )
-                    .when(node.verilog_replay, |row| {
-                        row.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(2.0))
-                                .bg(rgb(theme::STEEL_950))
-                                .border_1()
-                                .border_color(rgb(theme::SIG_Z))
-                                .font_family(theme::FONT_MONO)
-                                .text_size(px(theme::T11))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::SIG_Z))
-                                .child("V REPLAY"),
-                        )
-                    })
                     .child(
                         div()
                             .min_w_0()
@@ -1129,43 +1063,23 @@ pub fn render(
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(theme::T13))
-                            .text_color(rgb(theme::INK_3))
-                            .child(if node.codename.eq_ignore_ascii_case(&node.title) {
-                                format!("· {}", node.subtitle)
-                            } else {
-                                format!("· {} · {}", node.title, node.subtitle)
-                            }),
+                            .text_color(rgb(theme::INK_2))
+                            .child(node.summary.clone()),
                     ),
             )
             .child(
                 div()
                     .h_flex()
-                    .items_center()
-                    .gap_2()
+                    .gap_4()
                     .flex_shrink_0()
                     .child(
                         div()
                             .font_family(theme::FONT_MONO)
-                            .text_size(px(theme::T11))
-                            .text_color(rgb(theme::INK_3))
+                            .text_size(px(theme::T13))
+                            .text_color(if node.cleared { rgb(theme::INK_3) } else { rgb(theme::INK_2) })
                             .child(format!("+{} XP", node.xp_reward)),
                     )
-                    .when(node.unlocked, |row| {
-                        row.child(
-                            materials::plate_button(
-                                "map-play-selected",
-                                "LAUNCH MISSION",
-                                PlateKind::Primary,
-                                false,
-                            )
-                            .h(px(28.0))
-                            .px_3()
-                            .text_size(px(theme::T11))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.select_level(launch_id.clone(), window, cx);
-                            })),
-                        )
-                    }),
+                    .child(action),
             )
         });
 
@@ -1190,9 +1104,9 @@ pub fn render(
                 .id("campaign-map-modal")
                 .v_flex()
                 .w_full()
-                .max_w(px(1080.0))
+                .max_w(px(1120.0))
                 .h_full()
-                .max_h(px(640.0))
+                .max_h(px(660.0))
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -1204,39 +1118,19 @@ pub fn render(
         .into_any_element()
 }
 
-fn tier_pill_label(tier: TierId) -> &'static str {
+fn tier_label(tier: TierId) -> &'static str {
     match tier {
-        TierId::Tier1Logic => "1 LOGIC",
-        TierId::Tier2Sequential => "2 TIMING",
-        TierId::Tier3HdlBridge => "3 VERILOG",
-        TierId::Tier4CpuArch => "4 CPU",
-        TierId::Tier5AssemblyC => "5 CODE",
-        TierId::Tier6ProtocolAsic => "6 ASIC",
-    }
-}
-
-fn tier_accent_hex(tier: TierId) -> u32 {
-    match tier {
-        TierId::Tier1Logic => theme::SIG_ONE,
-        TierId::Tier2Sequential => theme::AMBER,
-        TierId::Tier3HdlBridge => theme::SIG_Z,
-        TierId::Tier4CpuArch => theme::PIN_GOLD,
-        TierId::Tier5AssemblyC => 0xE07A5F,
-        TierId::Tier6ProtocolAsic => 0x52D1B8,
-    }
-}
-
-fn medal_hex(medal: Medal) -> u32 {
-    match medal {
-        Medal::Cleared => theme::MEDAL_BRONZE,
-        Medal::EfficiencyStar => theme::MEDAL_SILVER,
-        Medal::SpeedStar => theme::MEDAL_GOLD,
-        Medal::ArchitectCrown => theme::MEDAL_SILICON,
+        TierId::Tier1Logic => "Logic",
+        TierId::Tier2Sequential => "Timing",
+        TierId::Tier3HdlBridge => "Verilog",
+        TierId::Tier4CpuArch => "CPU",
+        TierId::Tier5AssemblyC => "Code",
+        TierId::Tier6ProtocolAsic => "ASIC",
     }
 }
 
 // ---------------------------------------------------------------------------
-// Unit Tests
+// Unit tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1249,40 +1143,50 @@ mod tests {
         let catalog = default_campaign_levels();
         let active = LevelId::new("1.01");
 
-        for tier in TierId::ALL {
-            let tier_levels: Vec<&LevelSpec> =
-                catalog.iter().filter(|l| l.tier == tier).collect();
-            let nodes = layout_tier_constellation(
-                &tier_levels,
-                1040.0,
-                520.0,
-                |_| true,
-                |_| false,
-                &active,
-                |_| Vec::new(),
-            );
-            assert_eq!(nodes.len(), tier_levels.len());
-
-            for i in 0..nodes.len() {
-                let (x, y) = nodes[i].center;
-                assert!(
-                    (20.0..=1020.0).contains(&x) && (20.0..=500.0).contains(&y),
-                    "Tier {:?} node {} out of bounds: ({x}, {y})",
-                    tier,
-                    nodes[i].id
+        for (w, h) in [(1070.0, 520.0), (1030.0, 400.0)] {
+            for tier in TierId::ALL {
+                let tier_levels: Vec<&LevelSpec> =
+                    catalog.iter().filter(|l| l.tier == tier).collect();
+                let nodes = layout_tier_constellation(
+                    &tier_levels,
+                    w,
+                    h,
+                    |_| true,
+                    |_| false,
+                    &active,
+                    |_| None,
                 );
-                for j in (i + 1)..nodes.len() {
-                    let dx = (nodes[i].center.0 - nodes[j].center.0).abs();
-                    let dy = (nodes[i].center.1 - nodes[j].center.1).abs();
+                assert_eq!(nodes.len(), tier_levels.len());
+                assert_eq!(nodes.iter().filter(|n| n.is_next).count(), 1);
+
+                for i in 0..nodes.len() {
+                    let (x, y) = nodes[i].center;
                     assert!(
-                        dx >= NODE_W * 0.75 || dy >= NODE_H * 0.9,
-                        "Tier {:?} overlap between {} and {} (dx={dx:.1}, dy={dy:.1})",
-                        tier,
-                        nodes[i].id,
-                        nodes[j].id
+                        (HIT_HALF_W..=w - HIT_HALF_W).contains(&x) && (40.0..=h - 44.0).contains(&y),
+                        "Tier {tier:?} node {} out of bounds: ({x}, {y})",
+                        nodes[i].id
                     );
+                    for j in (i + 1)..nodes.len() {
+                        let dx = (nodes[i].center.0 - nodes[j].center.0).abs();
+                        let dy = (nodes[i].center.1 - nodes[j].center.1).abs();
+                        // Labels are up to LABEL_MAX_W wide and ~44px tall under each medallion.
+                        assert!(
+                            dx >= LABEL_MAX_W + 6.0 || dy >= 80.0,
+                            "Tier {tier:?} overlap between {} and {} (dx={dx:.1}, dy={dy:.1})",
+                            nodes[i].id,
+                            nodes[j].id
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn title_case_keeps_acronyms() {
+        assert_eq!(title_case("DOCKING LATCH"), "Docking Latch");
+        assert_eq!(title_case("UART CONSOLE"), "UART Console");
+        assert_eq!(title_case("BITPIO CORE"), "BitPIO Core");
+        assert_eq!(title_case("PS2 KEYBOARD"), "PS2 Keyboard");
     }
 }
