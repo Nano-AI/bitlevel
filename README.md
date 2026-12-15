@@ -1,43 +1,45 @@
 # BitLevel
 
-**BitLevel** is a native desktop hardware engineering studio and gamified learning environment built in pure **Rust** and **[GPUI](https://gpui.rs/)**. Inspired by *Turing Complete* and programmable ASIC protocol-emulation challenges (such as Tiny Tapeout / IHP 130nm 32K-cell tapeouts), BitLevel guides learners continuously from a single NAND gate to synthesizable Verilog RTL, a custom 16-bit RISC CPU, an assembler and Tiny-C compiler, and a cycle-exact ASIC protocol emulator — with **zero external EDA binaries required**.
+**BitLevel** is a native desktop hardware engineering studio and campaign built in pure **Rust** and **[GPUI](https://gpui.rs/)**. Taking learners from a single NAND gate to synthesizable Verilog RTL, a custom 16-bit RISC CPU, an assembler and Tiny-C compiler, and a cycle-exact ASIC protocol emulator, BitLevel runs everything locally with zero external EDA binaries required.
 
 ---
 
 ## Key Features
 
-- **86-Level, 6-Tier Engineering Campaign**
-  - **62 Core Spine levels** + **18 Side-Quests & Stretch Bosses** + **6 Fast-Track Placement Trials** (`T1-SKIP`–`T6-SKIP`) so experienced engineers can test out of foundational tiers while beginners get full scaffolding.
-  - **4-Tier Progressive Hint System** (*Concept Primer* → *Socratic Prompt* → *Blueprint Skeleton* → *Worked Solution* + one-click *Apply Reference Solution*) — never leaves learners stuck.
-  - **25 Verified Reference Library ICs** (from `NOT` and `ALU8` to `FIFO_8x8`, `BL16_CPU`, `BITPIO_CORE`, and `PROTOCOL_ASIC_TOP`), plus **3 Sandbox Labs** (*Logic & RTL*, *BL-16 Computer*, *Tiny Tapeout ASIC*) and a *Free Explore (Unlock All)* toggle.
-  - **Medals, XP & Crash-Safe Persistence**: Bronze, Silver, Gold, and Silicon efficiency medals scored on gate count, critical-path delay, cycles, and standard-cell budget, saved atomically to local storage.
+- **Solder-Mask Flight Bench UI**
+  - Bundled **Barlow Condensed** display typography and **JetBrains Mono** technical typography, real directional-light elevation (`BoxShadow` and `linear_gradient` bevels), and backlit rectangular annunciator lamps across the interface.
+  - Green-black solder-mask PCB canvas with **45° chamfered copper traces**, copper pads, perimeter drafting rulers, a corner PCB title block, edge-sweep transition animation (zero idle animation frames), smooth trackpad pan, and pinch-to-zoom.
+  - Vector **ANSI logic gates** (`AND`/`NAND`, `OR`/`NOR`, `XOR`/`XNOR`, `NOT`/`BUF`/`TRIBUF`, `MUX2`), beveled rocker `INPUT` switches, rectangular backlit annunciator `OUTPUT`/`PROBE` modules, chamfered crystal `CLK` cans, and matte ceramic DIP ICs with gold pins.
 
-- **Anodized Silicon Bench UI & Vector Hardware Canvas**
-  - Full-bleed matte graphite PCB board (85%+ viewport) with a minimal 38px top bar, progressive disclosure, and an interactive **Constellation Map** campaign view (`Cmd+M`).
-  - Pure GPUI vector **ANSI curved logic gates** (`AND`/`NAND`, `OR`/`NOR`, `XOR`/`XNOR`, `NOT`/`BUF`/`TRIBUF`, `MUX2`), tactile clickable rocker `INPUT` switches, 3-layer glowing dome LED `OUTPUT`/`PROBE` lamps, crystal `CLK` oscillators, and Pin-1 notched DIP IC chips with gold lead pins.
-  - Progressive floating **drag-and-drop vector component dock** (only unlocked gates shown), live snapping placement ghost, smooth trackpad pan / pinch-to-zoom, dual drag-or-click Manhattan wiring, animated active signal pulses, and live **Schematic ↔ Verilog RTL Mirror**.
-  - **Tactile Hardware Toys & Live LED Truth Table**: clickable compact LED truth table strip (click any row to drive live inputs) plus progressive hardware output displays — dual-digit **7-Segment LEDs**, **16×16 RGB Pixel Screen**, and **Phosphor Serial CRT** terminal.
-  - Package custom circuits into immutable versioned ICs (`IC@v1`, `IC@v2`) with single-step drag undo/redo.
+- **KSP-Style Hardware Parts Bay**
+  - Far-left **56px vertical category rail** (`I/O`, `GATES`, `CHIPS`/`CODE`, `MEM`, `DISP`, `CUST`) paired with a collapsible **240px hardware bay** (`Tab`, responsive flyout on narrow windows).
+  - Sculpted **`104×116` 2-column part cards** rendered with the same vector hardware painter as the PCB, hover specification tooltips, locked future-mission preview cards (`OPENS IN X.YY`), drag-and-drop placement with snapping ghost, and double-click placement.
+  - Package custom circuits into immutable versioned ICs (`IC@v1`, `IC@v2`) with single-step undo/redo.
 
-- **Built-In VIM Modal Code Editor (Split / Float / Full) & External Sync**
-  - Toggle the syntax-highlighted Tree-sitter code editor (`Cmd+B`) in **Split**, **Float**, or **Full** layout modes for **Verilog RTL (`.v`)**, **BL-16 Assembly (`.asm`)**, **BitPIO Assembly (`.pio`)**, and **Tiny-C (`.c`)**.
-  - Optional built-in **VIM modal engine** (`Normal`, `Insert`, `Visual`, and `:w`/`:q`/`:wq` `Command` modes with `hjkl`, `w`/`b`/`e`, `gg`/`G`, `dd`/`yy`/`p`/`x`, `u`/`Ctrl+r`).
-  - **3-Pane Transparent Compiler View**: edit Tiny-C and watch live Three-Address IR and PC-annotated BL-16 Assembly update side by side with source-line mapping.
-  - **One-Click "Open in Zed"** (also supports VS Code and `$EDITOR`): mirrors active level source files to disk and hot-reloads + recompiles immediately on save via `notify` with hash-based echo suppression.
+- **72px Mission Bar, 300px Interactive Machine Bay & Live Payoff**
+  - **72px Avionics Mission Bar** showing the tier mission patch, uppercase mission codename, full goal statement, rectangular checks bar-graph, `BRIEF` flight manual toggle, and `TEST CIRCUIT` trigger.
+  - **300px Interactive Machine Bay** featuring **26 live animated contraptions** across all **86 campaign missions** (starting on `1.01` with the Silo Launch Interlock and scaling through docking latches, elevators, arcade scoreboards, 7-segment benches, flight computers, OLED panels, and serial terminals) wired directly to your circuit's live I/O.
+  - **Live Circuit Payoff Runs** step your verified circuit through real mission scenarios before awarding Bronze, Silver, Gold, or Silicon medals.
+  - **Docked Rectangular Annunciator Test Panel** replaces circular dots with backlit rectangular `0`/`1`/`X`/`Z` lenses, hazard-striped mismatch indicators, and clickable input columns.
 
-- **Self-Contained Verilog Synthesizer, Hardware Linter, STA/CDC & Mutation Testing**
-  - Built-in Rust Verilog-2005 / SystemVerilog-subset lexer, parser, linter, and gate-level synthesizer (`assign`, `always_comb`, `always_ff`, `if`/`case`, `for` loops, parameterized submodules, tri-state buses, adders, comparators, barrel shifters).
-  - Real hardware diagnostics for inferred latches, blocking/non-blocking hazards, width mismatches, multi-driver contention, static timing setup/hold analysis, and 2-FF clock-domain crossing checks.
-  - Automated fault-injection mutation testing scores testbench thoroughness against stuck-at-0, stuck-at-1, inverted-gate, and swapped-branch mutants.
+- **Verilog → Hardware Mode & Verilog Studio**
+  - Built-in topological **`netlist_to_schematic` layout engine** synthesizes Verilog as you type (250ms debounce) and lays out live physical gates, 45° copper traces, and stable node positions across incremental edits.
+  - **Bidirectional line ↔ gate highlighting**: moving the cursor in Verilog highlights the synthesized gates on the PCB, and clicking a gate on the PCB jumps to its source span.
+  - **Forced-Verilog Tier 3 missions**, **Replay-in-Verilog** unlocked across Tier 1 and Tier 2 missions, and a dedicated **Verilog Studio** sandbox (`--sandbox 3` or from the Campaign Map) with switches, buttons, LEDs, dual 7-segment hex displays, and pixel output.
 
-- **Multi-Channel Logic Analyzer & Wire-Level Protocol Decoders**
-  - Interactive oscilloscope with 1-bit square waves, multi-bit hex/bin/ASCII bus bands, time-travel cycle scrubbing (`seek_cycle`), and **IEEE VCD export**.
-  - Decodes live wire waveforms for **UART**, **SPI (Modes 0–3)**, **I2C (open-drain + clock stretching)**, **PS/2**, **JTAG**, **CAN**, **PWM**, **WS2812B**, and **Mystery Manchester** protocols directly in the waveform overlay.
+- **86-Level, 6-Tier Campaign & 4 Sandboxes**
+  - **62 Core Spine missions**, **18 Side-Quests & Stretch Bosses**, and **6 Fast-Track Placement Trials** (`T1-SKIP` to `T6-SKIP`), with a 4-tier hint system (*Concept Primer* → *Socratic Prompt* → *Blueprint Skeleton* → *Worked Solution* + *Apply Reference Solution*).
+  - **25 Verified Reference Library ICs** (`NOT`, `ALU8`, `FIFO_8x8`, `BL16_CPU`, `BITPIO_CORE`, `PROTOCOL_ASIC_TOP`, and more), **4 Sandbox Labs** (*Logic & RTL*, *BL-16 Computer*, *Tiny Tapeout ASIC*, *Verilog Studio*), an interactive Campaign Map (`Cmd+M`), and crash-safe atomic persistence.
 
-- **Tiny Tapeout IHP 130nm Silicon Floorplan & Tapeout Exporter**
-  - Live **8×4 (32-tile, 32,000 standard-cell)** die floorplan visualizer with `ui_in`/`uo_out`/`uio` bond pads and area-budget gauge.
-  - Deterministic structural `NetlistHash` enforces the single-netlist multi-firmware ASIC rule: one fixed RTL hardware image running UART, SPI, I2C, and Mystery protocols via firmware swap on the 9-instruction cycle-exact **BitPIO** core.
-  - One-click **Export Tiny Tapeout Bundle** writes `tt_um_bitlevel_asic.v`, a ready-to-run `test.py` cocotb testbench, and `info.yaml`.
+- **Built-In VIM Modal Code Editor & External Editor Sync**
+  - Tree-sitter syntax-highlighted editor (`Cmd+B`) in **Split**, **Float**, or **Full** layouts for **Verilog RTL (`.v`)**, **BL-16 Assembly (`.asm`)**, **BitPIO Assembly (`.pio`)**, and **Tiny-C (`.c`)**.
+  - Optional built-in **VIM modal engine** (`Normal`, `Insert`, `Visual`, and `:w`/`:q`/`:wq` `Command` modes) plus a 3-pane **Tiny-C → IR → BL-16 ASM** compiler view.
+  - **One-Click "Open in Zed"** (also supports VS Code and `$EDITOR`): mirrors active source files to disk and hot-reloads on save via `notify` with hash-based echo suppression.
+
+- **Self-Contained Verilog Synthesizer, Linter, STA/CDC, Logic Analyzer & Tiny Tapeout Export**
+  - Rust Verilog-2005 / SystemVerilog-subset lexer, parser, hardware linter, gate-level synthesizer, source-span attribution, STA setup/hold & 2-FF CDC checks, and mutation fault-injection scoring.
+  - Multi-channel **Logic Analyzer** oscilloscope with time-travel scrubbing, **IEEE VCD export**, and wire-level decoders for **UART**, **SPI (Modes 0–3)**, **I2C**, **PS/2**, **JTAG**, **CAN**, **PWM**, **WS2812B**, and **Mystery Manchester**.
+  - **Tiny Tapeout IHP 130nm Floorplan** (`8×4` 32-tile, 32,000 standard-cell die visualizer), deterministic single-netlist multi-firmware `NetlistHash` enforcement on the 9-instruction **BitPIO** core, and one-click bundle export (`tt_um_bitlevel_asic.v`, `test.py`, `info.yaml`).
 
 ---
 
@@ -47,7 +49,7 @@
 | :--- | :--- | :--- |
 | **Tier 1** | **Combinational Logic** | NAND primitives, basic gates, Boolean minimization & K-maps, MUX/decoders, adders, shifters, 8-bit ALU |
 | **Tier 2** | **Sequential Logic & Timing** | SR/D latches, D flip-flops, registers, counters, register file, setup/hold timing, Moore/Mealy FSMs, 2-FF CDC sync, synchronous FIFO |
-| **Tier 3** | **Verilog RTL Bridge** | Schematic ↔ Verilog mirror, structural & behavioral RTL, latch/hazard linting, parameterized modules, mutation-scored testbenches, 16-bit RTL datapath |
+| **Tier 3** | **Verilog RTL Bridge** | Live Verilog → Hardware synthesis, structural & behavioral RTL, latch/hazard linting, parameterized modules, mutation-scored testbenches, 16-bit RTL datapath |
 | **Tier 4** | **CPU Architecture (`BL-16`)** | Phased 16-bit RISC datapath assembly, custom ISA opcode slots, single-cycle vs. 3-stage pipelined execution (forwarding, stalls, branch flush), cache concepts |
 | **Tier 5** | **Assembly & Tiny-C** | Two-pass BL-16 assembler, stack frames & recursion, MMIO & interrupts, Tiny-C → IR → ASM transparent compiler |
 | **Tier 6** | **ASIC Protocol Emulator** | 9-instruction cycle-exact `BitPIO` core (`.side()`, `[delay]`, OSR/ISR, TX/RX FIFOs, open-drain `pindirs`), single-netlist UART/SPI/I2C/Mystery verification, stretch bosses (PS/2, JTAG, CAN, USB-LS, 10M Ethernet), 32K-cell Tiny Tapeout export |
@@ -56,16 +58,16 @@
 
 ## Workspace Architecture
 
-BitLevel is organized as a 6-crate Rust 2024 workspace separating pure simulation/compiler crates from the native GPUI desktop application:
+BitLevel is organized as a 6-crate Rust 2024 workspace separating pure simulation and compiler crates from the native GPUI desktop application:
 
 | Crate | Purpose | Key Responsibilities |
 | :--- | :--- | :--- |
 | `crates/bitlevel-core` | Shared IR & Domain Model | 4-state `LogicBit`/`LogicVec`, canonical `Netlist` IR, deterministic `NetlistHash`, `SchematicGraph` & versioned `IC@vN`, `CellMetrics` (32K-cell budget), unified `Diagnostic`, `Bl16`/`BitPio` ISA encodings, `WaveformTrace` + VCD export, `Level`/`PlayerProgress` types |
 | `crates/bitlevel-sim` | Simulation & Protocol Engine | Compiled levelized 4-state `SimEngine` with O(1) time-travel snapshots, schematic DRC compiler, STA setup/hold & CDC analyzer, `Bl16Cpu` (single-cycle + 3-stage pipelined), cycle-exact `BitPioMachine`, wire-level protocol decoders & fixtures, unified verification harness |
-| `crates/bitlevel-hdl` | Verilog Frontend & Synthesizer | Self-contained Verilog-2005/SV-subset lexer, parser, hardware linter, gate-level synthesizer, bidirectional `Schematic`/`Netlist` → Verilog emitter, mutation fault injector, Tiny Tapeout bundle exporter |
+| `crates/bitlevel-hdl` | Verilog Frontend & Synthesizer | Self-contained Verilog-2005/SV-subset lexer, parser, hardware linter, gate-level synthesizer with `cell_spans` attribution, bidirectional `Schematic`/`Netlist` → Verilog emitter, mutation fault injector, Tiny Tapeout bundle exporter |
 | `crates/bitlevel-asm` | Assembler & Tiny-C Compiler | Two-pass BL-16 RISC assembler/disassembler with custom ISA remapping, BitPIO timing ISA assembler + reference protocol firmware, transparent Tiny-C → Three-Address IR → BL-16 compiler with line-span maps |
-| `crates/bitlevel-curriculum` | Campaign & Progress Store | 86-level declarative 6-tier campaign catalog, 4-tier progressive hints, 25 Reference Library ICs, Fast-Track placement trials, 3 sandbox presets, crash-safe atomic JSON `ProgressStore` |
-| `crates/bitlevel-ui` | Native GPUI Desktop App | `bitlevel` binary built on `gpui-kit`, Anodized Silicon Bench UI, vector ANSI `gate_shapes` & drag-and-drop `schematic_canvas`, built-in `vim_editor` + Split/Float Tree-sitter `code_editor`, live LED `truth_table_strip`, `hardware_displays` (7-Seg, 16×16 RGB, Serial CRT), `campaign_map` Constellation Map, `waveform_view` oscilloscope, `inspector_panel`, and `asic_floorplan` |
+| `crates/bitlevel-curriculum` | Campaign & Progress Store | 86-mission declarative 6-tier campaign catalog (`missions.rs`), 4-tier progressive hints, 25 Reference Library ICs, Fast-Track placement trials, 4 sandbox presets (including Verilog Studio), crash-safe atomic JSON `ProgressStore` |
+| `crates/bitlevel-ui` | Native GPUI Desktop App | `bitlevel` binary built on `gpui-kit`, Solder-Mask Flight Bench materials & bundled fonts, 72px `mission_bar`, KSP `parts_bay`, 45° copper `schematic_canvas`, `verilog_layout` engine, 26-machine `contraptions` bay & `payoff` runner, VIM `code_editor`, annunciator `truth_table_strip`, `campaign_map`, `waveform_view`, `inspector_panel`, and `asic_floorplan` |
 
 ---
 
@@ -92,35 +94,38 @@ cargo run -p bitlevel-ui
 # Full release build
 cargo run --release -p bitlevel-ui
 
-# Jump directly into a specific view, level, or sandbox
+# Jump directly into a specific view, mission, or sandbox
 cargo run -p bitlevel-ui -- --view campaign
-cargo run -p bitlevel-ui -- --view workbench --level T1-01
-cargo run -p bitlevel-ui -- --view asic --level T6-01
-cargo run -p bitlevel-ui -- --sandbox 0
+cargo run -p bitlevel-ui -- --view workbench --level 1.01
+cargo run -p bitlevel-ui -- --view workbench --level 3.01
+cargo run -p bitlevel-ui -- --view asic --level 6.01
+cargo run -p bitlevel-ui -- --sandbox 3
 ```
 
 #### CLI Launch Options
 
 | Flag | Values | Description |
 | :--- | :--- | :--- |
-| `--view` | `campaign`, `workbench`, `asic` | Open directly in the Campaign Tech-Tree, Workbench, or ASIC Die Floorplan |
-| `--level` | `<id>` (e.g., `T1-01`, `T6-01`) | Load a specific campaign level on startup |
-| `--sandbox` | `0`, `1`, `2` | Launch directly into Logic & RTL (`0`), BL-16 Computer (`1`), or Tiny Tapeout ASIC (`2`) Sandbox |
+| `--view` | `campaign`, `workbench`, `asic` | Open directly in the Campaign Map, Workbench, or ASIC Die Floorplan |
+| `--level` | `<id>` (e.g., `1.01`, `3.01`, `6.01`) | Load a specific campaign mission on startup |
+| `--sandbox` | `0`, `1`, `2`, `3` | Launch Logic & RTL (`0`), BL-16 Computer (`1`), Tiny Tapeout ASIC (`2`), or Verilog Studio (`3`) |
 
 ### Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Cmd+Enter` | Verify & Submit current level |
+| `Cmd+Enter` | Test & Verify current mission |
+| `Cmd+1` / `Cmd+2` / `Cmd+3` | Switch bench mode (`BUILD` / `VERILOG → HARDWARE` / `FIRMWARE`) |
 | `Cmd+B` / `Cmd+K` | Toggle Split / Float Code Editor (with optional VIM mode) |
-| `Cmd+M` / `Cmd+1` | Open Constellation Campaign Map |
-| `Cmd+2` / `Cmd+3` | Switch to Workbench / ASIC Die pop-out |
+| `Cmd+M` | Toggle Campaign Map |
 | `Cmd+W` | Toggle Logic Analyzer Waveform Oscilloscope |
-| `?` / `Cmd+/` | Toggle Guide & 4-tier Hints pop-out |
+| `Tab` | Collapse or expand the Hardware Parts Bay |
+| `1`–`6` | Jump to Parts Bay category slot (when not typing in code) |
+| `?` / `Cmd+/` | Toggle Mission Brief & 4-tier Hint Sheet |
 | `Cmd+E` | Open active source file in Zed (or configured external editor) |
-| `Cmd+Z` / `Cmd+Shift+Z` | Undo / Redo schematic edits (when not typing in a code editor) |
-| `Space` | Step simulation clock by 1 cycle (when not typing in a code editor) |
-| `Esc` | Dismiss active pop-out, float editor, banner, or wiring drag |
+| `Cmd+Z` / `Cmd+Shift+Z` | Undo / Redo schematic edits (when not typing in code) |
+| `Space` | Step simulation clock by 1 cycle (when not typing in code) |
+| `Esc` | Dismiss active overlay, brief sheet, float editor, or wiring drag |
 
 ### Lint Check
 
