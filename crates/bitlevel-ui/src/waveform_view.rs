@@ -129,32 +129,39 @@ pub(crate) fn format_signal_value(val: &LogicVec, radix: SignalRadix) -> String 
 
 /// Format a concise protocol frame label including printable ASCII/hex payload summary when helpful.
 pub(crate) fn format_protocol_frame_label(frame: &ProtocolFrame) -> String {
-    if !frame.label.trim().is_empty() {
-        return frame.label.clone();
-    }
-    let proto_tag = match frame.protocol {
-        ProtocolKind::Uart => "UART",
-        ProtocolKind::Spi => "SPI",
-        ProtocolKind::I2c => "I2C",
-        ProtocolKind::Pwm => "PWM",
-        ProtocolKind::Ws2812b => "WS2812",
-        ProtocolKind::Ps2 => "PS/2",
-        ProtocolKind::Jtag => "JTAG",
-        ProtocolKind::Swd => "SWD",
-        ProtocolKind::Can => "CAN",
-        ProtocolKind::UsbLs => "USB",
-        ProtocolKind::Ethernet10M => "ETH",
-        ProtocolKind::Mystery => "PROTO",
+    let base = if !frame.label.trim().is_empty() {
+        frame.label.clone()
+    } else {
+        let proto_tag = match frame.protocol {
+            ProtocolKind::Uart => "UART",
+            ProtocolKind::Spi => "SPI",
+            ProtocolKind::I2c => "I2C",
+            ProtocolKind::Pwm => "PWM",
+            ProtocolKind::Ws2812b => "WS2812",
+            ProtocolKind::Ps2 => "PS/2",
+            ProtocolKind::Jtag => "JTAG",
+            ProtocolKind::Swd => "SWD",
+            ProtocolKind::Can => "CAN",
+            ProtocolKind::UsbLs => "USB",
+            ProtocolKind::Ethernet10M => "ETH",
+            ProtocolKind::Mystery => "PROTO",
+        };
+
+        if let Some(&b) = frame.payload_bytes.first() {
+            if (0x20..=0x7E).contains(&b) {
+                format!("{proto_tag} '{}' 0x{:02X}", b as char, b)
+            } else {
+                format!("{proto_tag} 0x{:02X}", b)
+            }
+        } else {
+            proto_tag.into()
+        }
     };
 
-    if let Some(&b) = frame.payload_bytes.first() {
-        if (0x20..=0x7E).contains(&b) {
-            format!("{proto_tag} '{}' 0x{:02X}", b as char, b)
-        } else {
-            format!("{proto_tag} 0x{:02X}", b)
-        }
+    if frame.is_error && !base.starts_with("ERR") {
+        format!("ERR: {base}")
     } else {
-        proto_tag.into()
+        base
     }
 }
 
@@ -235,6 +242,7 @@ fn paint_text(
     let _ = line.paint(origin, px(font_size * 1.25), TextAlign::Left, None, window, cx);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_centered_clipped_text(
     window: &mut Window,
     cx: &mut App,
@@ -752,6 +760,7 @@ fn render_oscilloscope_toolbar(
     let sig_count = app.controller.waveform.signals.len();
     let frame_count = app.controller.protocol_frames.len();
     let scrub_cycle = app.controller.scrub_cycle;
+    let hovered_cycle = ui_state.read(cx).hovered_cycle;
     let display_cycle = scrub_cycle.unwrap_or_else(|| total_cycles.saturating_sub(1));
 
     let ui_zoom_out = ui_state.clone();
@@ -764,21 +773,25 @@ fn render_oscilloscope_toolbar(
         .justify_between()
         .gap_2()
         .px_3()
-        .py(px(5.0))
+        .py_1()
+        .min_w_0()
+        .overflow_hidden()
         .bg(rgb(theme::BG_TOOLBAR))
         .border_b_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
-            // Left: Title + Cycle Counter + Scrub indicator
+            // Left: Title + Cycle Counter + Scrub / Hover indicator
             div()
                 .h_flex()
                 .items_center()
                 .gap_2()
+                .min_w_0()
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_SECONDARY))
+                        .whitespace_nowrap()
                         .child("WAVEFORM"),
                 )
                 .child(
@@ -796,6 +809,7 @@ fn render_oscilloscope_toolbar(
                         .text_xs()
                         .font_family("Menlo")
                         .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
                         .text_color(rgb(if scrub_cycle.is_some() {
                             SCRUB_CURSOR_HEX
                         } else {
@@ -804,22 +818,38 @@ fn render_oscilloscope_toolbar(
                         .child(format!("Cycle {display_cycle} / {total_cycles}")),
                 )
                 .children(scrub_cycle.map(|_| {
-                    theme::action_btn("wf-live-head", "Return Live", Some(SCRUB_CURSOR_HEX))
+                    theme::action_btn("wf-live-head", "Return to live", Some(SCRUB_CURSOR_HEX))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.controller.scrub_to_cycle(None);
                             cx.notify();
                         }))
                 }))
+                .children(hovered_cycle.filter(|&hc| Some(hc) != scrub_cycle && total_cycles > 0).map(
+                    |hc| {
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .bg(rgb(theme::BG_SURFACE))
+                            .text_size(px(10.0))
+                            .font_family("Menlo")
+                            .whitespace_nowrap()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("Cursor @{hc}"))
+                    },
+                ))
                 .child(
                     div()
                         .text_size(px(10.0))
+                        .font_family("Menlo")
+                        .whitespace_nowrap()
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(format!("{sig_count} ch")),
                 )
                 .children((frame_count > 0).then(|| {
                     theme::badge(
                         format!(
-                            "{frame_count} decoded {}",
+                            "{frame_count} {}",
                             if frame_count == 1 { "frame" } else { "frames" }
                         ),
                         rgb(0x2DD4BF),
@@ -827,25 +857,24 @@ fn render_oscilloscope_toolbar(
                 })),
         )
         .child(
-            // Center: Stepping Transport Controls
+            // Center: Stepping Transport Controls (restrained default emphasis)
             div()
                 .h_flex()
                 .items_center()
                 .gap_1()
+                .flex_shrink_0()
                 .child(theme::action_btn("wf-step-1", "Step +1", None).on_click(cx.listener(
                     |app, _, _, cx| {
                         app.controller.step_clock();
                         cx.notify();
                     },
                 )))
-                .child(
-                    theme::action_btn("wf-run-16", "Run +16", Some(SIG_ONE_HEX)).on_click(
-                        cx.listener(|app, _, _, cx| {
-                            app.controller.run_cycles(16);
-                            cx.notify();
-                        }),
-                    ),
-                )
+                .child(theme::action_btn("wf-run-16", "Run +16", None).on_click(cx.listener(
+                    |app, _, _, cx| {
+                        app.controller.run_cycles(16);
+                        cx.notify();
+                    },
+                )))
                 .child(theme::action_btn("wf-run-64", "Run +64", None).on_click(cx.listener(
                     |app, _, _, cx| {
                         app.controller.run_cycles(64);
@@ -865,6 +894,7 @@ fn render_oscilloscope_toolbar(
                 .h_flex()
                 .items_center()
                 .gap_1()
+                .flex_shrink_0()
                 .child(theme::action_btn("wf-zoom-out", "−", None).on_click(cx.listener(
                     move |_app, _, _, cx| {
                         ui_zoom_out.update(cx, |s, _| {
@@ -895,12 +925,12 @@ fn render_oscilloscope_toolbar(
                         cx.notify();
                     },
                 )))
-                .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(theme::BORDER_SUBTLE)))
+                .child(div().w(px(1.0)).h_4().mx_1().bg(rgb(theme::BORDER_SUBTLE)))
                 .child(
                     theme::action_btn("wf-export-vcd", "Export VCD", None).on_click(cx.listener(
                         |app, _, _, cx| match app.controller.export_vcd(None) {
                             Ok(path) => app.set_status(
-                                format!("Exported IEEE VCD waveform to {}", path.display()),
+                                format!("Exported IEEE VCD waveform to {}.", path.display()),
                                 false,
                                 cx,
                             ),
@@ -920,6 +950,7 @@ fn render_signal_gutter(
     let mut gutter = div()
         .v_flex()
         .w(px(GUTTER_W))
+        .flex_shrink_0()
         .bg(rgb(theme::BG_SURFACE))
         .border_r_1()
         .border_color(rgb(theme::BORDER_DEFAULT))
@@ -1010,9 +1041,15 @@ fn render_signal_gutter(
                         .h_flex()
                         .items_center()
                         .gap_1()
+                        .min_w_0()
+                        .flex_1()
                         .overflow_hidden()
                         .child(
                             div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_xs()
                                 .font_family("Menlo")
                                 .font_weight(FontWeight::MEDIUM)
@@ -1021,6 +1058,7 @@ fn render_signal_gutter(
                         )
                         .children((sig.width > 1).then(|| {
                             div()
+                                .flex_shrink_0()
                                 .px_1()
                                 .rounded_sm()
                                 .bg(rgb(theme::BG_PANEL))
@@ -1032,6 +1070,7 @@ fn render_signal_gutter(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .px(px(5.0))
                         .py(px(1.0))
                         .rounded_sm()
@@ -1041,6 +1080,7 @@ fn render_signal_gutter(
                         .text_size(px(10.5))
                         .font_family("Menlo")
                         .font_weight(FontWeight::BOLD)
+                        .whitespace_nowrap()
                         .text_color(rgb(val_col))
                         .child(val_text),
                 ),
@@ -1063,15 +1103,15 @@ fn render_empty_state(cx: &mut Context<BitLevelApp>) -> impl IntoElement {
         .child(
             div()
                 .text_xs()
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme::TEXT_PRIMARY))
-                .child("Logic Analyzer Ready — No Cycles Captured Yet"),
+                .child("No waveform cycles captured"),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Step the clock or run a 16-cycle burst to record live 4-state digital waveforms and decode UART / SPI / I2C frames."),
+                .child("Step the clock or run a 16-cycle burst to record live 4-state digital waveforms and decode UART, SPI, or I2C frames."),
         )
         .child(
             div()
@@ -1080,14 +1120,14 @@ fn render_empty_state(cx: &mut Context<BitLevelApp>) -> impl IntoElement {
                 .gap_2()
                 .pt_1()
                 .child(
-                    theme::action_btn("wf-empty-run-16", "Run 16 Cycles", Some(SIG_ONE_HEX))
+                    theme::action_btn("wf-empty-run-16", "Run 16 cycles", Some(SIG_ONE_HEX))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.controller.run_cycles(16);
                             cx.notify();
                         })),
                 )
                 .child(
-                    theme::action_btn("wf-empty-step-1", "Step +1 Cycle", None).on_click(
+                    theme::action_btn("wf-empty-step-1", "Step +1", None).on_click(
                         cx.listener(|app, _, _, cx| {
                             app.controller.step_clock();
                             cx.notify();
@@ -1169,9 +1209,10 @@ pub fn render(
         let trace_canvas = div()
             .id("waveform-trace-canvas")
             .flex_1()
+            .min_w_0()
             .h(px(content_h.max(120.0)))
             .bg(rgb(SCOPE_BG))
-            .cursor_pointer()
+            .cursor(CursorStyle::ResizeLeftRight)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |app, ev: &MouseDownEvent, _window, cx| {
@@ -1272,12 +1313,15 @@ pub fn render(
         div()
             .id("waveform-scroll-body")
             .flex_1()
+            .min_w_0()
+            .min_h_0()
             .size_full()
             .overflow_y_scroll()
             .child(
                 div()
                     .h_flex()
                     .w_full()
+                    .min_w_0()
                     .min_h(px(content_h.max(120.0)))
                     .child(gutter)
                     .child(trace_canvas),
@@ -1288,6 +1332,8 @@ pub fn render(
     div()
         .v_flex()
         .size_full()
+        .min_w_0()
+        .min_h_0()
         .bg(rgb(SCOPE_BG))
         .border_t_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
@@ -1352,6 +1398,11 @@ mod tests {
             error_reason: None,
         };
         assert_eq!(format_protocol_frame_label(&frame), "UART 'A' 0x41");
+        let err_frame = ProtocolFrame {
+            is_error: true,
+            ..frame
+        };
+        assert_eq!(format_protocol_frame_label(&err_frame), "ERR: UART 'A' 0x41");
         assert!(choose_tick_step(10.0) >= 5);
         assert_eq!(choose_tick_step(50.0), 1);
     }

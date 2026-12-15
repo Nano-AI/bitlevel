@@ -1,6 +1,6 @@
-//! Root GPUI application view (`BitLevelApp`) coordinating top-level navigation chrome,
-//! resizable workbench docks, embedded code editors, external editor hot-reload polling,
-//! and Phase 3B view modules.
+//! Root GPUI application view (`BitLevelApp`) coordinating native macOS window chrome,
+//! keyboard shortcuts, CLI launch routing, resizable workbench docks, embedded code editors,
+//! external editor hot-reload polling, and Phase 3B view modules.
 
 use crate::asic_floorplan;
 use crate::code_editor;
@@ -19,6 +19,99 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
+
+gpui_kit::actions!(
+    bitlevel,
+    [
+        VerifyLevel,
+        ViewCampaignTree,
+        ViewWorkbench,
+        ViewAsicDie,
+        OpenExternalEditor,
+        QuitApp,
+    ]
+);
+
+/// Register native macOS / cross-platform command shortcuts for BitLevel.
+///
+/// Global commands (`Cmd+Enter`, `Cmd+1/2/3`, `Cmd+E`, `Cmd+Q`) work anywhere in the window.
+/// Context-sensitive workspace keys (`Space` step clock, `Cmd+Z` / `Cmd+Shift+Z` schematic undo/redo)
+/// are handled in [`BitLevelApp::handle_key_down`] only when no embedded code editor is focused so
+/// typing and editing inside Verilog / ASM / Tiny-C buffers is never intercepted.
+pub fn register_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-enter", VerifyLevel, Some("BitLevelApp")),
+        KeyBinding::new("ctrl-enter", VerifyLevel, Some("BitLevelApp")),
+        KeyBinding::new("cmd-1", ViewCampaignTree, Some("BitLevelApp")),
+        KeyBinding::new("cmd-2", ViewWorkbench, Some("BitLevelApp")),
+        KeyBinding::new("cmd-3", ViewAsicDie, Some("BitLevelApp")),
+        KeyBinding::new("cmd-e", OpenExternalEditor, Some("BitLevelApp")),
+        KeyBinding::new("cmd-q", QuitApp, Some("BitLevelApp")),
+    ]);
+}
+
+/// Optional CLI launch view target (`--view <campaign|workbench|asic>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchView {
+    Campaign,
+    Workbench,
+    Asic,
+}
+
+/// Optional CLI launch configuration parsed from `std::env::args()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchConfig {
+    pub level_id: Option<LevelId>,
+    pub initial_view: Option<LaunchView>,
+    pub sandbox_idx: Option<usize>,
+}
+
+impl LaunchConfig {
+    /// Parse `--level <id>`, `--view <campaign|workbench|asic>`, and `--sandbox <0|1|2>`.
+    pub fn from_args<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut cfg = Self::default();
+        let mut iter = args.into_iter().map(|s| s.as_ref().to_string());
+        while let Some(arg) = iter.next() {
+            if let Some(val) = arg.strip_prefix("--level=") {
+                if !val.trim().is_empty() {
+                    cfg.level_id = Some(LevelId::new(val.trim()));
+                }
+            } else if arg == "--level" {
+                if let Some(val) = iter.next()
+                    && !val.trim().is_empty()
+                {
+                    cfg.level_id = Some(LevelId::new(val.trim()));
+                }
+            } else if let Some(val) = arg.strip_prefix("--view=") {
+                cfg.initial_view = parse_launch_view(val);
+            } else if arg == "--view" {
+                if let Some(val) = iter.next() {
+                    cfg.initial_view = parse_launch_view(&val);
+                }
+            } else if let Some(val) = arg.strip_prefix("--sandbox=") {
+                cfg.sandbox_idx = val.trim().parse::<usize>().ok();
+            } else if arg == "--sandbox"
+                && let Some(val) = iter.next()
+            {
+                cfg.sandbox_idx = val.trim().parse::<usize>().ok();
+            }
+        }
+        cfg
+    }
+}
+
+fn parse_launch_view(raw: &str) -> Option<LaunchView> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "campaign" | "tree" | "tech-tree" => Some(LaunchView::Campaign),
+        "workbench" | "work" | "editor" | "schematic" => Some(LaunchView::Workbench),
+        "asic" | "die" | "floorplan" => Some(LaunchView::Asic),
+        _ => None,
+    }
+}
 
 /// Transient status bar notification shown after exports, external-editor sync, or verification.
 #[derive(Debug, Clone)]
@@ -39,9 +132,9 @@ pub enum CenterViewMode {
 impl CenterViewMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Schematic => "Schematic Canvas",
+            Self::Schematic => "Schematic",
             Self::Code => "Code Editor",
-            Self::SplitSchematicCode => "Split Schematic + Code",
+            Self::SplitSchematicCode => "Split View",
             Self::AsicFloorplan => "ASIC Floorplan",
         }
     }
@@ -68,6 +161,14 @@ pub struct BitLevelApp {
 
 impl BitLevelApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_config(LaunchConfig::default(), window, cx)
+    }
+
+    pub fn new_with_config(
+        launch: LaunchConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let controller = GameController::new();
         let initial_v = controller.verilog_source.clone();
         let initial_asm = controller.asm_source.clone();
@@ -96,6 +197,7 @@ impl BitLevelApp {
         });
 
         let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
 
         // Background timer polling external editor saves (Zed / VS Code) every 250ms
         cx.spawn_in(window, async move |this, cx| {
@@ -118,7 +220,7 @@ impl BitLevelApp {
         })
         .detach();
 
-        Self {
+        let mut app = Self {
             controller,
             verilog_editor,
             asm_editor,
@@ -133,7 +235,59 @@ impl BitLevelApp {
             selected_tier_filter: None,
             center_view_mode: CenterViewMode::Schematic,
             focus_handle,
+        };
+
+        // Apply optional CLI launch flags (--sandbox, --level, --view)
+        if let Some(sandbox_idx) = launch.sandbox_idx {
+            app.select_sandbox(sandbox_idx, window, cx);
+        } else if let Some(level_id) = launch.level_id {
+            if app.controller.catalog.iter().any(|l| l.id == level_id) {
+                app.select_level(level_id, window, cx);
+            } else {
+                app.set_status(
+                    format!("Unknown CLI level '{}'. Opened Campaign Tree.", level_id),
+                    true,
+                    cx,
+                );
+            }
         }
+
+        if let Some(view) = launch.initial_view {
+            match view {
+                LaunchView::Campaign => {
+                    app.controller.screen = AppScreen::TechTree;
+                }
+                LaunchView::Workbench => {
+                    if app.controller.screen == AppScreen::TechTree {
+                        app.controller.screen = AppScreen::Workbench;
+                    }
+                    if app.center_view_mode == CenterViewMode::AsicFloorplan {
+                        app.center_view_mode = CenterViewMode::Schematic;
+                    }
+                }
+                LaunchView::Asic => {
+                    if app.controller.screen == AppScreen::TechTree {
+                        app.controller.screen = AppScreen::Workbench;
+                    }
+                    app.center_view_mode = CenterViewMode::AsicFloorplan;
+                    app.show_asic_floorplan = true;
+                }
+            }
+        }
+
+        app
+    }
+
+    /// Returns `true` if any of the embedded rope code editors currently holds keyboard focus.
+    pub fn is_code_editor_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.verilog_editor,
+            &self.asm_editor,
+            &self.pio_editor,
+            &self.tiny_c_editor,
+        ]
+        .iter()
+        .any(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
     }
 
     /// Return the embedded [`EditorState`] entity corresponding to `tab`.
@@ -195,6 +349,7 @@ impl BitLevelApp {
 
         self.sync_editors_from_controller(window, cx);
         self.status_banner = None;
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -210,6 +365,7 @@ impl BitLevelApp {
         };
         self.sync_editors_from_controller(window, cx);
         self.status_banner = None;
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -251,7 +407,7 @@ impl BitLevelApp {
             } else {
                 self.set_status(
                     format!(
-                        "Level {} is locked — clear current prerequisites or enable Free Explore in Tech Tree.",
+                        "Level {} is locked. Clear its prerequisites or enable Free Explore in the Campaign Tree.",
                         next_id
                     ),
                     true,
@@ -274,18 +430,20 @@ impl BitLevelApp {
         self.controller.last_verification = None;
         self.controller.sync_and_simulate();
         self.sync_editors_from_controller(window, cx);
-        self.set_status("Reset workspace to starter template.", false, cx);
+        self.set_status("Workspace reset to starter template.", false, cx);
     }
 
     /// Apply the level's worked reference skeleton/solution so learners can inspect working code.
     pub fn apply_reference_solution(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.controller.load_reference_solution();
-        if self.controller.active_tab.is_code_tab() && self.center_view_mode == CenterViewMode::Schematic {
+        if self.controller.active_tab.is_code_tab()
+            && self.center_view_mode == CenterViewMode::Schematic
+        {
             self.center_view_mode = CenterViewMode::Code;
         }
         self.sync_editors_from_controller(window, cx);
         self.set_status(
-            "Loaded reference solution — inspect, run simulation, or click Verify & Submit.",
+            "Reference solution loaded. Inspect the design or press Verify to run checks.",
             false,
             cx,
         );
@@ -298,7 +456,7 @@ impl BitLevelApp {
         if report.passed {
             self.set_status(
                 format!(
-                    "Verified PASS ({}/{}) — {} medal(s) earned!",
+                    "Verification passed ({}/{} checks, {} medal(s)).",
                     report.passed_tests,
                     report.total_tests,
                     report.earned_medals.len()
@@ -309,7 +467,7 @@ impl BitLevelApp {
         } else {
             self.set_status(
                 format!(
-                    "Verification failed ({}/{} passed) — inspect test vectors & waveform.",
+                    "Verification failed ({}/{} passed). Inspect the failing test vectors and waveform.",
                     report.passed_tests, report.total_tests
                 ),
                 true,
@@ -335,7 +493,7 @@ impl BitLevelApp {
             Ok(path) => {
                 let name = self.external_editor.detected_editor().display_name();
                 self.set_status(
-                    format!("Opened {} in {name} (live hot-reload active)", path.display()),
+                    format!("Opened {} in {name}. Live hot-reload is active.", path.display()),
                     false,
                     cx,
                 );
@@ -358,7 +516,7 @@ impl BitLevelApp {
             ed.update(cx, |state, cx| state.set_value(update.content, window, cx));
             self.controller.compile_code();
             self.set_status(
-                format!("Hot-reloaded {} from external editor", update.path.display()),
+                format!("Reloaded {} from external editor.", update.path.display()),
                 false,
                 cx,
             );
@@ -372,6 +530,44 @@ impl BitLevelApp {
             is_error,
         });
         cx.notify();
+    }
+
+    fn handle_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Never intercept Space or Cmd+Z while typing inside a code editor buffer.
+        if self.is_code_editor_focused(window, cx) {
+            return;
+        }
+
+        let key = ev.keystroke.key.as_str();
+        let mods = &ev.keystroke.modifiers;
+
+        if key == "escape" && self.status_banner.is_some() {
+            self.status_banner = None;
+            cx.notify();
+            return;
+        }
+
+        if key == "space" && !mods.platform && !mods.control && !mods.alt {
+            if self.controller.screen != AppScreen::TechTree {
+                self.controller.step_clock();
+                cx.notify();
+            }
+            return;
+        }
+
+        if (mods.platform || mods.control) && key.eq_ignore_ascii_case("z") {
+            if mods.shift {
+                self.controller.redo();
+            } else {
+                self.controller.undo();
+            }
+            cx.notify();
+        }
     }
 
     fn render_top_nav(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -404,27 +600,28 @@ impl BitLevelApp {
             .h_flex()
             .justify_between()
             .items_center()
-            .h(px(44.0))
+            .h_10()
             .px_3()
             .gap_3()
             .bg(rgb(theme::BG_TOOLBAR))
             .border_b_1()
             .border_color(rgb(theme::BORDER_DEFAULT))
-            // Left: Brand + Primary Screen Switchers
+            // Left: Brand + Segmented Primary View Switcher (⌘1 / ⌘2 / ⌘3)
             .child(
                 div()
                     .h_flex()
                     .items_center()
                     .gap_2()
+                    .flex_shrink_0()
                     .child(
                         div()
                             .h_flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .pr_2()
                             .child(
                                 div()
-                                    .size(px(8.0))
+                                    .size_2()
                                     .rounded_full()
                                     .bg(rgb(theme::ACCENT_PRIMARY)),
                             )
@@ -437,58 +634,48 @@ impl BitLevelApp {
                             ),
                     )
                     .child(
-                        theme::action_btn(
-                            "nav-campaign-tree",
-                            "Campaign Tree",
-                            if is_tree {
-                                Some(theme::ACCENT_PRIMARY)
-                            } else {
-                                None
-                            },
-                        )
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.controller.screen = AppScreen::TechTree;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        theme::action_btn(
-                            "nav-workbench",
-                            "Workbench",
-                            if is_workbench {
-                                Some(theme::ACCENT_PRIMARY)
-                            } else {
-                                None
-                            },
-                        )
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            if app.controller.screen == AppScreen::TechTree {
-                                app.controller.screen = AppScreen::Workbench;
-                            }
-                            if app.center_view_mode == CenterViewMode::AsicFloorplan {
-                                app.center_view_mode = CenterViewMode::Schematic;
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        theme::action_btn(
-                            "nav-asic-die",
-                            "ASIC Die",
-                            if is_asic_view {
-                                Some(theme::MEDAL_SILICON)
-                            } else {
-                                None
-                            },
-                        )
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            if app.controller.screen == AppScreen::TechTree {
-                                app.controller.screen = AppScreen::Workbench;
-                            }
-                            app.center_view_mode = CenterViewMode::AsicFloorplan;
-                            app.show_asic_floorplan = true;
-                            cx.notify();
-                        })),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .p_0p5()
+                            .gap_0p5()
+                            .rounded_md()
+                            .bg(rgb(theme::BG_VOID))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .child(
+                                theme::ghost_btn("nav-campaign-tree", "Campaign", is_tree)
+                                    .child(theme::kbd_cap("⌘1", false))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.controller.screen = AppScreen::TechTree;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                theme::ghost_btn("nav-workbench", "Workbench", is_workbench)
+                                    .child(theme::kbd_cap("⌘2", false))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if app.controller.screen == AppScreen::TechTree {
+                                            app.controller.screen = AppScreen::Workbench;
+                                        }
+                                        if app.center_view_mode == CenterViewMode::AsicFloorplan {
+                                            app.center_view_mode = CenterViewMode::Schematic;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                theme::ghost_btn("nav-asic-die", "ASIC Die", is_asic_view)
+                                    .child(theme::kbd_cap("⌘3", false))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if app.controller.screen == AppScreen::TechTree {
+                                            app.controller.screen = AppScreen::Workbench;
+                                        }
+                                        app.center_view_mode = CenterViewMode::AsicFloorplan;
+                                        app.show_asic_floorplan = true;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             // Center: Active Level Breadcrumb + Prev/Next Navigation
@@ -496,10 +683,12 @@ impl BitLevelApp {
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(
-                        theme::action_btn("nav-prev-lvl", "← Prev", None)
-                            .opacity(if has_prev { 1.0 } else { 0.45 })
+                        theme::ghost_btn("nav-prev-lvl", "←", false)
+                            .opacity(if has_prev { 1.0 } else { 0.4 })
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.navigate_prev_level(window, cx);
                             })),
@@ -509,100 +698,90 @@ impl BitLevelApp {
                             .h_flex()
                             .items_center()
                             .gap_2()
-                            .px_3()
-                            .py(px(4.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .h_7()
+                            .px_2p5()
                             .rounded_sm()
                             .bg(rgb(theme::BG_SURFACE))
                             .border_1()
-                            .border_color(rgb(theme::BORDER_DEFAULT))
-                            .child(div().size(px(7.0)).rounded_full().bg(tier_accent))
+                            .border_color(rgb(theme::BORDER_SUBTLE))
                             .child(
                                 div()
+                                    .size(px(7.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(tier_accent),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                     .child(level_breadcrumb),
                             ),
                     )
                     .child(
-                        theme::action_btn("nav-next-lvl", "Next →", None)
-                            .opacity(if has_next { 1.0 } else { 0.45 })
+                        theme::ghost_btn("nav-next-lvl", "→", false)
+                            .opacity(if has_next { 1.0 } else { 0.4 })
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.navigate_next_level(window, cx);
                             })),
                     ),
             )
-            // Right: Dock Toggles, Open in Zed, Verify CTA, XP/Medals Pill
+            // Right: Quiet Dock Toggles, Open in Zed (⌘E), Single Primary Verify CTA (⌘⏎), XP
             .child(
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
+                    .flex_shrink_0()
                     .when(!is_tree, |bar| {
                         bar.child(
-                            theme::action_btn(
-                                "toggle-lesson",
-                                "Lesson",
-                                if self.show_lesson_drawer {
-                                    Some(theme::BG_ACTIVE)
-                                } else {
-                                    None
-                                },
-                            )
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.show_lesson_drawer = !app.show_lesson_drawer;
-                                cx.notify();
-                            })),
+                            theme::ghost_btn("toggle-lesson", "Lesson", self.show_lesson_drawer)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.show_lesson_drawer = !app.show_lesson_drawer;
+                                    cx.notify();
+                                })),
                         )
                         .child(
-                            theme::action_btn(
-                                "toggle-wave",
-                                "Wave",
-                                if self.show_waveform_dock {
-                                    Some(theme::BG_ACTIVE)
-                                } else {
-                                    None
-                                },
-                            )
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.show_waveform_dock = !app.show_waveform_dock;
-                                cx.notify();
-                            })),
+                            theme::ghost_btn("toggle-wave", "Wave", self.show_waveform_dock)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.show_waveform_dock = !app.show_waveform_dock;
+                                    cx.notify();
+                                })),
                         )
                         .child(
-                            theme::action_btn(
+                            theme::ghost_btn(
                                 "toggle-insp",
                                 "Inspector",
-                                if self.show_inspector_dock {
-                                    Some(theme::BG_ACTIVE)
-                                } else {
-                                    None
-                                },
+                                self.show_inspector_dock,
                             )
-                            .text_color(rgb(theme::TEXT_PRIMARY))
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.show_inspector_dock = !app.show_inspector_dock;
                                 cx.notify();
                             })),
                         )
+                        .child(div().w(px(1.0)).h_4().bg(rgb(theme::BORDER_SUBTLE)))
                     })
                     .child(
                         theme::action_btn("top-open-zed", format!("Open in {ext_name}"), None)
+                            .child(theme::kbd_cap("⌘E", false))
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.open_active_in_external_editor(cx);
                             })),
                     )
                     .child(
-                        theme::action_btn(
-                            "top-verify-btn",
-                            "Verify & Submit",
-                            Some(theme::SUCCESS),
-                        )
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.run_verify(window, cx);
-                        })),
+                        theme::action_btn("top-verify-btn", "Verify", Some(theme::SUCCESS))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(theme::kbd_cap("⌘⏎", true))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.run_verify(window, cx);
+                            })),
                     )
                     .child(theme::icon_pill(
                         format!("{} XP • {}★", summary.total_xp, summary.total_medals),
@@ -620,8 +799,9 @@ impl BitLevelApp {
             .h_flex()
             .justify_between()
             .items_center()
+            .h_8()
             .px_3()
-            .py(px(5.0))
+            .gap_2()
             .bg(rgb(theme::BG_SURFACE))
             .border_b_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
@@ -635,13 +815,8 @@ impl BitLevelApp {
                     ]
                     .into_iter()
                     .map(|m| {
-                        let accent = if m == mode {
-                            Some(theme::ACCENT_PRIMARY)
-                        } else {
-                            None
-                        };
                         let id: SharedString = format!("center-mode-{m:?}").into();
-                        theme::action_btn(id, m.label(), accent).on_click(cx.listener(
+                        theme::ghost_btn(id, m.label(), m == mode).on_click(cx.listener(
                             move |app, _, _, cx| {
                                 app.pull_active_editor_into_controller(cx);
                                 app.center_view_mode = m;
@@ -666,43 +841,54 @@ impl BitLevelApp {
                 ),
             )
             .child(
-                div().h_flex().items_center().gap_1().children(
-                    [
-                        EditorTab::Verilog,
-                        EditorTab::Bl16Asm,
-                        EditorTab::BitPioAsm,
-                        EditorTab::TinyC,
-                    ]
-                    .into_iter()
-                    .map(|tab| {
-                        let selected = tab == active_tab
-                            && matches!(
-                                mode,
-                                CenterViewMode::Code | CenterViewMode::SplitSchematicCode
-                            );
-                        let id: SharedString = format!("sub-lang-{tab:?}").into();
-                        theme::action_btn(
-                            id,
-                            tab.label(),
-                            if selected {
-                                Some(theme::ACCENT_SECONDARY)
-                            } else {
-                                None
-                            },
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.pull_active_editor_into_controller(cx);
-                            app.controller.active_tab = tab;
-                            if app.center_view_mode == CenterViewMode::Schematic
-                                || app.center_view_mode == CenterViewMode::AsicFloorplan
-                            {
-                                app.center_view_mode = CenterViewMode::Code;
-                            }
-                            app.controller.sync_and_simulate();
-                            cx.notify();
-                        }))
-                    }),
-                ),
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .children(
+                        [
+                            EditorTab::Verilog,
+                            EditorTab::Bl16Asm,
+                            EditorTab::BitPioAsm,
+                            EditorTab::TinyC,
+                        ]
+                        .into_iter()
+                        .map(|tab| {
+                            let selected = tab == active_tab
+                                && matches!(
+                                    mode,
+                                    CenterViewMode::Code | CenterViewMode::SplitSchematicCode
+                                );
+                            let id: SharedString = format!("sub-lang-{tab:?}").into();
+                            theme::ghost_btn(id, tab.label(), selected).on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    app.pull_active_editor_into_controller(cx);
+                                    app.controller.active_tab = tab;
+                                    if app.center_view_mode == CenterViewMode::Schematic
+                                        || app.center_view_mode == CenterViewMode::AsicFloorplan
+                                    {
+                                        app.center_view_mode = CenterViewMode::Code;
+                                    }
+                                    app.controller.sync_and_simulate();
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .pl_2()
+                            .child(theme::kbd_cap("Space", false))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child("Step"),
+                            ),
+                    ),
             )
     }
 
@@ -720,8 +906,18 @@ impl BitLevelApp {
         let center_pane = div()
             .v_flex()
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .child(self.render_center_mode_bar(cx))
-            .child(div().flex_1().size_full().overflow_hidden().child(center_body));
+            .child(
+                div()
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(center_body),
+            );
 
         let center_with_wave: AnyElement = if self.show_waveform_dock {
             v_resizable("workbench-center-rows")
@@ -747,19 +943,24 @@ impl BitLevelApp {
         cols = cols.child(resizable_panel().child(center_with_wave));
 
         if self.show_inspector_dock {
-            let mut right_col = div()
-                .v_flex()
-                .size_full()
-                .child(
-                    div()
-                        .flex_1()
-                        .size_full()
-                        .overflow_hidden()
-                        .child(inspector_panel::render(self, window, cx)),
-                );
-            if self.show_asic_floorplan && self.center_view_mode != CenterViewMode::AsicFloorplan {
-                right_col = right_col.child(asic_floorplan::render(self, window, cx));
-            }
+            let right_col: AnyElement = if self.show_asic_floorplan
+                && self.center_view_mode != CenterViewMode::AsicFloorplan
+            {
+                v_resizable("workbench-right-rows")
+                    .child(resizable_panel().child(inspector_panel::render(self, window, cx)))
+                    .child(
+                        resizable_panel()
+                            .size(px(280.0))
+                            .child(asic_floorplan::render(self, window, cx)),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(inspector_panel::render(self, window, cx))
+                    .into_any_element()
+            };
             cols = cols.child(resizable_panel().size(px(320.0)).child(right_col));
         }
 
@@ -785,7 +986,7 @@ impl Render for BitLevelApp {
                 .justify_between()
                 .items_center()
                 .px_3()
-                .py(px(5.0))
+                .py_1()
                 .bg(rgb(theme::BG_VOID))
                 .border_t_1()
                 .border_color(accent)
@@ -803,7 +1004,6 @@ impl Render for BitLevelApp {
                         .px_2()
                         .text_xs()
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .cursor_pointer()
                         .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.status_banner = None;
@@ -818,9 +1018,51 @@ impl Render for BitLevelApp {
             .size_full()
             .bg(rgb(theme::BG_VOID))
             .text_color(rgb(theme::TEXT_PRIMARY))
+            .key_context("BitLevelApp")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|app, _: &VerifyLevel, window, cx| {
+                app.run_verify(window, cx);
+            }))
+            .on_action(cx.listener(|app, _: &ViewCampaignTree, _, cx| {
+                app.controller.screen = AppScreen::TechTree;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|app, _: &ViewWorkbench, _, cx| {
+                if app.controller.screen == AppScreen::TechTree {
+                    app.controller.screen = AppScreen::Workbench;
+                }
+                if app.center_view_mode == CenterViewMode::AsicFloorplan {
+                    app.center_view_mode = CenterViewMode::Schematic;
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|app, _: &ViewAsicDie, _, cx| {
+                if app.controller.screen == AppScreen::TechTree {
+                    app.controller.screen = AppScreen::Workbench;
+                }
+                app.center_view_mode = CenterViewMode::AsicFloorplan;
+                app.show_asic_floorplan = true;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|app, _: &OpenExternalEditor, _, cx| {
+                app.open_active_in_external_editor(cx);
+            }))
+            .on_action(cx.listener(|_app, _: &QuitApp, _, cx| {
+                cx.quit();
+            }))
+            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
+                app.handle_key_down(ev, window, cx);
+            }))
             .child(self.render_top_nav(cx))
-            .child(div().flex_1().size_full().overflow_hidden().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(body),
+            )
             .children(banner)
     }
 }

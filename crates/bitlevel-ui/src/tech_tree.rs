@@ -1,5 +1,8 @@
 //! Interactive 6-Tier Campaign Tech-Tree Map, Rank & Medal Mastery Strip, Tier Filter Bar,
 //! Fast-Track Placement Trials, Free Explore (Unlock All) toggle, and Sandbox Launchers.
+//!
+//! Styled per GPUI Kit Design Guides: flat layered surfaces, hairline boundaries, restrained
+//! accent budget, native arrow cursors, and clear sentence-case microcopy.
 
 use crate::app::BitLevelApp;
 use crate::theme;
@@ -20,7 +23,6 @@ pub fn render(
     let free_explore = app.controller.save_bundle.progress.play_mode == PlayMode::Sandbox;
     let selected_filter = app.selected_tier_filter;
 
-    // Count medals by tier across completed levels
     let (mut bronze, mut silver, mut gold, mut silicon) = (0usize, 0usize, 0usize, 0usize);
     for comp in app.controller.save_bundle.progress.completions.values() {
         if comp.medals.contains(&Medal::Cleared) {
@@ -88,7 +90,7 @@ pub fn render(
                                                 .text_xl()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(theme::TEXT_PRIMARY))
-                                                .child("BitLevel Hardware Campaign"),
+                                                .child("Hardware campaign"),
                                         )
                                         .child(theme::badge(rank_title, rgb(rank_color))),
                                 )
@@ -96,10 +98,9 @@ pub fn render(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .child("From a single NAND gate to synthesizable Verilog, a custom 16-bit RISC CPU, Tiny-C, and a 32K-cell Protocol Emulator ASIC."),
+                                        .child("Progress from a single NAND gate to synthesizable Verilog, a 16-bit RISC CPU, Tiny-C, and a 32K-cell Protocol Emulator ASIC."),
                                 ),
                         )
-                        // Free Explore (Unlock All) toggle + Quick Stats
                         .child(
                             div()
                                 .h_flex()
@@ -109,9 +110,9 @@ pub fn render(
                                     theme::action_btn(
                                         "toggle-free-explore",
                                         if free_explore {
-                                            "Free Explore: ON (All 86 Unlocked)"
+                                            "Free explore: On"
                                         } else {
-                                            "Free Explore (Unlock All)"
+                                            "Unlock all levels"
                                         },
                                         if free_explore {
                                             Some(theme::ACCENT_SECONDARY)
@@ -129,9 +130,9 @@ pub fn render(
                                         };
                                         app.controller.set_play_mode(next);
                                         let msg = if next == PlayMode::Sandbox {
-                                            "Free Explore enabled — all 86 levels & 25 Reference ICs unlocked."
+                                            "Free explore enabled. All 86 levels and 25 Reference ICs are available."
                                         } else {
-                                            "Guided Campaign mode restored."
+                                            "Guided campaign progression restored."
                                         };
                                         app.set_status(msg, false, cx);
                                     })),
@@ -143,7 +144,7 @@ pub fn render(
                                 )),
                         ),
                 )
-                // Progress Bar + Medal Breakdown
+                // Progress Bar + Restrained Medal Summary
                 .child(
                     div()
                         .h_flex()
@@ -154,7 +155,7 @@ pub fn render(
                             div()
                                 .v_flex()
                                 .flex_1()
-                                .gap_1()
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .h_flex()
@@ -162,15 +163,16 @@ pub fn render(
                                         .text_xs()
                                         .child(
                                             div()
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(theme::TEXT_PRIMARY))
                                                 .child(format!(
-                                                    "Campaign Mastery: {} / {} Levels Cleared",
+                                                    "Campaign progress: {} / {} levels cleared",
                                                     summary.cleared_levels, summary.total_levels
                                                 )),
                                         )
                                         .child(
                                             div()
+                                                .font_family("Menlo")
                                                 .text_color(rgb(theme::TEXT_MUTED))
                                                 .child(format!("{:.0}%", overall_pct * 100.0)),
                                         ),
@@ -194,22 +196,26 @@ pub fn render(
                             div()
                                 .h_flex()
                                 .items_center()
-                                .gap_2()
-                                .child(theme::badge(
+                                .gap_1p5()
+                                .child(theme::icon_pill(
                                     format!("Silicon {silicon}"),
-                                    rgb(theme::MEDAL_SILICON),
+                                    theme::BG_SURFACE,
+                                    theme::MEDAL_SILICON,
                                 ))
-                                .child(theme::badge(
+                                .child(theme::icon_pill(
                                     format!("Gold {gold}"),
-                                    rgb(theme::MEDAL_GOLD),
+                                    theme::BG_SURFACE,
+                                    theme::MEDAL_GOLD,
                                 ))
-                                .child(theme::badge(
+                                .child(theme::icon_pill(
                                     format!("Silver {silver}"),
-                                    rgb(theme::MEDAL_SILVER),
+                                    theme::BG_SURFACE,
+                                    theme::MEDAL_SILVER,
                                 ))
-                                .child(theme::badge(
+                                .child(theme::icon_pill(
                                     format!("Bronze {bronze}"),
-                                    rgb(theme::MEDAL_BRONZE),
+                                    theme::BG_SURFACE,
+                                    theme::MEDAL_BRONZE,
                                 )),
                         ),
                 )
@@ -219,52 +225,51 @@ pub fn render(
                         .h_flex()
                         .items_center()
                         .gap_2()
-                        .pt_2()
+                        .pt_3()
                         .border_t_1()
                         .border_color(rgb(theme::BORDER_SUBTLE))
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child("SANDBOX LABS:"),
+                                .child("Sandboxes"),
                         )
                         .children(
                             [
-                                (0usize, "Logic & RTL Sandbox", theme::ACCENT_PRIMARY),
-                                (1usize, "BL-16 Computer Sandbox", theme::WARNING),
-                                (2usize, "Tiny Tapeout ASIC Lab", theme::MEDAL_SILICON),
+                                (0usize, "Logic & RTL sandbox"),
+                                (1usize, "BL-16 computer sandbox"),
+                                (2usize, "Tiny Tapeout ASIC lab"),
                             ]
                             .into_iter()
-                            .map(|(idx, label, col)| {
+                            .map(|(idx, label)| {
                                 let btn_id: SharedString = format!("sandbox-launch-{idx}").into();
-                                theme::action_btn(btn_id, label, None)
-                                    .border_color(rgb(col))
-                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                theme::action_btn(btn_id, label, None).on_click(cx.listener(
+                                    move |app, _, window, cx| {
                                         app.select_sandbox(idx, window, cx);
-                                    }))
+                                    },
+                                ))
                             }),
                         ),
                 ),
         )
         // -------------------------------------------------------------------
-        // 2. Tier Filter Bar
+        // 2. Tier Filter Bar (Quiet segmented filter strip)
         // -------------------------------------------------------------------
         .child(
             div()
                 .h_flex()
                 .flex_wrap()
                 .items_center()
-                .gap_2()
+                .gap_1p5()
                 .child(
-                    theme::action_btn(
+                    theme::ghost_btn(
                         "filter-all-tiers",
-                        format!("All Tiers ({}/{})", summary.cleared_levels, summary.total_levels),
-                        if selected_filter.is_none() {
-                            Some(theme::ACCENT_PRIMARY)
-                        } else {
-                            None
-                        },
+                        format!(
+                            "All tiers ({}/{})",
+                            summary.cleared_levels, summary.total_levels
+                        ),
+                        selected_filter.is_none(),
                     )
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.selected_tier_filter = None;
@@ -279,27 +284,22 @@ pub fn render(
                     let is_sel = selected_filter == Some(tier);
                     let id: SharedString = format!("filter-tier-{}", tier as u8).into();
                     let label = format!("{} ({cleared}/{total})", tier_short_name(tier));
-                    theme::action_btn(
-                        id,
-                        label,
-                        if is_sel {
-                            Some(theme::ACCENT_PRIMARY)
-                        } else {
-                            None
+                    theme::ghost_btn(id, label, is_sel).on_click(cx.listener(
+                        move |app, _, _, cx| {
+                            app.selected_tier_filter = Some(tier);
+                            cx.notify();
                         },
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.selected_tier_filter = Some(tier);
-                        cx.notify();
-                    }))
+                    ))
                 })),
         )
         // -------------------------------------------------------------------
         // 3. Interactive Tier Swimlanes
         // -------------------------------------------------------------------
-        .children(visible_tiers.into_iter().map(|tier| {
-            render_tier_swimlane(app, tier, cx)
-        }))
+        .children(
+            visible_tiers
+                .into_iter()
+                .map(|tier| render_tier_swimlane(app, tier, cx)),
+        )
         .into_any_element()
 }
 
@@ -350,8 +350,6 @@ fn render_tier_swimlane(
         .bg(rgb(theme::BG_SURFACE))
         .border_1()
         .border_color(rgb(theme::BORDER_DEFAULT))
-        .border_t_2()
-        .border_color(accent)
         // Swimlane Header
         .child(
             div()
@@ -359,30 +357,34 @@ fn render_tier_swimlane(
                 .justify_between()
                 .items_center()
                 .gap_3()
+                .pb_2()
+                .border_b_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
                 .child(
                     div()
                         .h_flex()
                         .items_center()
                         .gap_2()
-                        .child(theme::badge(format!("TIER {}", tier as u8), accent))
+                        .child(div().size(px(8.0)).rounded_full().bg(accent))
                         .child(
                             div()
                                 .text_sm()
-                                .font_weight(FontWeight::BOLD)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::TEXT_PRIMARY))
                                 .child(tier.title()),
                         )
                         .child(
                             div()
+                                .font_family("Menlo")
                                 .text_xs()
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child(format!("{cleared_count} / {total_count} cleared")),
+                                .child(format!("{cleared_count}/{total_count}")),
                         ),
                 )
                 .child(
                     theme::action_btn(
                         trial_btn_id,
-                        format!("Fast-Track Trial ⚡ ({})", trial_id),
+                        format!("Fast-track trial ({})", trial_id),
                         None,
                     )
                     .border_color(rgb(theme::WARNING))
@@ -400,9 +402,9 @@ fn render_tier_swimlane(
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child("CORE CAMPAIGN SPINE"),
+                        .child("Core spine"),
                 )
                 .child(
                     div()
@@ -417,24 +419,23 @@ fn render_tier_swimlane(
                 ),
         );
 
-    // Side-Quests & Stretch Bosses
     if !bonus_levels.is_empty() {
         container = container.child(
             div()
                 .v_flex()
                 .gap_2()
-                .pt_2()
+                .pt_3()
                 .border_t_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(if tier == TierId::Tier6ProtocolAsic {
-                            "STRETCH PROTOCOL BOSSES (COMPETITION PREP)"
+                            "Stretch protocol bosses"
                         } else {
-                            "OPTIONAL MASTERY SIDE-QUESTS"
+                            "Optional side-quests"
                         }),
                 )
                 .child(
@@ -470,12 +471,20 @@ fn render_level_card(
     let cleared = completion.is_some_and(|c| c.cleared);
     let is_active = app.controller.active_level_id == spec.id;
 
+    let bg_col = if is_active {
+        rgb(theme::BG_ACTIVE)
+    } else if unlocked {
+        rgb(theme::BG_PANEL)
+    } else {
+        rgb(theme::BG_VOID)
+    };
+
     let border_col = if cleared {
         rgb(theme::SUCCESS)
     } else if is_active {
         tier_accent
     } else if unlocked {
-        rgb(theme::BORDER_STRONG)
+        rgb(theme::BORDER_DEFAULT)
     } else {
         rgb(theme::BORDER_SUBTLE)
     };
@@ -483,7 +492,7 @@ fn render_level_card(
     let card_id: SharedString = format!("lvl-card-{}", spec.id.0).into();
     let level_id_click = spec.id.clone();
     let prereq_text = if spec.prerequisites.is_empty() {
-        "Entry Node".to_string()
+        "Entry".to_string()
     } else {
         let joined: Vec<&str> = spec.prerequisites.iter().map(|p| p.0.as_str()).collect();
         format!("← {}", joined.join(", "))
@@ -494,9 +503,9 @@ fn render_level_card(
         let medals_count = completion.map(|c| c.medals.len()).unwrap_or(1);
         theme::badge(format!("✓ {medals_count}★"), rgb(theme::SUCCESS))
     } else if unlocked {
-        theme::badge(mode_label(spec.mode), tier_accent)
+        theme::icon_pill(mode_label(spec.mode), theme::BG_SURFACE, theme::TEXT_SECONDARY)
     } else {
-        theme::badge("Locked", rgb(theme::TEXT_MUTED))
+        theme::icon_pill("Locked", theme::BG_VOID, theme::TEXT_MUTED)
     };
 
     div()
@@ -504,24 +513,26 @@ fn render_level_card(
         .v_flex()
         .justify_between()
         .w(px(236.0))
-        .min_h(px(116.0))
+        .min_h(px(112.0))
         .p_3()
         .gap_2()
         .rounded_md()
-        .bg(if unlocked {
-            rgb(theme::BG_ELEVATED)
-        } else {
-            rgb(theme::BG_PANEL)
-        })
+        .bg(bg_col)
         .border_1()
         .border_color(border_col)
-        .opacity(if unlocked { 1.0 } else { 0.58 })
-        .cursor_pointer()
+        .opacity(if unlocked { 1.0 } else { 0.56 })
         .hover(move |s| {
             if unlocked {
                 s.bg(rgb(theme::BG_HOVER)).border_color(tier_accent)
             } else {
-                s.opacity(0.75)
+                s.opacity(0.7)
+            }
+        })
+        .active(move |s| {
+            if unlocked {
+                s.bg(rgb(theme::BG_ACTIVE))
+            } else {
+                s
             }
         })
         .on_click(cx.listener(move |app, _, window, cx| {
@@ -530,7 +541,7 @@ fn render_level_card(
             } else {
                 app.set_status(
                     format!(
-                        "Level {} requires {} (or toggle Free Explore / pass Fast-Track Trial).",
+                        "Level {} requires {}. Clear its prerequisite, pass the Fast-Track trial, or enable Unlock all levels.",
                         level_id_click, prereq_hint
                     ),
                     true,
@@ -538,7 +549,6 @@ fn render_level_card(
                 );
             }
         }))
-        // Top row: ID + Status/Mode pill
         .child(
             div()
                 .h_flex()
@@ -547,6 +557,7 @@ fn render_level_card(
                 .gap_2()
                 .child(
                     div()
+                        .font_family("Menlo")
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .text_color(if unlocked {
@@ -558,11 +569,10 @@ fn render_level_card(
                 )
                 .child(status_pill),
         )
-        // Middle: Title & Subtitle
         .child(
             div()
                 .v_flex()
-                .gap(px(2.0))
+                .gap_0p5()
                 .child(
                     div()
                         .text_xs()
@@ -577,17 +587,17 @@ fn render_level_card(
                         .child(spec.subtitle.clone()),
                 ),
         )
-        // Footer: Prerequisite connector + XP / Earned Medal dots
         .child(
             div()
                 .h_flex()
                 .justify_between()
                 .items_center()
-                .pt_1()
+                .pt_1p5()
                 .border_t_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
                 .child(
                     div()
+                        .font_family("Menlo")
                         .text_xs()
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(prereq_text),
@@ -600,13 +610,14 @@ fn render_level_card(
                         .when_some(completion, |row, comp| {
                             row.children(comp.medals.iter().map(|m| {
                                 div()
-                                    .size(px(7.0))
+                                    .size(px(6.0))
                                     .rounded_full()
                                     .bg(theme::medal_color(*m))
                             }))
                         })
                         .child(
                             div()
+                                .font_family("Menlo")
                                 .text_xs()
                                 .text_color(rgb(theme::TEXT_SECONDARY))
                                 .child(format!("+{} XP", spec.xp_reward)),
@@ -618,12 +629,12 @@ fn render_level_card(
 
 fn tier_short_name(tier: TierId) -> &'static str {
     match tier {
-        TierId::Tier1Logic => "T1: Logic",
-        TierId::Tier2Sequential => "T2: Sequential",
-        TierId::Tier3HdlBridge => "T3: Verilog RTL",
-        TierId::Tier4CpuArch => "T4: BL-16 CPU",
-        TierId::Tier5AssemblyC => "T5: ASM & Tiny-C",
-        TierId::Tier6ProtocolAsic => "T6: Protocol ASIC",
+        TierId::Tier1Logic => "T1 Logic",
+        TierId::Tier2Sequential => "T2 Sequential",
+        TierId::Tier3HdlBridge => "T3 Verilog",
+        TierId::Tier4CpuArch => "T4 BL-16 CPU",
+        TierId::Tier5AssemblyC => "T5 ASM & C",
+        TierId::Tier6ProtocolAsic => "T6 ASIC",
     }
 }
 
@@ -631,11 +642,11 @@ fn mode_label(mode: LevelMode) -> &'static str {
     match mode {
         LevelMode::Schematic => "Schematic",
         LevelMode::Verilog => "Verilog",
-        LevelMode::DualMirror => "Dual Mirror",
+        LevelMode::DualMirror => "Dual mirror",
         LevelMode::Assembly => "ASM",
         LevelMode::TinyC => "Tiny-C",
         LevelMode::AsicProtocol => "ASIC",
-        LevelMode::FastTrackTrial => "Fast-Track",
+        LevelMode::FastTrackTrial => "Fast-track",
         LevelMode::Sandbox => "Sandbox",
     }
 }
@@ -644,7 +655,7 @@ fn engineer_rank(xp: u32, cleared: usize) -> (&'static str, u32) {
     if xp >= 6_000 || cleared >= 60 {
         ("Silicon Tapeout Master", theme::MEDAL_SILICON)
     } else if xp >= 3_800 || cleared >= 42 {
-        ("Systems & Firmware Architect", theme::MEDAL_GOLD)
+        ("Systems Architect", theme::MEDAL_GOLD)
     } else if xp >= 2_000 || cleared >= 28 {
         ("CPU Architect", theme::WARNING)
     } else if xp >= 900 || cleared >= 16 {
@@ -656,6 +667,5 @@ fn engineer_rank(xp: u32, cleared: usize) -> (&'static str, u32) {
     }
 }
 
-/// Helper used by tests to ensure level navigation helper exists cleanly.
 #[allow(dead_code)]
 fn _assert_level_id_type(_id: &LevelId) {}

@@ -13,19 +13,28 @@ pub mod tech_tree;
 pub mod theme;
 pub mod waveform_view;
 
-use app::BitLevelApp;
+use app::{BitLevelApp, LaunchConfig};
 use gpui_kit::*;
 
 fn main() -> anyhow::Result<()> {
+    let launch_cfg = LaunchConfig::from_args(std::env::args().skip(1));
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::theme::Theme::change(
+                gpui_kit::component::theme::ThemeMode::Dark,
+                None,
+                cx,
+            );
             syntax::register_languages();
+            app::register_keybindings(cx);
 
             let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(1080.0), px(700.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("BitLevel — Digital Logic, Verilog & ASIC Studio".into()),
                     ..Default::default()
@@ -34,8 +43,9 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             };
 
-            if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| BitLevelApp::new(window, cx))
+            let cfg = launch_cfg.clone();
+            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| BitLevelApp::new_with_config(cfg, window, cx))
             }) {
                 eprintln!("BitLevel failed to open main window: {err:?}");
             }
@@ -50,4 +60,26 @@ fn main() -> anyhow::Result<()> {
         });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use crate::app::LaunchView;
+    use bitlevel_core::LevelId;
+
+    #[::core::prelude::v1::test]
+    fn parses_level_and_view_cli_arguments() {
+        let cfg = LaunchConfig::from_args(["--level", "3.02", "--view", "workbench"]);
+        assert_eq!(cfg.level_id, Some(LevelId::new("3.02")));
+        assert_eq!(cfg.initial_view, Some(LaunchView::Workbench));
+
+        let asic_cfg = LaunchConfig::from_args(["--view=asic", "--level=6.07"]);
+        assert_eq!(asic_cfg.level_id, Some(LevelId::new("6.07")));
+        assert_eq!(asic_cfg.initial_view, Some(LaunchView::Asic));
+
+        let default_cfg = LaunchConfig::from_args(std::iter::empty::<&str>());
+        assert_eq!(default_cfg.level_id, None);
+        assert_eq!(default_cfg.initial_view, None);
+    }
 }

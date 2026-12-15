@@ -432,16 +432,14 @@ pub(crate) fn hit_test_pin(
             let dx = sp.x.as_f32() - screen.x.as_f32();
             let dy = sp.y.as_f32() - screen.y.as_f32();
             let d2 = dx * dx + dy * dy;
-            if d2 <= max_d2 {
-                if best.is_none_or(|(_, prev)| d2 < prev) {
-                    best = Some((
-                        PinId {
-                            node: node.id,
-                            index: idx as u16,
-                        },
-                        d2,
-                    ));
-                }
+            if d2 <= max_d2 && best.is_none_or(|(_, prev)| d2 < prev) {
+                best = Some((
+                    PinId {
+                        node: node.id,
+                        index: idx as u16,
+                    },
+                    d2,
+                ));
             }
         }
     }
@@ -1000,12 +998,11 @@ fn paint_schematic_canvas(
             let corner_r = 6.0 * vp.zoom;
 
             // Outer glow pass for active HIGH (`1`) or active bus wires
-            if wire.is_active_high {
-                if let Some(glow_path) =
+            if wire.is_active_high
+                && let Some(glow_path) =
                     build_orthogonal_path(&screen_pts, px(base_w + 4.5), corner_r, false)
-                {
-                    window.paint_path(glow_path, rgba_with_alpha(wire.color_hex, 0.22));
-                }
+            {
+                window.paint_path(glow_path, rgba_with_alpha(wire.color_hex, 0.22));
             }
 
             // Core crisp wire stroke
@@ -1646,6 +1643,183 @@ fn spawn_custom_ic(
 // Sub-Views: Toolbar, Component Palette, Live Verilog Mirror, Status HUD
 // ---------------------------------------------------------------------------
 
+fn signal_state_label(val: Option<&LogicVec>, width: usize) -> &'static str {
+    match val {
+        Some(v) => {
+            if v.has_unknown() {
+                "UNKNOWN"
+            } else if v.has_high_z() {
+                "HI-Z"
+            } else if v.width() > 1 || width > 1 {
+                if v.to_u128() == Some(0) {
+                    "ZERO"
+                } else {
+                    "BUS"
+                }
+            } else if v.get(0) == LogicBit::One {
+                "HIGH"
+            } else {
+                "LOW"
+            }
+        }
+        None => {
+            if width > 1 {
+                "BUS"
+            } else {
+                "LOW"
+            }
+        }
+    }
+}
+
+/// Structured live readout displayed in the top-right canvas Hover HUD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HoverReadout {
+    pub kind_tag: &'static str,
+    pub title: String,
+    pub width_bits: usize,
+    pub value_text: String,
+    pub state_label: &'static str,
+    pub accent_hex: u32,
+    pub action_hint: &'static str,
+}
+
+/// Build the live Pin/Node hover HUD readout for immediate tactile wiring & inspection feedback.
+pub(crate) fn describe_hover_target(
+    ctrl: &crate::controller::GameController,
+    hovered_pin: Option<PinId>,
+    hovered_node: Option<NodeId>,
+) -> Option<HoverReadout> {
+    if let Some(pin_id) = hovered_pin {
+        let node = ctrl.schematic.node(pin_id.node)?;
+        let pin = node.pins.get(pin_id.index as usize)?;
+        let val = ctrl.live_pin_value(pin_id);
+        let (accent_hex, _) = signal_hex_for_vec(val.as_ref(), pin.width);
+        let kind_tag = match pin.dir {
+            PortDir::Input => "IN",
+            PortDir::Output => "OUT",
+            PortDir::InOut => "IO",
+        };
+        let action_hint = match ctrl.wiring_from_pin {
+            Some(src) if src == pin_id => "Click to cancel wire",
+            Some(src) if src.node == pin_id.node => "Click another component pin to connect",
+            Some(_) => "Click to connect wire",
+            None => "Click to start wire",
+        };
+        return Some(HoverReadout {
+            kind_tag,
+            title: format!("{}.{}", node.label, pin.name),
+            width_bits: pin.width,
+            value_text: format_compact_val(val.as_ref(), pin.width),
+            state_label: signal_state_label(val.as_ref(), pin.width),
+            accent_hex,
+            action_hint,
+        });
+    }
+
+    let node_id = hovered_node?;
+    let node = ctrl.schematic.node(node_id)?;
+    let (kind_tag, title, width_bits, val, action_hint) = match &node.kind {
+        SchematicNodeKind::InputPort { name, width } => (
+            "INPUT",
+            name.clone(),
+            *width,
+            ctrl.input_port_states
+                .get(name)
+                .cloned()
+                .or_else(|| ctrl.live_pin_value(PinId { node: node.id, index: 0 })),
+            "Click to toggle 0/1 • Drag to move",
+        ),
+        SchematicNodeKind::InOutPort { name, width, .. } => (
+            "INOUT",
+            name.clone(),
+            *width,
+            ctrl.input_port_states
+                .get(name)
+                .cloned()
+                .or_else(|| ctrl.live_pin_value(PinId { node: node.id, index: 0 })),
+            "Click to toggle • Drag to move",
+        ),
+        SchematicNodeKind::OutputPort { name, width } => (
+            "OUTPUT",
+            name.clone(),
+            *width,
+            ctrl.live_pin_value(PinId { node: node.id, index: 0 }),
+            "Fixed output probe • Drag to move",
+        ),
+        SchematicNodeKind::Probe { label } => (
+            "PROBE",
+            label.clone(),
+            1,
+            ctrl.live_pin_value(PinId { node: node.id, index: 0 }),
+            "Drag to move • Del to remove",
+        ),
+        SchematicNodeKind::ClockSource { .. } => (
+            "CLK",
+            node.label.clone(),
+            1,
+            ctrl.live_pin_value(PinId { node: node.id, index: 0 }),
+            "Drives clock edges • Drag to move",
+        ),
+        SchematicNodeKind::Primitive(cell) => {
+            let out_val = node
+                .pins
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.dir == PortDir::Output)
+                .and_then(|(idx, _)| {
+                    ctrl.live_pin_value(PinId {
+                        node: node.id,
+                        index: idx as u16,
+                    })
+                });
+            let tag = match cell {
+                CellKind::Dff { .. } | CellKind::Dlatch | CellKind::Sram { .. } => "SEQ",
+                CellKind::Mux { .. } | CellKind::Add | CellKind::Sub => "ARITH",
+                _ => "GATE",
+            };
+            (
+                tag,
+                format!("{} ({})", primitive_short_title(cell), node.label),
+                out_val.as_ref().map_or(1, LogicVec::width),
+                out_val,
+                "Drag to move • Del to remove",
+            )
+        }
+        SchematicNodeKind::CustomComponent(comp_ref) => {
+            let out_val = node
+                .pins
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.dir == PortDir::Output)
+                .and_then(|(idx, _)| {
+                    ctrl.live_pin_value(PinId {
+                        node: node.id,
+                        index: idx as u16,
+                    })
+                });
+            (
+                "IC",
+                format!("{} ({})", comp_ref.display_tag(), node.label),
+                out_val.as_ref().map_or(1, LogicVec::width),
+                out_val,
+                "Drag to move • Del to remove",
+            )
+        }
+    };
+
+    let (accent_hex, _) = signal_hex_for_vec(val.as_ref(), width_bits);
+    Some(HoverReadout {
+        kind_tag,
+        title,
+        width_bits,
+        value_text: format_compact_val(val.as_ref(), width_bits),
+        state_label: signal_state_label(val.as_ref(), width_bits),
+        accent_hex,
+        action_hint,
+    })
+}
+
 fn render_mini_toolbar(
     app: &mut BitLevelApp,
     ui_state: Entity<SchematicUiState>,
@@ -1654,7 +1828,16 @@ fn render_mini_toolbar(
     let zoom_pct = (app.controller.viewport.zoom * 100.0).round() as i32;
     let can_undo = !app.controller.undo_stack.is_empty();
     let can_redo = !app.controller.redo_stack.is_empty();
-    let has_selection = app.controller.selected_node.is_some();
+    let can_delete = app.controller.selected_node.is_some_and(|id| {
+        app.controller.schematic.node(id).is_some_and(|n| {
+            !matches!(
+                n.kind,
+                SchematicNodeKind::InputPort { .. }
+                    | SchematicNodeKind::OutputPort { .. }
+                    | SchematicNodeKind::InOutPort { .. }
+            )
+        })
+    });
     let is_running = app.controller.sim_running;
     let show_mirror = ui_state.read(cx).show_verilog_mirror;
 
@@ -1665,13 +1848,57 @@ fn render_mini_toolbar(
     let ui_pkg = ui_state.clone();
     let ui_mirror = ui_state.clone();
 
+    let undo_btn = {
+        let btn = theme::action_btn("sch-undo", "Undo", None);
+        if can_undo {
+            btn.on_click(cx.listener(|app, _, _, cx| {
+                app.controller.undo();
+                cx.notify();
+            }))
+        } else {
+            btn.opacity(0.4).cursor(CursorStyle::Arrow)
+        }
+    };
+    let redo_btn = {
+        let btn = theme::action_btn("sch-redo", "Redo", None);
+        if can_redo {
+            btn.on_click(cx.listener(|app, _, _, cx| {
+                app.controller.redo();
+                cx.notify();
+            }))
+        } else {
+            btn.opacity(0.4).cursor(CursorStyle::Arrow)
+        }
+    };
+    let delete_btn = {
+        let btn = theme::action_btn(
+            "sch-delete",
+            "Delete",
+            if can_delete {
+                Some(theme::DANGER)
+            } else {
+                None
+            },
+        );
+        if can_delete {
+            btn.on_click(cx.listener(|app, _, _, cx| {
+                app.controller.delete_selected();
+                cx.notify();
+            }))
+        } else {
+            btn.opacity(0.4).cursor(CursorStyle::Arrow)
+        }
+    };
+
     div()
         .h_flex()
         .items_center()
         .justify_between()
         .gap_2()
-        .px_2()
-        .py(px(5.0))
+        .px_3()
+        .py_1()
+        .min_w_0()
+        .overflow_hidden()
         .bg(rgb(theme::BG_TOOLBAR))
         .border_b_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
@@ -1681,6 +1908,7 @@ fn render_mini_toolbar(
                 .h_flex()
                 .items_center()
                 .gap_1()
+                .flex_shrink_0()
                 .child(theme::action_btn("sch-zoom-out", "−", None).on_click(cx.listener(
                     move |app, _, _, cx| {
                         let bounds = ui_zoom_out.read(cx).canvas_bounds.get();
@@ -1729,39 +1957,10 @@ fn render_mini_toolbar(
                         cx.notify();
                     },
                 )))
-                .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(theme::BORDER_SUBTLE)))
-                .child(
-                    theme::action_btn("sch-undo", "Undo", None)
-                        .opacity(if can_undo { 1.0 } else { 0.45 })
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.controller.undo();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    theme::action_btn("sch-redo", "Redo", None)
-                        .opacity(if can_redo { 1.0 } else { 0.45 })
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.controller.redo();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    theme::action_btn(
-                        "sch-delete",
-                        "Delete",
-                        if has_selection {
-                            Some(theme::DANGER)
-                        } else {
-                            None
-                        },
-                    )
-                    .opacity(if has_selection { 1.0 } else { 0.45 })
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.controller.delete_selected();
-                        cx.notify();
-                    })),
-                ),
+                .child(div().w(px(1.0)).h_4().mx_1().bg(rgb(theme::BORDER_SUBTLE)))
+                .child(undo_btn)
+                .child(redo_btn)
+                .child(delete_btn),
         )
         .child(
             // Center: Live Simulation Transport
@@ -1769,7 +1968,8 @@ fn render_mini_toolbar(
                 .h_flex()
                 .items_center()
                 .gap_1()
-                .child(theme::action_btn("sch-step-clk", "Step Clk", None).on_click(cx.listener(
+                .flex_shrink_0()
+                .child(theme::action_btn("sch-step-clk", "Step clock", None).on_click(cx.listener(
                     |app, _, _, cx| {
                         app.controller.step_clock();
                         cx.notify();
@@ -1824,7 +2024,7 @@ fn render_mini_toolbar(
                         cx.notify();
                     })),
                 )
-                .child(theme::action_btn("sch-reset-sim", "Reset Sim", None).on_click(
+                .child(theme::action_btn("sch-reset-sim", "Reset sim", None).on_click(
                     cx.listener(|app, _, _, cx| {
                         app.controller.reset_sim();
                         cx.notify();
@@ -1837,8 +2037,9 @@ fn render_mini_toolbar(
                 .h_flex()
                 .items_center()
                 .gap_1()
+                .flex_shrink_0()
                 .child(
-                    theme::action_btn("sch-package-ic", "Package IC@v1", None).on_click(
+                    theme::action_btn("sch-package-ic", "Package IC", None).on_click(
                         cx.listener(move |app, _, _, cx| {
                             let seq = ui_pkg.update(cx, |s, _| {
                                 let v = s.ic_package_seq;
@@ -1854,7 +2055,7 @@ fn render_mini_toolbar(
                             match app.controller.package_custom_ic(ic_name) {
                                 Ok(comp_ref) => app.set_status(
                                     format!(
-                                        "Packaged immutable component {} into Component Factory",
+                                        "Packaged {} into Component Factory.",
                                         comp_ref.display_tag()
                                     ),
                                     false,
@@ -1865,12 +2066,12 @@ fn render_mini_toolbar(
                         }),
                     ),
                 )
-                .child(theme::action_btn("sch-load-ref", "Load Reference", None).on_click(
+                .child(theme::action_btn("sch-load-ref", "Load reference", None).on_click(
                     cx.listener(|app, _, window, cx| {
                         app.controller.load_reference_solution();
                         app.sync_editors_from_controller(window, cx);
                         app.set_status(
-                            "Loaded verified Reference Solution into workspace",
+                            "Loaded reference solution into workspace.",
                             false,
                             cx,
                         );
@@ -1879,7 +2080,7 @@ fn render_mini_toolbar(
                 .child(
                     theme::action_btn(
                         "sch-verilog-mirror",
-                        "Verilog Mirror",
+                        "Verilog mirror",
                         if show_mirror {
                             Some(theme::ACCENT_PRIMARY)
                         } else {
@@ -1985,39 +2186,46 @@ fn render_component_palette(
                     .h_flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .px_2()
-                    .py(px(5.0))
+                    .py_1()
                     .rounded_sm()
                     .bg(rgb(theme::BG_PANEL))
                     .border_1()
                     .border_color(rgb(theme::BORDER_SUBTLE))
-                    .cursor_pointer()
                     .hover(move |s| {
                         s.bg(rgb(theme::BG_HOVER))
                             .border_color(rgb(entry.accent))
                     })
+                    .active(move |s| s.bg(rgb(theme::BG_ACTIVE)))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         spawn_palette_entry(app, &ui_clone, spawn_kind.clone(), cx);
                     }))
                     .child(
                         div()
                             .v_flex()
+                            .min_w_0()
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .whitespace_nowrap()
                                     .child(entry.title),
                             )
                             .child(
                                 div()
                                     .text_color(rgb(theme::TEXT_MUTED))
                                     .text_size(px(10.0))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .child(entry.subtitle),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(entry.accent))
@@ -2079,37 +2287,44 @@ fn render_component_palette(
                 .h_flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .px_2()
-                .py(px(5.0))
+                .py_1()
                 .rounded_sm()
                 .bg(rgb(theme::BG_PANEL))
                 .border_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
-                .cursor_pointer()
                 .hover(move |s| s.bg(rgb(theme::BG_HOVER)).border_color(rgb(pill_col)))
+                .active(move |s| s.bg(rgb(theme::BG_ACTIVE)))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     spawn_custom_ic(app, &ui_clone, comp_ref.clone(), cx);
                 }))
                 .child(
                     div()
                         .v_flex()
+                        .min_w_0()
                         .overflow_hidden()
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::BOLD)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(pill_col))
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .child(tag),
                         )
                         .child(
                             div()
                                 .text_size(px(10.0))
                                 .text_color(rgb(theme::TEXT_MUTED))
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .child(display_name),
                         ),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(pill_col))
@@ -2123,7 +2338,9 @@ fn render_component_palette(
     div()
         .v_flex()
         .w(px(184.0))
+        .flex_shrink_0()
         .h_full()
+        .min_h_0()
         .bg(rgb(theme::BG_SURFACE))
         .border_r_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
@@ -2150,14 +2367,16 @@ fn render_verilog_mirror_pane(
     div()
         .v_flex()
         .w(px(308.0))
+        .flex_shrink_0()
         .h_full()
+        .min_h_0()
         .bg(rgb(0x0D121B))
         .border_l_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
             theme::section_header("VERILOG MIRROR")
                 .child(
-                    theme::action_btn("sch-copy-verilog", "Edit in RTL →", None).on_click(
+                    theme::action_btn("sch-copy-verilog", "Edit in RTL", None).on_click(
                         cx.listener(|app, _, window, cx| {
                             app.controller.verilog_source =
                                 app.controller.live_verilog_mirror.clone();
@@ -2165,7 +2384,7 @@ fn render_verilog_mirror_pane(
                             app.sync_editors_from_controller(window, cx);
                             app.controller.sync_and_simulate();
                             app.set_status(
-                                "Copied live Verilog mirror into Verilog RTL editor",
+                                "Copied live Verilog mirror into Verilog RTL editor.",
                                 false,
                                 cx,
                             );
@@ -2222,12 +2441,12 @@ fn render_status_hud(app: &BitLevelApp) -> impl IntoElement {
     let delay_ps = m.propagation_delay.saturating_mul(18);
     let cells = m.standard_cells;
     let budget = m.budget_limit.max(TINY_TAPEOUT_CELL_BUDGET);
-    let cell_col = if cells > budget {
-        theme::DANGER
+    let (cell_col, budget_tag) = if cells > budget {
+        (theme::DANGER, "OVER")
     } else if cells > (budget * 3) / 4 {
-        theme::WARNING
+        (theme::WARNING, "NEAR")
     } else {
-        SIG_ONE_HEX
+        (SIG_ONE_HEX, "OK")
     };
 
     div()
@@ -2235,11 +2454,11 @@ fn render_status_hud(app: &BitLevelApp) -> impl IntoElement {
         .bottom_2()
         .left_2()
         .v_flex()
-        .gap(px(3.0))
+        .gap_1()
         .px_3()
-        .py(px(6.0))
+        .py_2()
         .rounded_md()
-        .bg(rgba(0x0B0F17E8))
+        .bg(rgba(0x0B0F17EB))
         .border_1()
         .border_color(rgb(theme::BORDER_DEFAULT))
         .child(
@@ -2276,6 +2495,7 @@ fn render_status_hud(app: &BitLevelApp) -> impl IntoElement {
                 .child(
                     div()
                         .h_flex()
+                        .items_center()
                         .gap_1()
                         .child(div().text_color(rgb(theme::TEXT_MUTED)).child("CELLS"))
                         .child(
@@ -2283,6 +2503,18 @@ fn render_status_hud(app: &BitLevelApp) -> impl IntoElement {
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(cell_col))
                                 .child(format!("{cells} / {budget}")),
+                        )
+                        .child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(theme::BG_SURFACE))
+                                .border_1()
+                                .border_color(rgb(cell_col))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(cell_col))
+                                .child(budget_tag),
                         ),
                 ),
         )
@@ -2290,8 +2522,82 @@ fn render_status_hud(app: &BitLevelApp) -> impl IntoElement {
             div()
                 .text_size(px(10.0))
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Click pin→pin to wire • Click INPUT to toggle • Drag to move • Drag empty space to pan • Scroll to zoom"),
+                .child("Pin→pin to wire • Click INPUT to toggle • Drag to move or pan • Scroll to zoom"),
         )
+}
+
+fn render_hover_hud(readout: Option<HoverReadout>) -> Option<impl IntoElement> {
+    let info = readout?;
+    Some(
+        div()
+            .absolute()
+            .top_2()
+            .right_2()
+            .v_flex()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgba(0x0B0F17EE))
+            .border_1()
+            .border_color(rgb(info.accent_hex))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .text_size(px(9.5))
+                            .font_family("Menlo")
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(info.kind_tag),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("Menlo")
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(info.title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_family("Menlo")
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("{}b", info.width_bits)),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .bg(rgb(0x090C12))
+                            .border_1()
+                            .border_color(rgb(info.accent_hex))
+                            .font_family("Menlo")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(info.accent_hex))
+                            .child(format!("{} {}", info.value_text, info.state_label)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(info.action_hint),
+            ),
+    )
 }
 
 fn render_wiring_banner(
@@ -2363,8 +2669,24 @@ pub fn render(
     });
 
     let snapshot = build_paint_snapshot(app, ui_state.read(cx));
-    let show_mirror = ui_state.read(cx).show_verilog_mirror;
-    let bounds_cell = ui_state.read(cx).canvas_bounds.clone();
+    let (show_mirror, bounds_cell, hovered_pin, hovered_node, drag_mode) = {
+        let ui = ui_state.read(cx);
+        (
+            ui.show_verilog_mirror,
+            ui.canvas_bounds.clone(),
+            ui.hovered_pin,
+            ui.hovered_node,
+            ui.drag_mode,
+        )
+    };
+    let hover_readout = describe_hover_target(&app.controller, hovered_pin, hovered_node);
+    let canvas_cursor = if app.controller.wiring_from_pin.is_some() || hovered_pin.is_some() {
+        CursorStyle::Crosshair
+    } else if drag_mode != DragMode::None {
+        CursorStyle::ClosedHand
+    } else {
+        CursorStyle::Arrow
+    };
 
     let ui_down = ui_state.clone();
     let ui_right = ui_state.clone();
@@ -2376,8 +2698,11 @@ pub fn render(
         .id("schematic-canvas-surface")
         .relative()
         .flex_1()
+        .min_w_0()
+        .min_h_0()
         .size_full()
         .overflow_hidden()
+        .cursor(canvas_cursor)
         .bg(rgb(CANVAS_BG))
         .on_mouse_down(
             MouseButton::Left,
@@ -2616,11 +2941,14 @@ pub fn render(
             .size_full(),
         )
         .children(render_wiring_banner(app, cx))
+        .children(render_hover_hud(hover_readout))
         .child(render_status_hud(app));
 
     let mut body = div()
         .h_flex()
         .flex_1()
+        .min_w_0()
+        .min_h_0()
         .size_full()
         .overflow_hidden()
         .child(render_component_palette(app, ui_state.clone(), cx))
@@ -2633,6 +2961,8 @@ pub fn render(
     div()
         .v_flex()
         .size_full()
+        .min_w_0()
+        .min_h_0()
         .bg(rgb(CANVAS_BG))
         .child(render_mini_toolbar(app, ui_state, cx))
         .child(body)
@@ -2720,5 +3050,44 @@ mod tests {
         );
         assert_eq!(hit_test_node(&graph, Vec2::new(140.0, 120.0)), Some(n0));
         assert_eq!(hit_test_node(&graph, Vec2::new(10.0, 10.0)), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn hover_hud_describes_live_pin_and_node_states() {
+        let dir = std::env::temp_dir().join(format!(
+            "bitlevel_hover_hud_test_{}",
+            std::process::id()
+        ));
+        let store = bitlevel_curriculum::ProgressStore::at_path(dir.join("progress.json"));
+        let mut ctrl = crate::controller::GameController::with_progress_store(store);
+        ctrl.select_level(bitlevel_core::LevelId::new("1.02"));
+
+        let in_node = ctrl
+            .schematic
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, SchematicNodeKind::InputPort { .. }))
+            .expect("input node")
+            .id;
+
+        // Hovering INPUT node shows toggle guidance and initial LOW value
+        let node_hud = describe_hover_target(&ctrl, None, Some(in_node)).expect("node readout");
+        assert_eq!(node_hud.kind_tag, "INPUT");
+        assert_eq!(node_hud.value_text, "0");
+        assert_eq!(node_hud.state_label, "LOW");
+
+        // Toggling input updates live pin readout to HIGH
+        ctrl.toggle_input_pin(in_node);
+        let pin = PinId {
+            node: in_node,
+            index: 0,
+        };
+        let pin_hud = describe_hover_target(&ctrl, Some(pin), None).expect("pin readout");
+        assert_eq!(pin_hud.kind_tag, "OUT");
+        assert_eq!(pin_hud.value_text, "1");
+        assert_eq!(pin_hud.state_label, "HIGH");
+        assert_eq!(pin_hud.action_hint, "Click to start wire");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

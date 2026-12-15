@@ -1,5 +1,9 @@
 //! BitLevel Precision-Hardware dark theme palette (Zed + Silicon EDA inspired) and compact
-//! GPUI styling helpers shared across all view modules.
+//! GPUI styling helpers aligned with the GPUI Kit Design Guides:
+//! - Flat surfaces separated by 1px hairlines (no competing nested shadows)
+//! - Native desktop arrow cursors on controls (no web `cursor-pointer` on buttons)
+//! - Distinct rest, hover, pressed, selected, and disabled visual states
+//! - Accessible ≥ 4.5:1 text contrast on dark obsidian surfaces.
 
 use bitlevel_core::{LogicBit, LogicVec, Medal, Severity, TierId};
 use gpui_kit::component::StyledExt as _;
@@ -12,10 +16,10 @@ use gpui_kit::*;
 pub const BG_VOID: u32 = 0x090B10;
 pub const BG_CANVAS: u32 = 0x0D1017;
 pub const BG_SURFACE: u32 = 0x11151E;
-pub const BG_PANEL: u32 = 0x151A25;
-pub const BG_ELEVATED: u32 = 0x1B2230;
-pub const BG_TOOLBAR: u32 = 0x131822;
-pub const BG_HOVER: u32 = 0x222B3C;
+pub const BG_PANEL: u32 = 0x141923;
+pub const BG_ELEVATED: u32 = 0x1A2130;
+pub const BG_TOOLBAR: u32 = 0x121721;
+pub const BG_HOVER: u32 = 0x212A3B;
 pub const BG_ACTIVE: u32 = 0x2A364B;
 
 pub const BORDER_SUBTLE: u32 = 0x1E2534;
@@ -24,12 +28,12 @@ pub const BORDER_STRONG: u32 = 0x3D4C66;
 pub const BORDER_ACCENT: u32 = 0x38BDF8;
 
 // ---------------------------------------------------------------------------
-// Typography Palette
+// Typography Palette (WCAG AA ≥ 4.5:1 against BG_SURFACE / BG_PANEL)
 // ---------------------------------------------------------------------------
 
-pub const TEXT_PRIMARY: u32 = 0xE6EDF6;
-pub const TEXT_SECONDARY: u32 = 0x9AA8BE;
-pub const TEXT_MUTED: u32 = 0x64748B;
+pub const TEXT_PRIMARY: u32 = 0xE8EEF7;
+pub const TEXT_SECONDARY: u32 = 0xA6B4C8;
+pub const TEXT_MUTED: u32 = 0x7D8EA7;
 pub const TEXT_INVERSE: u32 = 0x090B10;
 
 // ---------------------------------------------------------------------------
@@ -88,14 +92,14 @@ pub fn logic_vec_color(vec: &LogicVec) -> Rgba {
     }
 }
 
-/// Map a campaign [`TierId`] to its distinct neon/silicon accent color.
+/// Map a campaign [`TierId`] to its distinct silicon accent color.
 pub fn tier_color(tier: TierId) -> Rgba {
     match tier {
-        TierId::Tier1Logic => rgb(0x38BDF8),      // Sky Cyan
-        TierId::Tier2Sequential => rgb(0x34D399), // Emerald
-        TierId::Tier3HdlBridge => rgb(0xA78BFA),  // Violet
-        TierId::Tier4CpuArch => rgb(0xF59E0B),    // Amber
-        TierId::Tier5AssemblyC => rgb(0xFB7185),  // Rose
+        TierId::Tier1Logic => rgb(0x38BDF8),        // Sky Cyan
+        TierId::Tier2Sequential => rgb(0x34D399),   // Emerald
+        TierId::Tier3HdlBridge => rgb(0xA78BFA),    // Violet
+        TierId::Tier4CpuArch => rgb(0xF59E0B),      // Amber
+        TierId::Tier5AssemblyC => rgb(0xFB7185),    // Rose
         TierId::Tier6ProtocolAsic => rgb(0x2DD4BF), // Silicon Teal
     }
 }
@@ -133,24 +137,28 @@ pub fn panel_bg() -> Div {
         .text_color(rgb(TEXT_PRIMARY))
 }
 
-/// Elevated hardware card container with crisp border and rounded corners.
+/// Elevated hardware card container with crisp 1px hairline border and concentric radius.
 pub fn card() -> Div {
     div()
         .v_flex()
         .gap_2()
         .p_3()
         .rounded_md()
-        .bg(rgb(BG_ELEVATED))
+        .bg(rgb(BG_SURFACE))
         .border_1()
         .border_color(rgb(BORDER_DEFAULT))
         .text_color(rgb(TEXT_PRIMARY))
 }
 
-/// Compact monochrome/tinted pill badge.
+/// Restrained status badge for short states, counts, or classifications.
 pub fn badge(label: impl Into<SharedString>, accent: Rgba) -> Div {
     div()
+        .h_flex()
+        .items_center()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2()
-        .py(px(2.0))
+        .py_0p5()
         .rounded_sm()
         .bg(rgb(BG_SURFACE))
         .border_1()
@@ -167,8 +175,10 @@ pub fn icon_pill(label: impl Into<SharedString>, bg_hex: u32, fg_hex: u32) -> Di
         .h_flex()
         .items_center()
         .gap_1()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2()
-        .py(px(3.0))
+        .py_0p5()
         .rounded_sm()
         .bg(rgb(bg_hex))
         .border_1()
@@ -179,7 +189,31 @@ pub fn icon_pill(label: impl Into<SharedString>, bg_hex: u32, fg_hex: u32) -> Di
         .child(label.into())
 }
 
-/// Interactive toolbar / workbench action button with hover highlight.
+/// Subtle monospace keyboard shortcut cap (e.g., `⌘⏎`, `Space`) rendered inside controls or hints.
+pub fn kbd_cap(shortcut: impl Into<SharedString>, on_accent: bool) -> Div {
+    let (bg_col, border_col, fg_col) = if on_accent {
+        (rgb(0x0B1018), rgb(0x1E293B), rgb(TEXT_PRIMARY))
+    } else {
+        (rgb(BG_VOID), rgb(BORDER_SUBTLE), rgb(TEXT_MUTED))
+    };
+
+    div()
+        .px_1()
+        .py(px(1.0))
+        .rounded(px(3.0))
+        .bg(bg_col)
+        .border_1()
+        .border_color(border_col)
+        .font_family("Menlo")
+        .text_size(px(10.0))
+        .text_color(fg_col)
+        .child(shortcut.into())
+}
+
+/// Interactive native-desktop toolbar / workbench button.
+///
+/// Uses the native macOS arrow cursor (not web `cursor-pointer`), subtle hover lift,
+/// and distinct pressed (`active`) feedback per GPUI Kit Design Guides.
 pub fn action_btn(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -195,35 +229,91 @@ pub fn action_btn(
         .h_flex()
         .items_center()
         .justify_center()
-        .gap_1()
-        .px_2()
-        .py(px(4.0))
+        .gap_1p5()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h_7()
+        .px_2p5()
         .rounded_sm()
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
         .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(text_col)
-        .cursor_pointer()
         .hover(move |s| {
             if accent.is_some() {
-                s.opacity(0.9)
+                s.opacity(0.92)
             } else {
                 s.bg(rgb(BG_HOVER)).border_color(rgb(BORDER_STRONG))
+            }
+        })
+        .active(move |s| {
+            if accent.is_some() {
+                s.opacity(0.82)
+            } else {
+                s.bg(rgb(BG_ACTIVE)).border_color(rgb(BORDER_STRONG))
             }
         })
         .child(label.into())
 }
 
-/// Consistent uppercase section header bar for sidebars and docks.
+/// Quiet ghost-style toolbar button for secondary commands and dock toggles.
+pub fn ghost_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    let (bg_col, border_col, text_col, weight) = if selected {
+        (
+            rgb(BG_ACTIVE),
+            rgb(BORDER_STRONG),
+            rgb(TEXT_PRIMARY),
+            FontWeight::SEMIBOLD,
+        )
+    } else {
+        (
+            rgb(BG_TOOLBAR),
+            rgb(BG_TOOLBAR),
+            rgb(TEXT_SECONDARY),
+            FontWeight::MEDIUM,
+        )
+    };
+
+    div()
+        .id(id)
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h_7()
+        .px_2()
+        .rounded_sm()
+        .bg(bg_col)
+        .border_1()
+        .border_color(border_col)
+        .text_xs()
+        .font_weight(weight)
+        .text_color(text_col)
+        .hover(|s| {
+            s.bg(rgb(BG_HOVER))
+                .border_color(rgb(BORDER_DEFAULT))
+                .text_color(rgb(TEXT_PRIMARY))
+        })
+        .active(|s| s.bg(rgb(BG_ACTIVE)).border_color(rgb(BORDER_STRONG)))
+        .child(label.into())
+}
+
+/// Consistent hairline section header bar for sidebars and docks.
 pub fn section_header(title: impl Into<SharedString>) -> Div {
     div()
         .h_flex()
         .items_center()
         .justify_between()
+        .h_8()
         .px_3()
-        .py(px(6.0))
         .bg(rgb(BG_TOOLBAR))
         .border_b_1()
         .border_color(rgb(BORDER_SUBTLE))

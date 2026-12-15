@@ -1,5 +1,9 @@
 //! Guided Concept Lesson Drawer, Structured Markdown Renderer (headings, truth tables,
 //! bullet lists, code blocks), 4-Tier Progressive Hint Accordion, and Live Verification Matrix.
+//!
+//! Styled per GPUI Kit Design Guides: flat surface hierarchy separated by 1px hairlines
+//! (avoiding cards nested inside cards), clear primary commit CTA, native arrow cursors,
+//! and calm sentence-case microcopy.
 
 use crate::app::BitLevelApp;
 use crate::theme;
@@ -29,65 +33,69 @@ pub fn render(
         .flex_1()
         .overflow_y_scroll()
         .p_3()
-        .gap_3();
+        .gap_4();
 
     // -----------------------------------------------------------------------
-    // 1. Level Header & Target Medal Thresholds
+    // 1. Level Header & Target Medal Thresholds (flat surface, no nested card)
     // -----------------------------------------------------------------------
     let mut par_chips: Vec<Div> = Vec::new();
     if let Some(g) = spec.medals.par_gates {
         par_chips.push(theme::icon_pill(
             format!("Par ≤ {g} gates"),
             theme::BG_SURFACE,
-            theme::MEDAL_SILVER,
+            theme::TEXT_SECONDARY,
         ));
     }
     if let Some(c) = spec.medals.par_cells {
         par_chips.push(theme::icon_pill(
             format!("Par ≤ {c} cells"),
             theme::BG_SURFACE,
-            theme::MEDAL_SILVER,
+            theme::TEXT_SECONDARY,
         ));
     }
     if let Some(d) = spec.medals.par_delay {
         par_chips.push(theme::icon_pill(
             format!("Delay ≤ {d}"),
             theme::BG_SURFACE,
-            theme::MEDAL_GOLD,
+            theme::TEXT_SECONDARY,
         ));
     }
     if let Some(cy) = spec.medals.par_cycles {
         par_chips.push(theme::icon_pill(
             format!("Cycles ≤ {cy}"),
             theme::BG_SURFACE,
-            theme::MEDAL_GOLD,
+            theme::TEXT_SECONDARY,
         ));
     }
     if let Some(max_c) = spec.medals.max_cells {
         par_chips.push(theme::icon_pill(
-            format!("Ceiling {max_c} cells"),
+            format!("Max {max_c} cells"),
             theme::BG_SURFACE,
             theme::MEDAL_SILICON,
         ));
     }
 
     content = content.child(
-        theme::card()
-            .border_t_2()
-            .border_color(tier_accent)
+        div()
+            .v_flex()
+            .gap_2()
+            .pb_3()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
             .child(
                 div()
                     .h_flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .child(theme::badge(
                         format!("Tier {} • {}", spec.tier as u8, spec.id),
                         tier_accent,
                     ))
-                    .child(theme::badge(
+                    .child(theme::icon_pill(
                         track_label(spec.track),
-                        rgb(theme::TEXT_SECONDARY),
+                        theme::BG_SURFACE,
+                        theme::TEXT_SECONDARY,
                     ))
                     .child(theme::icon_pill(
                         format!("+{} XP", spec.xp_reward),
@@ -98,7 +106,7 @@ pub fn render(
             .child(
                 div()
                     .v_flex()
-                    .gap(px(2.0))
+                    .gap_0p5()
                     .child(
                         div()
                             .text_base()
@@ -113,16 +121,16 @@ pub fn render(
                             .child(spec.subtitle.clone()),
                     ),
             )
-            .when(!spec.concepts.is_empty(), |card| {
-                card.child(
+            .when(!spec.concepts.is_empty(), |hdr| {
+                hdr.child(
                     div()
                         .h_flex()
                         .flex_wrap()
                         .gap_1()
                         .children(spec.concepts.iter().map(|c| {
                             div()
-                                .px_2()
-                                .py(px(1.0))
+                                .px_1p5()
+                                .py_0p5()
                                 .rounded_sm()
                                 .bg(rgb(theme::BG_SURFACE))
                                 .text_xs()
@@ -131,63 +139,64 @@ pub fn render(
                         })),
                 )
             })
-            .when(!par_chips.is_empty(), |card| {
-                card.child(div().h_flex().flex_wrap().gap_1().children(par_chips))
-            }),
-    );
-
-    // -----------------------------------------------------------------------
-    // 2. Primary Verification & Reset Controls
-    // -----------------------------------------------------------------------
-    content = content.child(
-        div()
-            .h_flex()
-            .gap_2()
+            .when(!par_chips.is_empty(), |hdr| {
+                hdr.child(div().h_flex().flex_wrap().gap_1().children(par_chips))
+            })
+            // Primary Verify & Reset Actions
             .child(
-                theme::action_btn(
-                    "lesson-verify-btn",
-                    "Verify & Submit",
-                    Some(theme::SUCCESS),
-                )
-                .flex_1()
-                .py(px(6.0))
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.run_verify(window, cx);
-                })),
-            )
-            .child(
-                theme::action_btn("lesson-reset-starter", "Reset Starter", None)
-                    .py(px(6.0))
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        app.reset_current_level_starter(window, cx);
-                    })),
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        theme::action_btn("lesson-verify-btn", "Verify & submit", Some(theme::SUCCESS))
+                            .flex_1()
+                            .h_8()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(theme::kbd_cap("⌘⏎", true))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.run_verify(window, cx);
+                            })),
+                    )
+                    .child(
+                        theme::action_btn("lesson-reset-starter", "Reset starter", None)
+                            .h_8()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.reset_current_level_starter(window, cx);
+                            })),
+                    ),
             ),
     );
 
     // -----------------------------------------------------------------------
-    // 3. Live Verification Results & Per-Test-Vector Matrix
+    // 2. Live Verification Results & Per-Test-Vector Matrix
     // -----------------------------------------------------------------------
     if let Some(report) = &last_report {
         content = content.child(render_verification_card(report, spec.xp_reward, has_next, cx));
     }
 
     // -----------------------------------------------------------------------
-    // 4. Structured Lesson View (Headings, Truth Tables, Lists, Code Cards)
+    // 3. Structured Lesson Briefing
     // -----------------------------------------------------------------------
     content = content.child(
-        theme::card()
+        div()
+            .v_flex()
+            .gap_2()
+            .pb_3()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
             .child(
                 div()
                     .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::ACCENT_PRIMARY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_MUTED))
                     .child("CONCEPT BRIEFING"),
             )
             .child(render_structured_markdown(&spec.lesson_markdown)),
     );
 
     // -----------------------------------------------------------------------
-    // 5. 4-Tier Progressive Hint Accordion + Apply Reference Solution
+    // 4. 4-Tier Progressive Hint Accordion + Apply Reference Solution
     // -----------------------------------------------------------------------
     content = content.child(render_hint_accordion(&spec.hints, revealed, cx));
 
@@ -198,19 +207,23 @@ pub fn render(
         .border_r_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
-            theme::section_header("LESSON, HINTS & VERIFICATION").child(
+            theme::section_header("Lesson & hints").child(
                 div()
                     .id("lesson-collapse-btn")
-                    .px_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
                     .text_xs()
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
+                    .hover(|s| {
+                        s.bg(rgb(theme::BG_HOVER))
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                    })
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.show_lesson_drawer = false;
                         cx.notify();
                     }))
-                    .child("✕"),
+                    .child("×"),
             ),
         )
         .child(content)
@@ -225,7 +238,7 @@ fn render_sandbox_guide(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Any
         .map(|p| (p.title.clone(), p.description.clone()))
         .unwrap_or_else(|| {
             (
-                "Open Hardware Sandbox".into(),
+                "Open hardware sandbox".into(),
                 "Build freely with every logic gate, Verilog module, BL-16 CPU, and BitPIO ASIC block."
                     .into(),
             )
@@ -237,18 +250,20 @@ fn render_sandbox_guide(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Any
         .bg(rgb(theme::BG_PANEL))
         .border_r_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
-        .child(theme::section_header("SANDBOX PLAYGROUND"))
+        .child(theme::section_header("Sandbox"))
         .child(
             div()
                 .v_flex()
                 .gap_3()
                 .p_3()
                 .child(
-                    theme::card()
+                    div()
+                        .v_flex()
+                        .gap_1()
                         .child(
                             div()
                                 .text_sm()
-                                .font_weight(FontWeight::BOLD)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .child(title),
                         )
                         .child(
@@ -259,7 +274,7 @@ fn render_sandbox_guide(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Any
                         ),
                 )
                 .child(
-                    theme::action_btn("sandbox-back-tree", "← Back to Tech Tree", None).on_click(
+                    theme::action_btn("sandbox-back-tree", "Back to campaign", None).on_click(
                         cx.listener(|app, _, _, cx| {
                             app.controller.screen = crate::controller::AppScreen::TechTree;
                             cx.notify();
@@ -282,18 +297,16 @@ fn render_verification_card(
         rgb(theme::DANGER)
     };
     let headline = if report.passed {
-        format!("PASSED ({}/{})", report.passed_tests, report.total_tests)
+        format!("Passed ({}/{})", report.passed_tests, report.total_tests)
     } else {
         format!(
-            "FAILED ({}/{} passed)",
+            "Failed ({}/{} passed)",
             report.passed_tests, report.total_tests
         )
     };
 
     let mut box_el = theme::card()
-        .border_1()
         .border_color(accent)
-        // Hero Banner
         .child(
             div()
                 .h_flex()
@@ -309,7 +322,7 @@ fn render_verification_card(
                 )
                 .when(report.passed && has_next, |row| {
                     row.child(
-                        theme::action_btn("verify-next-lvl", "Next Level →", Some(theme::SUCCESS))
+                        theme::action_btn("verify-next-lvl", "Next level →", Some(theme::SUCCESS))
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.navigate_next_level(window, cx);
                             })),
@@ -317,16 +330,18 @@ fn render_verification_card(
                 }),
         );
 
-    // Earned Medals + XP on PASS
     if report.passed {
         box_el = box_el.child(
             div()
                 .h_flex()
                 .flex_wrap()
                 .gap_1()
-                .children(report.earned_medals.iter().map(|m| {
-                    theme::badge(medal_label(*m), theme::medal_color(*m))
-                }))
+                .children(
+                    report
+                        .earned_medals
+                        .iter()
+                        .map(|m| theme::badge(medal_label(*m), theme::medal_color(*m))),
+                )
                 .child(theme::icon_pill(
                     format!("+{xp_reward} XP"),
                     theme::BG_SURFACE,
@@ -335,47 +350,47 @@ fn render_verification_card(
         );
     }
 
-    // Metrics Strip
     let m = &report.metrics;
     box_el = box_el.child(
         div()
             .h_flex()
             .flex_wrap()
             .gap_2()
+            .font_family("Menlo")
             .text_xs()
             .text_color(rgb(theme::TEXT_SECONDARY))
-            .child(format!("Gates: {}", m.gate_count))
-            .child(format!("• Delay: {}", m.propagation_delay))
+            .child(format!("Gates {}", m.gate_count))
+            .child(format!("Delay {}", m.propagation_delay))
             .child(format!(
-                "• Cells: {} ({:.1}%)",
+                "Cells {} ({:.1}%)",
                 m.standard_cells,
                 m.budget_percent()
             ))
-            .child(format!("• Cycles: {}", report.total_cycles)),
+            .child(format!("Cycles {}", report.total_cycles)),
     );
 
-    // Per-Test-Vector Matrix (show up to 12 vectors cleanly)
     if !report.results.is_empty() {
         let mut table = div()
             .v_flex()
-            .gap(px(3.0))
-            .p_2()
             .rounded_sm()
             .bg(rgb(theme::BG_VOID))
             .border_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
+            .overflow_hidden()
             .child(
                 div()
                     .h_flex()
                     .justify_between()
-                    .pb(px(3.0))
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(theme::BG_TOOLBAR))
                     .border_b_1()
                     .border_color(rgb(theme::BORDER_SUBTLE))
                     .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("TEST VECTOR")
-                    .child("EXP / ACT"),
+                    .child("Vector")
+                    .child("Expected / actual"),
             );
 
         for res in report.results.iter().take(12) {
@@ -394,8 +409,9 @@ fn render_verification_card(
             table = table.child(
                 div()
                     .v_flex()
-                    .gap(px(1.0))
-                    .py(px(2.0))
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
                     .border_b_1()
                     .border_color(rgb(theme::BG_SURFACE))
                     .child(
@@ -408,9 +424,10 @@ fn render_verification_card(
                                 div()
                                     .h_flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .child(
                                         div()
+                                            .font_family("Menlo")
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(status_col)
@@ -425,6 +442,7 @@ fn render_verification_card(
                             )
                             .child(
                                 div()
+                                    .font_family("Menlo")
                                     .text_xs()
                                     .text_color(if res.passed {
                                         rgb(theme::TEXT_MUTED)
@@ -448,9 +466,11 @@ fn render_verification_card(
         if report.results.len() > 12 {
             table = table.child(
                 div()
+                    .px_2()
+                    .py_1()
                     .text_xs()
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child(format!("... +{} more test vectors", report.results.len() - 12)),
+                    .child(format!("… +{} more test vectors", report.results.len() - 12)),
             );
         }
 
@@ -466,13 +486,15 @@ fn render_hint_accordion(
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
     let tiers = [
-        (HintTier::ConceptPrimer, "1. Concept Primer"),
-        (HintTier::SocraticPrompt, "2. Socratic Prompt"),
-        (HintTier::GhostBlueprint, "3. Blueprint Skeleton"),
-        (HintTier::WorkedWalkthrough, "4. Worked Solution"),
+        (HintTier::ConceptPrimer, "1. Concept primer"),
+        (HintTier::SocraticPrompt, "2. Socratic prompt"),
+        (HintTier::GhostBlueprint, "3. Blueprint skeleton"),
+        (HintTier::WorkedWalkthrough, "4. Worked solution"),
     ];
 
-    let mut section = theme::card()
+    let mut section = div()
+        .v_flex()
+        .gap_2()
         .child(
             div()
                 .h_flex()
@@ -481,13 +503,13 @@ fn render_hint_accordion(
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::WARNING))
-                        .child(format!("PROGRESSIVE HINTS ({revealed}/4)")),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(format!("HINTS ({revealed}/4)")),
                 )
                 .when(revealed < 4, |row| {
                     row.child(
-                        theme::action_btn("hint-reveal-next", "Reveal Next Hint", None)
+                        theme::action_btn("hint-reveal-next", "Reveal next hint", None)
                             .border_color(rgb(theme::WARNING))
                             .text_color(rgb(theme::WARNING))
                             .on_click(cx.listener(|app, _, _, cx| {
@@ -506,13 +528,13 @@ fn render_hint_accordion(
 
         let mut item = div()
             .v_flex()
-            .gap_1()
-            .p_2()
+            .gap_1p5()
+            .p_2p5()
             .rounded_sm()
             .bg(rgb(theme::BG_SURFACE))
             .border_1()
             .border_color(if is_open {
-                rgb(theme::BORDER_STRONG)
+                rgb(theme::BORDER_DEFAULT)
             } else {
                 rgb(theme::BORDER_SUBTLE)
             })
@@ -522,7 +544,6 @@ fn render_hint_accordion(
                     .h_flex()
                     .justify_between()
                     .items_center()
-                    .cursor_pointer()
                     .on_click(cx.listener(move |app, _, _, cx| {
                         if app.controller.revealed_hints < step_num {
                             app.controller.revealed_hints = step_num;
@@ -534,7 +555,7 @@ fn render_hint_accordion(
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_open {
                                 rgb(theme::TEXT_PRIMARY)
                             } else {
@@ -569,7 +590,6 @@ fn render_hint_accordion(
         section = section.child(item);
     }
 
-    // One-click Apply Reference Solution unblock button
     section = section.child(
         div()
             .h_flex()
@@ -580,12 +600,10 @@ fn render_hint_accordion(
                 div()
                     .text_xs()
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Stuck? Study a working design:"),
+                    .child("Need a working example?"),
             )
             .child(
-                theme::action_btn("apply-ref-solution", "Apply Reference Solution", None)
-                    .border_color(rgb(theme::ACCENT_PRIMARY))
-                    .text_color(rgb(theme::ACCENT_PRIMARY))
+                theme::action_btn("apply-ref-solution", "Apply reference solution", None)
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.apply_reference_solution(window, cx);
                     })),
@@ -611,7 +629,6 @@ fn render_structured_markdown(markdown: &str) -> Div {
             continue;
         }
 
-        // Fenced code block ```
         if trimmed.starts_with("```") {
             i += 1;
             let mut block = Vec::new();
@@ -626,7 +643,6 @@ fn render_structured_markdown(markdown: &str) -> Div {
             continue;
         }
 
-        // Markdown table (`| a | b |`)
         if trimmed.starts_with('|') && trimmed.ends_with('|') {
             let mut rows = Vec::new();
             while i < lines.len() {
@@ -641,7 +657,6 @@ fn render_structured_markdown(markdown: &str) -> Div {
             continue;
         }
 
-        // Headings
         if let Some(h1) = trimmed.strip_prefix("# ") {
             out = out.child(
                 div()
@@ -658,7 +673,7 @@ fn render_structured_markdown(markdown: &str) -> Div {
             out = out.child(
                 div()
                     .text_xs()
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::ACCENT_PRIMARY))
                     .pt_1()
                     .child(strip_inline_markers(h2)),
@@ -678,7 +693,6 @@ fn render_structured_markdown(markdown: &str) -> Div {
             continue;
         }
 
-        // Bullet or numbered list item
         if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -707,7 +721,6 @@ fn render_structured_markdown(markdown: &str) -> Div {
             continue;
         }
 
-        // Standard paragraph line (coalesce consecutive plain lines)
         let mut para = vec![trimmed];
         i += 1;
         while i < lines.len() {
@@ -740,7 +753,7 @@ fn render_structured_markdown(markdown: &str) -> Div {
 fn render_code_block(code: &str) -> Div {
     div()
         .v_flex()
-        .gap(px(2.0))
+        .gap_0p5()
         .p_2()
         .rounded_sm()
         .bg(rgb(theme::BG_VOID))
@@ -772,7 +785,6 @@ fn render_markdown_table(rows: &[&str]) -> Div {
             .map(|c| strip_inline_markers(c.trim()))
             .collect();
 
-        // Skip separator row (`|---|---|`)
         if cells
             .iter()
             .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '))
@@ -787,7 +799,7 @@ fn render_markdown_table(rows: &[&str]) -> Div {
             div()
                 .h_flex()
                 .px_2()
-                .py(px(3.0))
+                .py_1()
                 .bg(if is_header {
                     rgb(theme::BG_TOOLBAR)
                 } else {
@@ -824,18 +836,18 @@ fn strip_inline_markers(text: &str) -> String {
 
 fn track_label(track: LevelTrack) -> &'static str {
     match track {
-        LevelTrack::CoreSpine => "Core Spine",
-        LevelTrack::SideQuest => "Side-Quest",
-        LevelTrack::PlacementTrial => "Fast-Track Trial",
-        LevelTrack::StretchBoss => "Stretch Boss",
+        LevelTrack::CoreSpine => "Core spine",
+        LevelTrack::SideQuest => "Side-quest",
+        LevelTrack::PlacementTrial => "Fast-track trial",
+        LevelTrack::StretchBoss => "Stretch boss",
     }
 }
 
 fn medal_label(medal: Medal) -> &'static str {
     match medal {
         Medal::Cleared => "Bronze: Cleared",
-        Medal::EfficiencyStar => "Silver: Area Par",
-        Medal::SpeedStar => "Gold: Speed Par",
+        Medal::EfficiencyStar => "Silver: Area par",
+        Medal::SpeedStar => "Gold: Speed par",
         Medal::ArchitectCrown => "Silicon: Crown",
     }
 }

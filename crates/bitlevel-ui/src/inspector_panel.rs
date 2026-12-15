@@ -1,13 +1,17 @@
 //! Unified right-docked Hardware State Inspector with 3 precision modes:
-//! 1. **BL-16 CPU**: `r0..r7` (hex + signed dec, changed-register glow), `PC`, `Cycle`,
+//! 1. **BL-16 CPU**: `r0..r7` (hex + signed dec, changed-register `Δ` glow), `PC`, `Cycle`,
 //!    Single-Cycle / 3-Stage Pipelined toggle, `Z/C/N/V` LED flags, `IF/EX/WB` pipeline telemetry,
 //!    Step / Run +16 / Run to Halt / Reset controls, live disassembly window, and 16-byte-per-row
 //!    RAM + MMIO (`0xFF00..`) hex inspector.
 //! 2. **BitPIO SM**: `PC`, `X`, `Y`, `OSR` (with shift bit-count bar), `ISR`, `Delay`,
 //!    4-slot visual `TX FIFO` & `RX FIFO`, Tiny Tapeout pin monitor (`ui_in`, `uo_out`, `uio_oe`)
-//!    with glowing LED dots, quick TX push (`Push "AB"` / `Push 0x55`), and Step / Run +64 / Reset.
+//!    with glowing LED dots + 4-state labels, quick TX push (`Push "AB"` / `Push 0x55`), and
+//!    Step / Run +64 / Reset.
 //! 3. **Netlist & Metrics**: Synthesized ports with live signal values, cell breakdown (NAND2-eq,
-//!    FFs, SRAM, critical-path depth & ps delay), STA/CDC status badge, and deterministic `NetlistHash`.
+//!    FFs, SRAM, critical-path depth & ps delay), STA/CDC status badges, and deterministic `NetlistHash`.
+//!
+//! Styled per GPUI Kit Design Guides: segmented mode tabs, theme monospace font, tabular column
+//! spines, restrained emphasis budget, shape+color state indicators, and clean region scrolling.
 //!
 //! Phase 3B UI module contract: keep `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
 
@@ -19,7 +23,7 @@ use bitlevel_asm::{
 };
 use bitlevel_core::{Bl16Instruction, CellKind, LogicBit, PortDir, ProtocolKind};
 use bitlevel_sim::{analyze_timing, BitPioMachine, Bl16Cpu, CpuMode, PioPinBus, TimingConfig};
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::RefCell;
@@ -85,14 +89,11 @@ fn sync_and_read_inspector_state(
     INSPECTOR_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
 
-        // If the user switched primary editor tabs, release the manual pin so the inspector
-        // follows their workflow automatically (while still letting them click any tab manually).
         if st.last_editor_tab != Some(editor_tab) {
             st.last_editor_tab = Some(editor_tab);
             st.pinned_tab = None;
         }
 
-        // Update changed-register highlight bitmask whenever CPU cycle advances or resets.
         if let Some(cpu) = cpu {
             if cpu.stats.cycles == 0 {
                 st.last_cpu_cycle = 0;
@@ -131,11 +132,13 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
+    let mono = cx.theme().mono_font_family.clone();
     let (active_tab, ui) =
         sync_and_read_inspector_state(app.controller.active_tab, app.controller.bl16_cpu.as_ref());
 
     let header = theme::section_header("HARDWARE INSPECTOR").child(
         div()
+            .font_family(mono.clone())
             .text_xs()
             .text_color(rgb(theme::TEXT_MUTED))
             .child(format!("Lvl {}", app.controller.active_level_id)),
@@ -144,14 +147,16 @@ pub fn render(
     let mode_tabs = render_mode_tabs(active_tab, cx);
 
     let body: Div = match active_tab {
-        InspectorTab::Bl16Cpu => render_bl16_cpu_view(app, &ui, cx),
-        InspectorTab::BitPioSm => render_bitpio_sm_view(app, cx),
-        InspectorTab::NetlistMetrics => render_netlist_metrics_view(app),
+        InspectorTab::Bl16Cpu => render_bl16_cpu_view(app, &ui, &mono, cx),
+        InspectorTab::BitPioSm => render_bitpio_sm_view(app, &mono, cx),
+        InspectorTab::NetlistMetrics => render_netlist_metrics_view(app, &mono),
     };
 
     div()
         .v_flex()
         .size_full()
+        .min_w_0()
+        .min_h_0()
         .overflow_hidden()
         .bg(rgb(theme::BG_PANEL))
         .border_l_1()
@@ -163,7 +168,8 @@ pub fn render(
                 .id("inspector-body-scroll")
                 .v_flex()
                 .flex_1()
-                .min_h(px(0.0))
+                .min_w_0()
+                .min_h_0()
                 .overflow_y_scroll()
                 .p_2()
                 .gap_2()
@@ -172,69 +178,75 @@ pub fn render(
         .into_any_element()
 }
 
+/// Unified segmented mode selector (shared outer track + concentric inner active fill).
 fn render_mode_tabs(active: InspectorTab, cx: &mut Context<BitLevelApp>) -> Div {
     let tabs = [
         (InspectorTab::Bl16Cpu, "BL-16 CPU", "insp-tab-cpu"),
         (InspectorTab::BitPioSm, "BitPIO SM", "insp-tab-pio"),
-        (
-            InspectorTab::NetlistMetrics,
-            "Netlist & Metrics",
-            "insp-tab-netlist",
-        ),
+        (InspectorTab::NetlistMetrics, "Netlist", "insp-tab-netlist"),
     ];
 
     div()
-        .h_flex()
-        .items_center()
-        .gap_1()
         .px_2()
-        .py(px(5.0))
+        .py(px(6.0))
         .bg(rgb(theme::BG_SURFACE))
         .border_b_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
-        .children(tabs.into_iter().map(|(tab, label, id)| {
-            let is_active = tab == active;
-            let (bg, border, fg) = if is_active {
-                (
-                    rgb(theme::BG_ACTIVE),
-                    rgb(theme::ACCENT_PRIMARY),
-                    rgb(theme::TEXT_PRIMARY),
-                )
-            } else {
-                (
-                    rgb(theme::BG_ELEVATED),
-                    rgb(theme::BORDER_DEFAULT),
-                    rgb(theme::TEXT_SECONDARY),
-                )
-            };
-
+        .child(
             div()
-                .id(id)
-                .flex_1()
                 .h_flex()
                 .items_center()
-                .justify_center()
-                .px_1()
-                .py(px(4.0))
-                .rounded_sm()
-                .bg(bg)
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded_md()
+                .bg(rgb(theme::BG_VOID))
                 .border_1()
-                .border_color(border)
-                .text_xs()
-                .font_weight(if is_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(fg)
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(theme::BG_HOVER)))
-                .on_click(cx.listener(move |_app, _, _, cx| {
-                    mutate_inspector_state(|s| s.pinned_tab = Some(tab));
-                    cx.notify();
-                }))
-                .child(label)
-        }))
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .children(tabs.into_iter().map(|(tab, label, id)| {
+                    let is_active = tab == active;
+                    let (bg, fg) = if is_active {
+                        (rgb(theme::BG_ACTIVE), rgb(theme::TEXT_PRIMARY))
+                    } else {
+                        (rgba(0x00000000), rgb(theme::TEXT_SECONDARY))
+                    };
+
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_w_0()
+                        .h_flex()
+                        .items_center()
+                        .justify_center()
+                        .px_1()
+                        .py(px(3.0))
+                        .rounded_sm()
+                        .bg(bg)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(fg)
+                        .hover(move |s| {
+                            if is_active {
+                                s
+                            } else {
+                                s.bg(rgb(theme::BG_HOVER))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                            }
+                        })
+                        .active(|s| s.bg(rgb(theme::BG_ACTIVE)))
+                        .on_click(cx.listener(move |_app, _, _, cx| {
+                            mutate_inspector_state(|s| s.pinned_tab = Some(tab));
+                            cx.notify();
+                        }))
+                        .child(label)
+                })),
+        )
 }
 
 // ===========================================================================
@@ -248,27 +260,30 @@ const BL16_REG_LABELS: [&str; 8] = [
 fn render_bl16_cpu_view(
     app: &BitLevelApp,
     ui: &InspectorUiState,
+    mono: &SharedString,
     cx: &mut Context<BitLevelApp>,
 ) -> Div {
     let Some(cpu) = app.controller.bl16_cpu.as_ref() else {
         return theme::card()
+            .p_3()
+            .gap_2()
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child("BL-16 Processor Idle"),
+                    .child("BL-16 processor idle"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
                     .child("Assemble a BL-16 ASM or Tiny-C program to inspect registers, pipeline stages, disassembly, and RAM/MMIO."),
             )
             .child(
                 theme::action_btn(
                     "insp-cpu-compile-init",
-                    "Assemble BL-16 / Tiny-C",
+                    "Assemble program",
                     Some(theme::ACCENT_PRIMARY),
                 )
                 .on_click(cx.listener(|app, _, _, cx| {
@@ -287,9 +302,9 @@ fn render_bl16_cpu_view(
 
     let mode_is_pipelined = cpu.mode == CpuMode::Pipelined3Stage;
     let status_badge = if cpu.halted {
-        theme::badge("HALTED", rgb(theme::WARNING))
+        theme::badge("■ Halted", rgb(theme::WARNING))
     } else {
-        theme::badge("RUNNING", rgb(theme::SUCCESS))
+        theme::badge("▶ Running", rgb(theme::SUCCESS))
     };
 
     // 1. Control & Telemetry Strip
@@ -301,12 +316,13 @@ fn render_bl16_cpu_view(
                 .h_flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .h_flex()
                         .items_center()
                         .gap_2()
-                        .font_family("Menlo")
+                        .font_family(mono.clone())
                         .text_xs()
                         .child(
                             div()
@@ -317,54 +333,39 @@ fn render_bl16_cpu_view(
                         .child(
                             div()
                                 .text_color(rgb(theme::TEXT_SECONDARY))
-                                .child(format!("Cyc {}", cpu.stats.cycles)),
+                                .child(format!("Cycle {}", cpu.stats.cycles)),
                         ),
                 )
                 .child(status_badge),
         )
         .child(
+            // Segmented Single-Cycle vs 3-Stage Pipelined selector
             div()
                 .h_flex()
                 .items_center()
-                .justify_between()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("Mode:"),
-                )
-                .child(
-                    theme::action_btn(
-                        "insp-cpu-mode-toggle",
-                        if mode_is_pipelined {
-                            "3-Stage Pipelined"
-                        } else {
-                            "Single-Cycle"
-                        },
-                        Some(if mode_is_pipelined {
-                            theme::ACCENT_SECONDARY
-                        } else {
-                            theme::ACCENT_PRIMARY
-                        }),
-                    )
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        if let Some(cpu) = &mut app.controller.bl16_cpu {
-                            cpu.mode = match cpu.mode {
-                                CpuMode::SingleCycle => CpuMode::Pipelined3Stage,
-                                CpuMode::Pipelined3Stage => CpuMode::SingleCycle,
-                            };
-                            cpu.reset();
-                            let mode_name = match cpu.mode {
-                                CpuMode::SingleCycle => "Single-Cycle",
-                                CpuMode::Pipelined3Stage => "3-Stage Pipelined (IF/EX/WB)",
-                            };
-                            app.set_status(format!("BL-16 CPU switched to {mode_name} mode."), false, cx);
-                        }
-                    })),
-                ),
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded_md()
+                .bg(rgb(theme::BG_SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .child(cpu_mode_segment(
+                    "insp-cpu-mode-single",
+                    "Single-Cycle",
+                    !mode_is_pipelined,
+                    CpuMode::SingleCycle,
+                    cx,
+                ))
+                .child(cpu_mode_segment(
+                    "insp-cpu-mode-pipe",
+                    "3-Stage Pipelined",
+                    mode_is_pipelined,
+                    CpuMode::Pipelined3Stage,
+                    cx,
+                )),
         )
         .child(
+            // Single emphasized primary action (`Step`); remaining run controls stay calm neutral.
             div()
                 .h_flex()
                 .flex_wrap()
@@ -386,11 +387,12 @@ fn render_bl16_cpu_view(
                     )),
                 )
                 .child(
-                    theme::action_btn("insp-cpu-halt", "Run to Halt", Some(theme::SUCCESS))
-                        .on_click(cx.listener(|app, _, _, cx| {
+                    theme::action_btn("insp-cpu-halt", "Run to halt", None).on_click(cx.listener(
+                        |app, _, _, cx| {
                             step_bl16_cycles(app, 4096);
                             cx.notify();
-                        })),
+                        },
+                    )),
                 )
                 .child(
                     theme::action_btn("insp-cpu-reset", "Reset", None).on_click(cx.listener(
@@ -421,11 +423,13 @@ fn render_bl16_cpu_view(
                     left_idx,
                     cpu.reg(left_idx as u8),
                     (ui.changed_regs_mask & (1u8 << left_idx)) != 0,
+                    mono,
                 ))
                 .child(render_reg_tile(
                     right_idx,
                     cpu.reg(right_idx as u8),
                     (ui.changed_regs_mask & (1u8 << right_idx)) != 0,
+                    mono,
                 )),
         );
     }
@@ -434,24 +438,25 @@ fn render_bl16_cpu_view(
         .h_flex()
         .items_center()
         .justify_between()
-        .pt(px(4.0))
+        .gap_2()
+        .pt(px(5.0))
         .border_t_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
             div()
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("ALU FLAGS"),
+                .child("ALU flags"),
         )
         .child(
             div()
                 .h_flex()
                 .gap_1()
-                .child(flag_led("Z", cpu.flags.z, theme::ACCENT_PRIMARY))
-                .child(flag_led("C", cpu.flags.c, theme::SUCCESS))
-                .child(flag_led("N", cpu.flags.n, theme::WARNING))
-                .child(flag_led("V", cpu.flags.v, theme::DANGER)),
+                .child(flag_led("Z", cpu.flags.z, theme::ACCENT_PRIMARY, mono))
+                .child(flag_led("C", cpu.flags.c, theme::SUCCESS, mono))
+                .child(flag_led("N", cpu.flags.n, theme::WARNING, mono))
+                .child(flag_led("V", cpu.flags.v, theme::DANGER, mono)),
         );
 
     let regs_card = theme::card()
@@ -462,28 +467,22 @@ fn render_bl16_cpu_view(
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("REGISTERS (HEX / SIGNED)"),
-                )
+                .child(card_title("Registers (hex / signed)"))
                 .when(ui.changed_regs_mask != 0, |el| {
-                    el.child(theme::badge("Δ changed", rgb(theme::WARNING)))
+                    el.child(theme::badge("Δ Updated", rgb(theme::WARNING)))
                 }),
         )
         .child(reg_rows)
         .child(flags_row);
 
     // 3. Pipeline Telemetry Card (IF / EX / WB + stalls/forwards/flushes)
-    let pipeline_card = render_pipeline_telemetry_card(cpu);
+    let pipeline_card = render_pipeline_telemetry_card(cpu, mono);
 
     // 4. Live Disassembly Window centered on PC
-    let disasm_card = render_disassembly_card(app, cpu);
+    let disasm_card = render_disassembly_card(app, cpu, mono);
 
     // 5. Compact 16-Byte-Per-Row RAM + MMIO Inspector
-    let mem_card = render_memory_card(cpu, ui, cx);
+    let mem_card = render_memory_card(cpu, ui, mono, cx);
 
     div()
         .v_flex()
@@ -493,6 +492,61 @@ fn render_bl16_cpu_view(
         .child(pipeline_card)
         .child(disasm_card)
         .child(mem_card)
+}
+
+fn cpu_mode_segment(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    target_mode: CpuMode,
+    cx: &mut Context<BitLevelApp>,
+) -> Stateful<Div> {
+    let (bg, fg) = if active {
+        (rgb(theme::BG_ACTIVE), rgb(theme::TEXT_PRIMARY))
+    } else {
+        (rgba(0x00000000), rgb(theme::TEXT_SECONDARY))
+    };
+
+    div()
+        .id(id)
+        .flex_1()
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .px_2()
+        .py(px(3.0))
+        .rounded_sm()
+        .bg(bg)
+        .whitespace_nowrap()
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(fg)
+        .hover(move |s| {
+            if active {
+                s
+            } else {
+                s.bg(rgb(theme::BG_HOVER))
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+            }
+        })
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if let Some(cpu) = &mut app.controller.bl16_cpu
+                && cpu.mode != target_mode
+            {
+                cpu.mode = target_mode;
+                cpu.reset();
+                let mode_name = match target_mode {
+                    CpuMode::SingleCycle => "Single-Cycle",
+                    CpuMode::Pipelined3Stage => "3-Stage Pipelined (IF/EX/WB)",
+                };
+                app.set_status(format!("BL-16 CPU switched to {mode_name} mode."), false, cx);
+            }
+        }))
+        .child(label)
 }
 
 fn step_bl16_cycles(app: &mut BitLevelApp, count: u64) {
@@ -527,12 +581,12 @@ fn step_bl16_cycles(app: &mut BitLevelApp, count: u64) {
     }
 }
 
-fn render_reg_tile(idx: usize, val: u16, changed: bool) -> Div {
+fn render_reg_tile(idx: usize, val: u16, changed: bool, mono: &SharedString) -> Div {
     let signed = val as i16;
     let border_col = if changed {
         rgb(theme::WARNING)
     } else if idx == 6 || idx == 7 {
-        rgb(theme::BORDER_STRONG)
+        rgb(theme::BORDER_DEFAULT)
     } else {
         rgb(theme::BORDER_SUBTLE)
     };
@@ -544,19 +598,21 @@ fn render_reg_tile(idx: usize, val: u16, changed: bool) -> Div {
 
     div()
         .flex_1()
+        .min_w_0()
         .v_flex()
         .px_2()
-        .py(px(3.0))
+        .py(px(4.0))
         .rounded_sm()
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
-        .font_family("Menlo")
+        .font_family(mono.clone())
         .child(
             div()
                 .h_flex()
                 .items_center()
                 .justify_between()
+                .gap_1()
                 .child(
                     div()
                         .text_xs()
@@ -568,10 +624,15 @@ fn render_reg_tile(idx: usize, val: u16, changed: bool) -> Div {
                         } else {
                             rgb(theme::ACCENT_PRIMARY)
                         })
-                        .child(BL16_REG_LABELS[idx]),
+                        .child(if changed {
+                            format!("Δ {}", BL16_REG_LABELS[idx])
+                        } else {
+                            BL16_REG_LABELS[idx].to_string()
+                        }),
                 )
                 .child(
                     div()
+                        .text_right()
                         .text_xs()
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(format!("{signed}")),
@@ -581,45 +642,43 @@ fn render_reg_tile(idx: usize, val: u16, changed: bool) -> Div {
             div()
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
-                .text_color(if changed {
+                .text_color(if changed || val != 0 {
                     rgb(theme::TEXT_PRIMARY)
-                } else if val == 0 {
-                    rgb(theme::TEXT_MUTED)
                 } else {
-                    rgb(theme::TEXT_PRIMARY)
+                    rgb(theme::TEXT_MUTED)
                 })
                 .child(format!("0x{val:04X}")),
         )
 }
 
-fn flag_led(label: &'static str, active: bool, active_hex: u32) -> Div {
+fn flag_led(label: &'static str, active: bool, active_hex: u32, mono: &SharedString) -> Div {
     let (bg, border, fg) = if active {
         (rgb(active_hex), rgb(active_hex), rgb(theme::TEXT_INVERSE))
     } else {
         (
             rgb(theme::BG_SURFACE),
-            rgb(theme::BORDER_DEFAULT),
+            rgb(theme::BORDER_SUBTLE),
             rgb(theme::TEXT_MUTED),
         )
     };
     div()
         .h_flex()
         .items_center()
-        .gap(px(3.0))
+        .justify_center()
         .px(px(6.0))
         .py(px(2.0))
         .rounded_sm()
         .bg(bg)
         .border_1()
         .border_color(border)
-        .font_family("Menlo")
+        .font_family(mono.clone())
         .text_xs()
         .font_weight(FontWeight::BOLD)
         .text_color(fg)
         .child(format!("{label}:{}", u8::from(active)))
 }
 
-fn render_pipeline_telemetry_card(cpu: &Bl16Cpu) -> Div {
+fn render_pipeline_telemetry_card(cpu: &Bl16Cpu, mono: &SharedString) -> Div {
     let if_text = cpu
         .imem
         .get(cpu.pc as usize)
@@ -658,16 +717,10 @@ fn render_pipeline_telemetry_card(cpu: &Bl16Cpu) -> Div {
                 .h_flex()
                 .items_center()
                 .justify_between()
+                .child(card_title("Pipeline (IF / EX / WB)"))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("PIPELINE TELEMETRY (IF / EX / WB)"),
-                )
-                .child(
-                    div()
-                        .font_family("Menlo")
+                        .font_family(mono.clone())
                         .text_xs()
                         .text_color(rgb(theme::ACCENT_PRIMARY))
                         .child(format!("CPI {:.2}", s.cpi())),
@@ -677,7 +730,7 @@ fn render_pipeline_telemetry_card(cpu: &Bl16Cpu) -> Div {
             div()
                 .v_flex()
                 .gap(px(3.0))
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .child(pipeline_stage_row("IF", if_text, theme::ACCENT_PRIMARY))
                 .child(pipeline_stage_row(
@@ -704,13 +757,23 @@ fn render_pipeline_telemetry_card(cpu: &Bl16Cpu) -> Div {
                 .h_flex()
                 .flex_wrap()
                 .gap_1()
-                .pt(px(3.0))
+                .pt(px(4.0))
                 .border_t_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
-                .child(mini_stat("Stalls", s.stall_cycles, theme::WARNING))
-                .child(mini_stat("Fwds", s.forwarding_events, theme::ACCENT_PRIMARY))
-                .child(mini_stat("Flushes", s.flush_cycles, theme::DANGER))
-                .child(mini_stat("Retired", s.instructions_retired, theme::SUCCESS)),
+                .child(mini_stat("Stalls", s.stall_cycles, theme::WARNING, mono))
+                .child(mini_stat(
+                    "Fwds",
+                    s.forwarding_events,
+                    theme::ACCENT_PRIMARY,
+                    mono,
+                ))
+                .child(mini_stat("Flushes", s.flush_cycles, theme::DANGER, mono))
+                .child(mini_stat(
+                    "Retired",
+                    s.instructions_retired,
+                    theme::SUCCESS,
+                    mono,
+                )),
         )
 }
 
@@ -720,12 +783,13 @@ fn pipeline_stage_row(stage: &'static str, detail: String, accent: u32) -> Div {
         .items_center()
         .gap_2()
         .px_2()
-        .py(px(2.0))
+        .py(px(3.0))
         .rounded_sm()
         .bg(rgb(theme::BG_SURFACE))
         .child(
             div()
-                .w(px(22.0))
+                .w_6()
+                .flex_shrink_0()
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(accent))
                 .child(stage),
@@ -733,28 +797,32 @@ fn pipeline_stage_row(stage: &'static str, detail: String, accent: u32) -> Div {
         .child(
             div()
                 .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(rgb(theme::TEXT_PRIMARY))
                 .child(detail),
         )
 }
 
-fn mini_stat(label: &'static str, value: u64, accent: u32) -> Div {
+fn mini_stat(label: &'static str, value: u64, accent: u32, mono: &SharedString) -> Div {
     div()
         .h_flex()
         .items_center()
         .gap_1()
-        .px(px(5.0))
+        .px(px(6.0))
         .py(px(2.0))
         .rounded_sm()
         .bg(rgb(theme::BG_SURFACE))
         .border_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
-        .font_family("Menlo")
+        .font_family(mono.clone())
         .text_xs()
         .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
         .child(
             div()
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if value > 0 {
                     rgb(accent)
                 } else {
@@ -764,7 +832,7 @@ fn mini_stat(label: &'static str, value: u64, accent: u32) -> Div {
         )
 }
 
-fn render_disassembly_card(app: &BitLevelApp, cpu: &Bl16Cpu) -> Div {
+fn render_disassembly_card(app: &BitLevelApp, cpu: &Bl16Cpu, mono: &SharedString) -> Div {
     let mut pc_to_label: BTreeMap<u16, String> = BTreeMap::new();
     if let Some(assembled) = &app.controller.assembled_bl16 {
         for (name, &pc) in &assembled.symbols {
@@ -803,11 +871,11 @@ fn render_disassembly_card(app: &BitLevelApp, cpu: &Bl16Cpu) -> Div {
             div()
                 .h_flex()
                 .items_center()
-                .gap(px(5.0))
-                .px(px(4.0))
-                .py(px(1.5))
+                .gap(px(6.0))
+                .px(px(5.0))
+                .py(px(2.0))
                 .rounded_sm()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .when(is_cur, |el| {
                     el.bg(rgb(theme::BG_ACTIVE))
@@ -816,13 +884,15 @@ fn render_disassembly_card(app: &BitLevelApp, cpu: &Bl16Cpu) -> Div {
                 })
                 .child(
                     div()
-                        .w(px(10.0))
+                        .w_3()
+                        .flex_shrink_0()
                         .text_color(rgb(theme::SUCCESS))
                         .child(if is_cur { "▶" } else { " " }),
                 )
                 .child(
                     div()
-                        .w(px(34.0))
+                        .w_9()
+                        .flex_shrink_0()
                         .text_color(if is_cur {
                             rgb(theme::SUCCESS)
                         } else {
@@ -832,13 +902,18 @@ fn render_disassembly_card(app: &BitLevelApp, cpu: &Bl16Cpu) -> Div {
                 )
                 .child(
                     div()
-                        .w(px(36.0))
+                        .w_9()
+                        .flex_shrink_0()
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(format!("{word:04X}")),
                 )
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_color(if is_cur {
                             rgb(theme::TEXT_PRIMARY)
                         } else {
@@ -857,15 +932,10 @@ fn render_disassembly_card(app: &BitLevelApp, cpu: &Bl16Cpu) -> Div {
                 .h_flex()
                 .items_center()
                 .justify_between()
+                .child(card_title("Live disassembly"))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("LIVE DISASSEMBLY"),
-                )
-                .child(
-                    div()
+                        .font_family(mono.clone())
                         .text_xs()
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(format!("{total} words")),
@@ -885,6 +955,7 @@ fn render_disassembly_card(app: &BitLevelApp, cpu: &Bl16Cpu) -> Div {
 fn render_memory_card(
     cpu: &Bl16Cpu,
     ui: &InspectorUiState,
+    mono: &SharedString,
     cx: &mut Context<BitLevelApp>,
 ) -> Div {
     let tabs = [
@@ -893,26 +964,63 @@ fn render_memory_card(
         (MemoryViewMode::Mmio, "MMIO 0xFF00", "insp-mem-mmio"),
     ];
 
-    let tab_bar = div().h_flex().items_center().gap_1().children(tabs.into_iter().map(
-        |(mode, label, id)| {
-            let accent = if ui.mem_mode == mode {
-                Some(theme::ACCENT_PRIMARY)
-            } else {
-                None
-            };
-            theme::action_btn(id, label, accent).on_click(cx.listener(move |_, _, _, cx| {
-                mutate_inspector_state(|s| s.mem_mode = mode);
-                cx.notify();
-            }))
-        },
-    ));
+    let tab_bar = div()
+        .h_flex()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded_md()
+        .bg(rgb(theme::BG_SURFACE))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .children(tabs.into_iter().map(|(mode, label, id)| {
+            let active = ui.mem_mode == mode;
+            div()
+                .id(id)
+                .flex_1()
+                .h_flex()
+                .items_center()
+                .justify_center()
+                .px_1()
+                .py(px(3.0))
+                .rounded_sm()
+                .bg(if active {
+                    rgb(theme::BG_ACTIVE)
+                } else {
+                    rgba(0x00000000)
+                })
+                .whitespace_nowrap()
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    rgb(theme::TEXT_PRIMARY)
+                } else {
+                    rgb(theme::TEXT_SECONDARY)
+                })
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(rgb(theme::BG_HOVER))
+                    }
+                })
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    mutate_inspector_state(|s| s.mem_mode = mode);
+                    cx.notify();
+                }))
+                .child(label)
+        }));
 
     let content = match ui.mem_mode {
-        MemoryViewMode::Mmio => render_mmio_dump(cpu),
+        MemoryViewMode::Mmio => render_mmio_dump(cpu, mono),
         MemoryViewMode::Stack => {
             let sp = cpu.reg(6);
             let base = sp.saturating_sub(16) & !0x0F;
-            render_ram_hex_rows(&cpu.ram, base, 4)
+            render_ram_hex_rows(&cpu.ram, base, 4, mono)
         }
         MemoryViewMode::Ram => div()
             .v_flex()
@@ -924,10 +1032,10 @@ fn render_memory_card(
                     .justify_between()
                     .child(
                         div()
-                            .font_family("Menlo")
+                            .font_family(mono.clone())
                             .text_xs()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!("Base 0x{:04X} (16B/row)", ui.ram_base_addr)),
+                            .child(format!("0x{:04X} (16B/row)", ui.ram_base_addr)),
                     )
                     .child(
                         div()
@@ -956,25 +1064,13 @@ fn render_memory_card(
                             ),
                     ),
             )
-            .child(render_ram_hex_rows(&cpu.ram, ui.ram_base_addr, 4)),
+            .child(render_ram_hex_rows(&cpu.ram, ui.ram_base_addr, 4, mono)),
     };
 
     theme::card()
         .p_2()
         .gap(px(5.0))
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("RAM & MMIO INSPECTOR"),
-                ),
-        )
+        .child(card_title("RAM & MMIO"))
         .child(tab_bar)
         .child(content)
 }
@@ -990,14 +1086,19 @@ pub(crate) fn format_ram_hex_row(ram: &[u8], base_addr: u16) -> (String, Vec<(u8
     (format!("{base_addr:04X}"), bytes)
 }
 
-fn render_ram_hex_rows(ram: &[u8], base_addr: u16, row_count: usize) -> Div {
+fn render_ram_hex_rows(
+    ram: &[u8],
+    base_addr: u16,
+    row_count: usize,
+    mono: &SharedString,
+) -> Div {
     div()
         .v_flex()
         .gap(px(2.0))
-        .p(px(4.0))
+        .p(px(5.0))
         .rounded_sm()
         .bg(rgb(theme::BG_SURFACE))
-        .font_family("Menlo")
+        .font_family(mono.clone())
         .text_xs()
         .children((0..row_count).map(|r| {
             let row_addr = base_addr.wrapping_add((r * 16) as u16);
@@ -1009,11 +1110,14 @@ fn render_ram_hex_rows(ram: &[u8], base_addr: u16, row_count: usize) -> Div {
                 .gap(px(3.0))
                 .child(
                     div()
+                        .w_10()
+                        .flex_shrink_0()
                         .text_color(rgb(theme::ACCENT_PRIMARY))
                         .child(format!("{addr_str}:")),
                 )
-                .children(bytes.into_iter().map(|(b, nonzero)| {
+                .children(bytes.into_iter().enumerate().map(|(idx, (b, nonzero))| {
                     div()
+                        .when(idx == 8, |el| el.ml_1())
                         .text_color(if nonzero {
                             rgb(theme::SUCCESS)
                         } else {
@@ -1024,7 +1128,7 @@ fn render_ram_hex_rows(ram: &[u8], base_addr: u16, row_count: usize) -> Div {
         }))
 }
 
-fn render_mmio_dump(cpu: &Bl16Cpu) -> Div {
+fn render_mmio_dump(cpu: &Bl16Cpu, mono: &SharedString) -> Div {
     let regs: Vec<(u16, u16)> = cpu
         .mmio
         .registers
@@ -1043,15 +1147,15 @@ fn render_mmio_dump(cpu: &Bl16Cpu) -> Div {
     div()
         .v_flex()
         .gap(px(4.0))
-        .p(px(5.0))
+        .p(px(6.0))
         .rounded_sm()
         .bg(rgb(theme::BG_SURFACE))
-        .font_family("Menlo")
+        .font_family(mono.clone())
         .text_xs()
         .child(
             div()
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child(format!("MMIO Base: 0x{:04X}..0xFFFF", cpu.mmio_base)),
+                .child(format!("Window 0x{:04X}..0xFFFF", cpu.mmio_base)),
         )
         .when(regs.is_empty(), |el| {
             el.child(
@@ -1071,6 +1175,7 @@ fn render_mmio_dump(cpu: &Bl16Cpu) -> Div {
                 )
                 .child(
                     div()
+                        .text_right()
                         .text_color(rgb(theme::SUCCESS))
                         .child(format!("0x{val:04X} ({val})")),
                 )
@@ -1078,16 +1183,19 @@ fn render_mmio_dump(cpu: &Bl16Cpu) -> Div {
         .when(!recent_writes.is_empty(), |el| {
             el.child(
                 div()
-                    .pt(px(3.0))
+                    .pt(px(4.0))
                     .border_t_1()
                     .border_color(rgb(theme::BORDER_SUBTLE))
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Recent MMIO Writes:"),
+                    .child("Recent MMIO writes"),
             )
             .children(recent_writes.into_iter().map(|(cyc, addr, val)| {
                 div()
+                    .h_flex()
+                    .justify_between()
                     .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(format!("@{cyc} [0x{addr:04X}] <= 0x{val:04X}"))
+                    .child(format!("@{cyc} [0x{addr:04X}]"))
+                    .child(format!("<= 0x{val:04X}"))
             }))
         })
 }
@@ -1096,26 +1204,32 @@ fn render_mmio_dump(cpu: &Bl16Cpu) -> Div {
 // Mode 2: BitPIO State Machine Inspector
 // ===========================================================================
 
-fn render_bitpio_sm_view(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Div {
+fn render_bitpio_sm_view(
+    app: &BitLevelApp,
+    mono: &SharedString,
+    cx: &mut Context<BitLevelApp>,
+) -> Div {
     let Some(sm) = app.controller.bitpio_machine.as_ref() else {
         return theme::card()
+            .p_3()
+            .gap_2()
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child("BitPIO State Machine Not Initialized"),
+                    .child("BitPIO state machine idle"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Compile BitPIO firmware or load the UART TX reference SM to inspect OSR/ISR, FIFOs, and Tiny Tapeout pins."),
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child("Compile BitPIO firmware or load the UART TX reference to inspect OSR/ISR shift counts, FIFOs, and Tiny Tapeout pins."),
             )
             .child(
                 theme::action_btn(
                     "insp-pio-init-uart",
-                    "Load UART TX & Init SM",
+                    "Load UART TX firmware",
                     Some(theme::ACCENT_PRIMARY),
                 )
                 .on_click(cx.listener(|app, _, window, cx| {
@@ -1138,7 +1252,7 @@ fn render_bitpio_sm_view(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Di
         .bitpio_block
         .as_ref()
         .map(|b| b.bus)
-        .unwrap_or_else(PioPinBus::new);
+        .unwrap_or_default();
 
     let current_instr_str = sm
         .program
@@ -1161,7 +1275,7 @@ fn render_bitpio_sm_view(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Di
                         .h_flex()
                         .items_center()
                         .gap_2()
-                        .font_family("Menlo")
+                        .font_family(mono.clone())
                         .text_xs()
                         .child(
                             div()
@@ -1172,30 +1286,33 @@ fn render_bitpio_sm_view(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Di
                         .child(
                             div()
                                 .text_color(rgb(theme::TEXT_SECONDARY))
-                                .child(format!("Cyc {}", sm.cycle)),
+                                .child(format!("Cycle {}", sm.cycle)),
                         ),
                 )
                 .child(if sm.delay_remaining > 0 {
                     theme::badge(
-                        format!("DELAY [{}]", sm.delay_remaining),
+                        format!("◷ Delay [{}]", sm.delay_remaining),
                         rgb(theme::WARNING),
                     )
                 } else if sm.stalled {
-                    theme::badge("STALLED", rgb(theme::DANGER))
+                    theme::badge("■ Stalled", rgb(theme::DANGER))
                 } else {
-                    theme::badge("ACTIVE", rgb(theme::SUCCESS))
+                    theme::badge("▶ Active", rgb(theme::SUCCESS))
                 }),
         )
         .child(
             div()
                 .px_2()
-                .py(px(3.0))
+                .py(px(4.0))
                 .rounded_sm()
                 .bg(rgb(theme::BG_SURFACE))
                 .border_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(rgb(theme::ACCENT_PRIMARY))
                 .child(format!("▶ {current_instr_str}")),
         )
@@ -1213,13 +1330,13 @@ fn render_bitpio_sm_view(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Di
                         })),
                 )
                 .child(
-                    theme::action_btn("insp-pio-run64", "Run +64", Some(theme::SUCCESS)).on_click(
-                        cx.listener(|app, _, _, cx| {
+                    theme::action_btn("insp-pio-run64", "Run +64", None).on_click(cx.listener(
+                        |app, _, _, cx| {
                             app.controller.active_tab = EditorTab::BitPioAsm;
                             app.controller.run_cycles(64);
                             cx.notify();
-                        }),
-                    ),
+                        },
+                    )),
                 )
                 .child(
                     theme::action_btn("insp-pio-reset", "Reset", None).on_click(cx.listener(
@@ -1240,7 +1357,7 @@ fn render_bitpio_sm_view(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Di
                     theme::action_btn("insp-pio-push-ab", "Push \"AB\"", None).on_click(
                         cx.listener(|app, _, _, cx| {
                             push_pio_tx_bytes(app, &[0x41, 0x42]);
-                            app.set_status("Pushed \"AB\" (0x41, 0x42) into BitPIO TX FIFO.", false, cx);
+                            app.set_status("Pushed \"AB\" (0x41, 0x42) to TX FIFO.", false, cx);
                         }),
                     ),
                 )
@@ -1248,20 +1365,20 @@ fn render_bitpio_sm_view(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Di
                     theme::action_btn("insp-pio-push-55", "Push 0x55", None).on_click(
                         cx.listener(|app, _, _, cx| {
                             push_pio_tx_bytes(app, &[0x55]);
-                            app.set_status("Pushed 0x55 into BitPIO TX FIFO.", false, cx);
+                            app.set_status("Pushed 0x55 to TX FIFO.", false, cx);
                         }),
                     ),
                 ),
         );
 
     // 2. Registers (X, Y, Delay) + OSR / ISR with shift bit-count progress bars
-    let regs_card = render_pio_registers_card(sm);
+    let regs_card = render_pio_registers_card(sm, mono);
 
     // 3. Visual 4-Slot TX FIFO & RX FIFO Queue Blocks
-    let fifo_card = render_pio_fifos_card(sm);
+    let fifo_card = render_pio_fifos_card(sm, mono);
 
     // 4. Tiny Tapeout Pin Monitor (ui_in[7:0], uo_out[7:0], uio_oe[7:0])
-    let pins_card = render_tiny_tapeout_pins_card(&bus, cx);
+    let pins_card = render_tiny_tapeout_pins_card(&bus, mono, cx);
 
     div()
         .v_flex()
@@ -1286,7 +1403,7 @@ fn push_pio_tx_bytes(app: &mut BitLevelApp, bytes: &[u8]) {
     }
 }
 
-fn render_pio_registers_card(sm: &BitPioMachine) -> Div {
+fn render_pio_registers_card(sm: &BitPioMachine, mono: &SharedString) -> Div {
     let osr_remaining = 32u8.saturating_sub(sm.osr_shift_count.min(32));
     let osr_frac = (osr_remaining as f32) / 32.0;
     let isr_filled = sm.isr_shift_count.min(32);
@@ -1295,49 +1412,55 @@ fn render_pio_registers_card(sm: &BitPioMachine) -> Div {
     theme::card()
         .p_2()
         .gap(px(6.0))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT_SECONDARY))
-                .child("SCRATCH & SHIFT REGISTERS"),
-        )
+        .child(card_title("Scratch & shift registers"))
         .child(
             div()
                 .h_flex()
                 .gap(px(4.0))
-                .child(pio_reg_pill("X", format!("0x{:08X}", sm.x), theme::ACCENT_PRIMARY))
-                .child(pio_reg_pill("Y", format!("0x{:08X}", sm.y), theme::ACCENT_SECONDARY)),
+                .child(pio_reg_pill(
+                    "X",
+                    format!("0x{:08X}", sm.x),
+                    theme::ACCENT_PRIMARY,
+                    mono,
+                ))
+                .child(pio_reg_pill(
+                    "Y",
+                    format!("0x{:08X}", sm.y),
+                    theme::ACCENT_SECONDARY,
+                    mono,
+                )),
         )
         .child(pio_shift_reg_row(
             "OSR",
             sm.osr,
-            format!("{osr_remaining}/32 bits left"),
+            format!("{osr_remaining:>2}/32 bits"),
             osr_frac,
             theme::ACCENT_PRIMARY,
+            mono,
         ))
         .child(pio_shift_reg_row(
             "ISR",
             sm.isr,
-            format!("{isr_filled}/32 bits in"),
+            format!("{isr_filled:>2}/32 bits"),
             isr_frac,
             theme::SUCCESS,
+            mono,
         ))
         .child(
             div()
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .child(
                     div()
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child("Delay Counter:"),
+                        .child("Inline delay"),
                 )
                 .child(
                     div()
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if sm.delay_remaining > 0 {
                             rgb(theme::WARNING)
                         } else {
@@ -1348,17 +1471,18 @@ fn render_pio_registers_card(sm: &BitPioMachine) -> Div {
         )
 }
 
-fn pio_reg_pill(name: &'static str, value: String, accent: u32) -> Div {
+fn pio_reg_pill(name: &'static str, value: String, accent: u32, mono: &SharedString) -> Div {
     div()
         .flex_1()
+        .min_w_0()
         .v_flex()
         .px_2()
-        .py(px(3.0))
+        .py(px(4.0))
         .rounded_sm()
         .bg(rgb(theme::BG_SURFACE))
         .border_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
-        .font_family("Menlo")
+        .font_family(mono.clone())
         .child(
             div()
                 .text_xs()
@@ -1380,12 +1504,13 @@ fn pio_shift_reg_row(
     count_label: String,
     fill_frac: f32,
     accent: u32,
+    mono: &SharedString,
 ) -> Div {
     let clamped = fill_frac.clamp(0.0, 1.0);
     div()
         .v_flex()
-        .gap(px(3.0))
-        .p(px(5.0))
+        .gap(px(4.0))
+        .p(px(6.0))
         .rounded_sm()
         .bg(rgb(theme::BG_SURFACE))
         .border_1()
@@ -1395,7 +1520,7 @@ fn pio_shift_reg_row(
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .child(
                     div()
@@ -1403,6 +1528,7 @@ fn pio_shift_reg_row(
                         .gap_2()
                         .child(
                             div()
+                                .w_7()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(accent))
                                 .child(label),
@@ -1415,6 +1541,7 @@ fn pio_shift_reg_row(
                 )
                 .child(
                     div()
+                        .text_right()
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(count_label),
                 ),
@@ -1436,25 +1563,24 @@ fn pio_shift_reg_row(
         )
 }
 
-fn render_pio_fifos_card(sm: &BitPioMachine) -> Div {
+fn render_pio_fifos_card(sm: &BitPioMachine, mono: &SharedString) -> Div {
     let tx_items: Vec<u32> = sm.tx_fifo.iter().copied().collect();
     let rx_items: Vec<u32> = sm.rx_fifo.iter().copied().collect();
 
     theme::card()
         .p_2()
         .gap(px(6.0))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT_SECONDARY))
-                .child("FIFO QUEUES (4-SLOT WINDOW)"),
-        )
-        .child(render_fifo_strip("TX FIFO", &tx_items, theme::ACCENT_PRIMARY))
-        .child(render_fifo_strip("RX FIFO", &rx_items, theme::SUCCESS))
+        .child(card_title("FIFO queues (4-slot window)"))
+        .child(render_fifo_strip("TX FIFO", &tx_items, theme::ACCENT_PRIMARY, mono))
+        .child(render_fifo_strip("RX FIFO", &rx_items, theme::SUCCESS, mono))
 }
 
-fn render_fifo_strip(label: &'static str, items: &[u32], accent: u32) -> Div {
+fn render_fifo_strip(
+    label: &'static str,
+    items: &[u32],
+    accent: u32,
+    mono: &SharedString,
+) -> Div {
     let overflow = items.len().saturating_sub(4);
     div()
         .v_flex()
@@ -1473,12 +1599,12 @@ fn render_fifo_strip(label: &'static str, items: &[u32], accent: u32) -> Div {
                 )
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(mono.clone())
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(if overflow > 0 {
-                            format!("{} queued (+{overflow} more)", items.len())
+                            format!("{} queued (+{overflow})", items.len())
                         } else {
-                            format!("{}/4", items.len())
+                            format!("{}/4 slots", items.len())
                         }),
                 ),
         )
@@ -1499,11 +1625,12 @@ fn render_fifo_strip(label: &'static str, items: &[u32], accent: u32) -> Div {
                     rgb(theme::BG_SURFACE),
                     rgb(theme::BORDER_SUBTLE),
                     rgb(theme::TEXT_MUTED),
-                    "---".into(),
+                    format!("[{slot}]"),
                 ),
             };
             div()
                 .flex_1()
+                .min_w_0()
                 .h_flex()
                 .items_center()
                 .justify_center()
@@ -1512,15 +1639,23 @@ fn render_fifo_strip(label: &'static str, items: &[u32], accent: u32) -> Div {
                 .bg(bg)
                 .border_1()
                 .border_color(border)
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(if val.is_some() {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
                 .text_color(fg)
                 .child(text)
         })))
 }
 
-fn render_tiny_tapeout_pins_card(bus: &PioPinBus, cx: &mut Context<BitLevelApp>) -> Div {
+fn render_tiny_tapeout_pins_card(
+    bus: &PioPinBus,
+    mono: &SharedString,
+    cx: &mut Context<BitLevelApp>,
+) -> Div {
     let ui_in_row = div()
         .v_flex()
         .gap(px(3.0))
@@ -1528,12 +1663,12 @@ fn render_tiny_tapeout_pins_card(bus: &PioPinBus, cx: &mut Context<BitLevelApp>)
             div()
                 .h_flex()
                 .justify_between()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .child(
                     div()
                         .text_color(rgb(theme::ACCENT_PRIMARY))
-                        .child("ui_in[7:0] (click bit)"),
+                        .child("ui_in[7:0] (toggle)"),
                 )
                 .child(
                     div()
@@ -1541,36 +1676,25 @@ fn render_tiny_tapeout_pins_card(bus: &PioPinBus, cx: &mut Context<BitLevelApp>)
                         .child(format!("0x{:02X}", bus.ui_in)),
                 ),
         )
-        .child(div().h_flex().gap(px(4.0)).children((0..8).rev().map(|bit| {
+        .child(div().h_flex().gap(px(3.0)).children((0..8).rev().map(|bit| {
             let high = ((bus.ui_in >> bit) & 1) != 0;
             let id: SharedString = format!("insp-ui-in-bit-{bit}").into();
-            led_dot_interactive(id, bit, high, theme::ACCENT_PRIMARY, cx)
+            led_dot_interactive(id, bit, high, theme::ACCENT_PRIMARY, mono, cx)
         })));
 
-    let uo_out_row = pin_led_row(
-        "uo_out[7:0]",
-        bus.uo_out,
-        theme::SUCCESS,
-        None,
-    );
-
+    let uo_out_row = pin_led_row("uo_out[7:0]", bus.uo_out, theme::SUCCESS, None, mono);
     let uio_oe_row = pin_led_row(
         "uio_oe[7:0]",
         bus.uio_oe,
         theme::SIG_Z,
         Some(&bus.uio_resolved),
+        mono,
     );
 
     theme::card()
         .p_2()
         .gap(px(6.0))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT_SECONDARY))
-                .child("TINY TAPEOUT PIN MONITOR"),
-        )
+        .child(card_title("Tiny Tapeout pin monitor"))
         .child(ui_in_row)
         .child(uo_out_row)
         .child(uio_oe_row)
@@ -1581,6 +1705,7 @@ fn led_dot_interactive(
     bit: usize,
     high: bool,
     active_hex: u32,
+    mono: &SharedString,
     cx: &mut Context<BitLevelApp>,
 ) -> Stateful<Div> {
     let dot_col = if high {
@@ -1591,7 +1716,7 @@ fn led_dot_interactive(
     let border_col = if high {
         rgb(active_hex)
     } else {
-        rgb(theme::BORDER_DEFAULT)
+        rgb(theme::BORDER_SUBTLE)
     };
 
     div()
@@ -1605,8 +1730,8 @@ fn led_dot_interactive(
         .bg(rgb(theme::BG_SURFACE))
         .border_1()
         .border_color(border_col)
-        .cursor_pointer()
         .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+        .active(|s| s.bg(rgb(theme::BG_ACTIVE)))
         .on_click(cx.listener(move |app, _, _, cx| {
             if let Some(block) = &mut app.controller.bitpio_block {
                 let next = block.bus.ui_in ^ (1u8 << bit);
@@ -1623,7 +1748,7 @@ fn led_dot_interactive(
         )
         .child(
             div()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .text_color(if high {
                     rgb(theme::TEXT_PRIMARY)
@@ -1639,6 +1764,7 @@ fn pin_led_row(
     byte_val: u8,
     active_hex: u32,
     four_state: Option<&[LogicBit; 8]>,
+    mono: &SharedString,
 ) -> Div {
     div()
         .v_flex()
@@ -1647,7 +1773,7 @@ fn pin_led_row(
             div()
                 .h_flex()
                 .justify_between()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .child(div().text_color(rgb(active_hex)).child(label))
                 .child(
@@ -1656,15 +1782,15 @@ fn pin_led_row(
                         .child(format!("0x{byte_val:02X}")),
                 ),
         )
-        .child(div().h_flex().gap(px(4.0)).children((0..8).rev().map(|bit| {
+        .child(div().h_flex().gap(px(3.0)).children((0..8).rev().map(|bit| {
             let high = ((byte_val >> bit) & 1) != 0;
             let (dot_col, state_char) = if let Some(bits) = four_state {
                 let b = bits[bit];
                 (theme::signal_color(b), b.to_char().to_string())
             } else if high {
-                (rgb(active_hex), format!("{bit}"))
+                (rgb(active_hex), "1".into())
             } else {
-                (rgb(theme::SIG_ZERO), format!("{bit}"))
+                (rgb(theme::SIG_ZERO), "0".into())
             };
 
             div()
@@ -1690,7 +1816,7 @@ fn pin_led_row(
                 )
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(mono.clone())
                         .text_xs()
                         .text_color(if high {
                             rgb(theme::TEXT_PRIMARY)
@@ -1730,7 +1856,7 @@ pub(crate) fn summarize_netlist_cells(netlist: &bitlevel_core::Netlist) -> Netli
     b
 }
 
-fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
+fn render_netlist_metrics_view(app: &BitLevelApp, mono: &SharedString) -> Div {
     let m = &app.controller.cell_metrics;
     let hash_hex = app
         .controller
@@ -1756,36 +1882,33 @@ fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
             let cdc_unsafe = rep.has_unsafe_cdc();
             let sta_badge = if sta_ok {
                 theme::badge(
-                    format!("STA PASS (+{:.1}ns)", rep.worst_setup_slack_ps as f64 / 1000.0),
+                    format!(
+                        "✓ STA pass (+{:.1} ns)",
+                        rep.worst_setup_slack_ps as f64 / 1000.0
+                    ),
                     rgb(theme::SUCCESS),
                 )
             } else {
                 theme::badge(
-                    format!("STA FAIL ({} viol)", rep.violations.len()),
+                    format!("✕ STA fail ({})", rep.violations.len()),
                     rgb(theme::DANGER),
                 )
             };
             let cdc_badge = if cdc_unsafe {
-                theme::badge("CDC UNSAFE", rgb(theme::DANGER))
+                theme::badge("✕ CDC unsafe", rgb(theme::DANGER))
             } else if !rep.cdc_findings.is_empty() {
                 theme::badge(
-                    format!("CDC 2-FF SYNC ({})", rep.cdc_findings.len()),
+                    format!("✓ CDC 2-FF ({})", rep.cdc_findings.len()),
                     rgb(theme::ACCENT_PRIMARY),
                 )
             } else {
-                theme::badge("CDC CLEAN", rgb(theme::SUCCESS))
+                theme::badge("✓ CDC clean", rgb(theme::SUCCESS))
             };
 
             theme::card()
                 .p_2()
                 .gap(px(5.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("STATIC TIMING (STA) & CDC"),
-                )
+                .child(card_title("Static timing (STA) & CDC"))
                 .child(
                     div()
                         .h_flex()
@@ -1794,50 +1917,28 @@ fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
                         .child(sta_badge)
                         .child(cdc_badge),
                 )
-                .child(
-                    div()
-                        .h_flex()
-                        .justify_between()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .child(
-                            div()
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .child("Critical Path:"),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child(format!(
-                                    "{} lvls • {} ps",
-                                    rep.critical_depth, rep.critical_delay_ps
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .justify_between()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .child(div().text_color(rgb(theme::TEXT_MUTED)).child("Est. Fmax:"))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::ACCENT_PRIMARY))
-                                .child(if rep.max_freq_mhz.is_finite() && rep.max_freq_mhz > 0.0 {
-                                    format!("{:.1} MHz (target 50 MHz)", rep.max_freq_mhz)
-                                } else {
-                                    "> 500 MHz (comb)".into()
-                                }),
-                        ),
-                )
+                .child(metric_kv(
+                    "Critical path",
+                    format!("{} lvls • {} ps", rep.critical_depth, rep.critical_delay_ps),
+                    theme::TEXT_PRIMARY,
+                    mono,
+                ))
+                .child(metric_kv(
+                    "Est. Fmax",
+                    if rep.max_freq_mhz.is_finite() && rep.max_freq_mhz > 0.0 {
+                        format!("{:.1} MHz (50 MHz tgt)", rep.max_freq_mhz)
+                    } else {
+                        "> 500 MHz (comb)".into()
+                    },
+                    theme::ACCENT_PRIMARY,
+                    mono,
+                ))
         }
         None => theme::card().p_2().child(
             div()
                 .text_xs()
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("No synthesized netlist available for STA/CDC analysis."),
+                .child("Synthesize a schematic or Verilog module to run STA/CDC analysis."),
         ),
     };
 
@@ -1857,15 +1958,13 @@ fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("SYNTHESIS & AREA METRICS"),
-                )
+                .child(card_title("Synthesis & area"))
                 .child(theme::badge(
-                    if m.fits_budget() { "≤ 32K OK" } else { "OVER 32K" },
+                    if m.fits_budget() {
+                        "✓ ≤ 32K"
+                    } else {
+                        "✕ Over 32K"
+                    },
                     if m.fits_budget() {
                         rgb(theme::SUCCESS)
                     } else {
@@ -1873,20 +1972,42 @@ fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
                     },
                 )),
         )
-        .child(metric_kv("NAND2-eq Gates", format!("{}", m.gate_count), theme::ACCENT_PRIMARY))
         .child(metric_kv(
-            "Standard Cells",
+            "NAND2-eq gates",
+            format!("{}", m.gate_count),
+            theme::TEXT_PRIMARY,
+            mono,
+        ))
+        .child(metric_kv(
+            "Standard cells",
             format!("{} ({:.1}%)", m.standard_cells, m.budget_percent()),
             theme::TEXT_PRIMARY,
+            mono,
         ))
-        .child(metric_kv("Flip-Flops (FFs)", format!("{}", m.flip_flops), theme::SUCCESS))
-        .child(metric_kv("SRAM / ROM", format!("{} bytes", m.sram_bytes), theme::SIG_Z))
         .child(metric_kv(
-            "Prop. Depth",
-            format!("{} gate levels", m.propagation_delay),
-            theme::WARNING,
+            "Flip-flops (FFs)",
+            format!("{}", m.flip_flops),
+            theme::SUCCESS,
+            mono,
         ))
-        .child(metric_kv("NetlistHash", short_hash, theme::ACCENT_SECONDARY))
+        .child(metric_kv(
+            "SRAM / ROM",
+            format!("{} bytes", m.sram_bytes),
+            theme::SIG_Z,
+            mono,
+        ))
+        .child(metric_kv(
+            "Prop. depth",
+            format!("{} levels", m.propagation_delay),
+            theme::WARNING,
+            mono,
+        ))
+        .child(metric_kv(
+            "NetlistHash",
+            short_hash,
+            theme::ACCENT_PRIMARY,
+            mono,
+        ))
         .child(
             div()
                 .h_flex()
@@ -1895,10 +2016,30 @@ fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
                 .pt(px(4.0))
                 .border_t_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
-                .child(mini_stat("Comb", breakdown.comb_cells as u64, theme::ACCENT_PRIMARY))
-                .child(mini_stat("Seq", breakdown.seq_cells as u64, theme::SUCCESS))
-                .child(mini_stat("Mem", breakdown.mem_cells as u64, theme::SIG_Z))
-                .child(mini_stat("Macro", breakdown.macro_cells as u64, theme::WARNING)),
+                .child(mini_stat(
+                    "Comb",
+                    breakdown.comb_cells as u64,
+                    theme::ACCENT_PRIMARY,
+                    mono,
+                ))
+                .child(mini_stat(
+                    "Seq",
+                    breakdown.seq_cells as u64,
+                    theme::SUCCESS,
+                    mono,
+                ))
+                .child(mini_stat(
+                    "Mem",
+                    breakdown.mem_cells as u64,
+                    theme::SIG_Z,
+                    mono,
+                ))
+                .child(mini_stat(
+                    "Macro",
+                    breakdown.macro_cells as u64,
+                    theme::WARNING,
+                    mono,
+                )),
         );
 
     // 3. Synthesized Ports Table (with live values when SimEngine is active)
@@ -1938,32 +2079,41 @@ fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
                         .h_flex()
                         .items_center()
                         .justify_between()
-                        .px(px(5.0))
-                        .py(px(2.0))
+                        .gap_2()
+                        .px(px(6.0))
+                        .py(px(3.0))
                         .rounded_sm()
                         .bg(rgb(theme::BG_SURFACE))
-                        .font_family("Menlo")
+                        .font_family(mono.clone())
                         .text_xs()
                         .child(
                             div()
                                 .h_flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(6.0))
+                                .min_w_0()
                                 .child(
                                     div()
-                                        .w(px(24.0))
+                                        .w_7()
+                                        .flex_shrink_0()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(dir_col))
                                         .child(dir_lbl),
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_color(rgb(theme::TEXT_PRIMARY))
                                         .child(format!("{}[{}]{flags}", port.name, port.width)),
                                 ),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .text_right()
                                 .text_color(rgb(theme::ACCENT_PRIMARY))
                                 .child(live_val),
                         )
@@ -1978,18 +2128,15 @@ fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
                         .h_flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
+                        .child(card_title(format!("Ports — {}", nl.module_name)))
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_SECONDARY))
-                                .child(format!("MODULE `{}` PORTS", nl.module_name)),
-                        )
-                        .child(
-                            div()
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
                                 .text_xs()
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child(format!("{} ports • {} nets", nl.ports.len(), nl.nets.len())),
+                                .child(format!("{}p • {}n", nl.ports.len(), nl.nets.len())),
                         ),
                 )
                 .children(port_rows)
@@ -1998,7 +2145,7 @@ fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
             div()
                 .text_xs()
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Compile a schematic or Verilog RTL module to inspect synthesized ports."),
+                .child("Compile a schematic or Verilog RTL module to inspect ports."),
         ),
     };
 
@@ -2010,16 +2157,26 @@ fn render_netlist_metrics_view(app: &BitLevelApp) -> Div {
         .child(ports_card)
 }
 
-fn metric_kv(label: &'static str, val: String, val_hex: u32) -> Div {
+fn card_title(title: impl Into<SharedString>) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::TEXT_SECONDARY))
+        .child(title.into())
+}
+
+fn metric_kv(label: &'static str, val: String, val_hex: u32, mono: &SharedString) -> Div {
     div()
         .h_flex()
         .items_center()
         .justify_between()
-        .font_family("Menlo")
+        .gap_2()
         .text_xs()
         .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
         .child(
             div()
+                .font_family(mono.clone())
+                .text_right()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(val_hex))
                 .child(val),

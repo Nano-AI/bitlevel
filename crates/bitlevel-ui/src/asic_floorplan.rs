@@ -2,6 +2,9 @@
 //! 32,000 Standard-Cell Budget Gauge, Single-Netlist Multi-Protocol Lock Card
 //! (Jane Street ASIC rule), and One-Click Tiny Tapeout Bundle Exporter.
 //!
+//! Styled per GPUI Kit Design Guides: theme monospace font, tabular alignments, clean
+//! single-owner hairlines, shape+color accessibility status badges, and restrained emphasis.
+//!
 //! Phase 3B UI module contract: keep `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
 
 use crate::app::BitLevelApp;
@@ -10,7 +13,7 @@ use bitlevel_core::{
     CellKind, CellMetrics, LevelId, Netlist, TINY_TAPEOUT_CELL_BUDGET, TINY_TAPEOUT_COLS,
     TINY_TAPEOUT_ROWS,
 };
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::RefCell;
@@ -19,14 +22,17 @@ use std::path::PathBuf;
 const CAPSTONE_NETLIST_GROUP: &str = "asic_capstone_v1";
 const TOTAL_TILES: usize = TINY_TAPEOUT_COLS * TINY_TAPEOUT_ROWS; // 32 tiles
 
-// Silicon die palette (IHP 130nm EDA aesthetic)
-const DIE_COMB_CYAN: u32 = 0x38BDF8;
-const DIE_FF_EMERALD: u32 = 0x22C55E;
-const DIE_PIO_AMBER: u32 = 0xF59E0B;
-const DIE_SRAM_VIOLET: u32 = 0xA855F7;
-const DIE_FREE_SILICON: u32 = 0x101520;
-const DIE_SUBSTRATE: u32 = 0x0A0E17;
-const DIE_PAD_GOLD: u32 = 0xEAB308;
+// Audited silicon-die data visualization palette (raster/vector die layer colors)
+const DIE_COMB_CYAN: u32 = theme::ACCENT_PRIMARY;
+const DIE_FF_EMERALD: u32 = theme::SUCCESS;
+const DIE_PIO_AMBER: u32 = theme::WARNING;
+const DIE_SRAM_VIOLET: u32 = theme::SIG_Z;
+const DIE_FREE_SILICON: u32 = theme::BG_SURFACE;
+const DIE_SUBSTRATE: u32 = theme::BG_VOID;
+const DIE_CORE_BED: u32 = theme::BG_CANVAS;
+const DIE_PAD_GOLD: u32 = theme::MEDAL_GOLD;
+const DIE_TRACE_SLATE: u32 = theme::BORDER_DEFAULT;
+const DIE_TILE_BORDER: u32 = theme::BORDER_SUBTLE;
 
 thread_local! {
     static LAST_EXPORT_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -108,7 +114,6 @@ impl SiliconMacroBudget {
                         let sms = (*sm_count).max(1) as u32;
                         let fifo = (*fifo_depth).max(4) as u32;
                         let total = sms * (1_800 + fifo * 48);
-                        // Split BitPIO macro realistically across control/FIFOs, FFs, and IRAM
                         pio = pio.saturating_add(total * 55 / 100);
                         ffs = ffs.saturating_add(total * 25 / 100);
                         sram = sram.saturating_add(total * 20 / 100);
@@ -127,8 +132,6 @@ impl SiliconMacroBudget {
             }
         }
 
-        // Reconcile against canonical `metrics.standard_cells` so the floorplan always matches
-        // the exact cell gauge (even when only metrics are populated).
         let raw_sum = comb
             .saturating_add(ffs)
             .saturating_add(pio)
@@ -175,8 +178,6 @@ impl SiliconMacroBudget {
             return grid;
         }
 
-        // Lay out deterministic silicon macro zones across the 32 tiles:
-        // BitPIO Control -> Instruction SRAM -> Flip-Flops -> Combinational Logic
         let zones = [
             (MacroKind::BitPioControl, self.pio_ctrl_cells as f32),
             (MacroKind::InstructionSram, self.sram_rom_cells as f32),
@@ -273,6 +274,7 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
+    let mono = cx.theme().mono_font_family.clone();
     let metrics = &app.controller.cell_metrics;
     let budget = SiliconMacroBudget::compute(app.controller.netlist.as_ref(), metrics);
     let tile_map = budget.build_tile_map();
@@ -281,9 +283,9 @@ pub fn render(
     let header = theme::section_header("TINY TAPEOUT ASIC — IHP 130nm (8×4 DIE)").child(
         theme::badge(
             if over_budget {
-                "OVER BUDGET"
+                "✕ Over budget"
             } else {
-                "SILICON-READY"
+                "✓ Silicon-ready"
             },
             if over_budget {
                 rgb(theme::DANGER)
@@ -293,25 +295,26 @@ pub fn render(
         ),
     );
 
-    let die_card = render_die_floorplan_card(&budget, tile_map, over_budget);
-    let budget_card = render_cell_budget_gauge(metrics, &budget);
-    let lock_card = render_single_netlist_lock_card(app);
-    let export_card = render_export_card(cx);
+    let die_card = render_die_floorplan_card(&budget, tile_map, over_budget, &mono);
+    let budget_card = render_cell_budget_gauge(metrics, &budget, &mono);
+    let lock_card = render_single_netlist_lock_card(app, &mono);
+    let export_card = render_export_card(&mono, cx);
 
     div()
         .v_flex()
         .size_full()
+        .min_w_0()
+        .min_h_0()
         .overflow_hidden()
         .bg(rgb(theme::BG_PANEL))
-        .border_t_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
         .child(header)
         .child(
             div()
                 .id("asic-floorplan-scroll")
                 .v_flex()
                 .flex_1()
-                .min_h(px(0.0))
+                .min_w_0()
+                .min_h_0()
                 .gap_2()
                 .p_2()
                 .overflow_y_scroll()
@@ -327,6 +330,7 @@ fn render_die_floorplan_card(
     budget: &SiliconMacroBudget,
     tile_map: [[TileAllocation; TINY_TAPEOUT_COLS]; TINY_TAPEOUT_ROWS],
     over_budget: bool,
+    mono: &SharedString,
 ) -> Div {
     let die_canvas = canvas(
         move |_bounds, _window, _cx| {},
@@ -335,7 +339,7 @@ fn render_die_floorplan_card(
         },
     )
     .w_full()
-    .h(px(172.0));
+    .h(px(176.0));
 
     let legend = div()
         .h_flex()
@@ -343,14 +347,16 @@ fn render_die_floorplan_card(
         .items_center()
         .justify_between()
         .gap_1()
-        .child(legend_chip("Comb", budget.comb_cells, DIE_COMB_CYAN))
-        .child(legend_chip("FFs", budget.ff_cells, DIE_FF_EMERALD))
-        .child(legend_chip("BitPIO", budget.pio_ctrl_cells, DIE_PIO_AMBER))
-        .child(legend_chip("SRAM", budget.sram_rom_cells, DIE_SRAM_VIOLET))
+        .pt(px(2.0))
+        .child(legend_chip("Comb", budget.comb_cells, DIE_COMB_CYAN, mono))
+        .child(legend_chip("FFs", budget.ff_cells, DIE_FF_EMERALD, mono))
+        .child(legend_chip("BitPIO", budget.pio_ctrl_cells, DIE_PIO_AMBER, mono))
+        .child(legend_chip("SRAM", budget.sram_rom_cells, DIE_SRAM_VIOLET, mono))
         .child(legend_chip(
             "Free",
             budget.budget_limit.saturating_sub(budget.total_cells),
             DIE_FREE_SILICON,
+            mono,
         ));
 
     theme::card()
@@ -361,23 +367,15 @@ fn render_die_floorplan_card(
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
-                .child(
-                    div()
-                        .text_color(rgb(DIE_COMB_CYAN))
-                        .child("▲ ui_in[0..7]"),
-                )
+                .child(div().text_color(rgb(DIE_COMB_CYAN)).child("▲ ui_in[0..7]"))
                 .child(
                     div()
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child("1.0 mm² • 32 tiles"),
                 )
-                .child(
-                    div()
-                        .text_color(rgb(DIE_SRAM_VIOLET))
-                        .child("uio[0..7] ▶"),
-                ),
+                .child(div().text_color(rgb(DIE_SRAM_VIOLET)).child("uio[0..7] ▶")),
         )
         .child(
             div()
@@ -397,18 +395,14 @@ fn render_die_floorplan_card(
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .child(
                     div()
                         .text_color(rgb(DIE_PAD_GOLD))
                         .child("◀ clk / rst_n / ena"),
                 )
-                .child(
-                    div()
-                        .text_color(rgb(DIE_FF_EMERALD))
-                        .child("▼ uo_out[0..7]"),
-                ),
+                .child(div().text_color(rgb(DIE_FF_EMERALD)).child("▼ uo_out[0..7]")),
         )
         .child(legend)
 }
@@ -442,19 +436,18 @@ fn paint_silicon_die(
     };
 
     // Power / seal ring around the 8×4 macro core
-    window.paint_quad(fill(core_bounds, rgb(0x0D131F)));
+    window.paint_quad(fill(core_bounds, rgb(DIE_CORE_BED)));
     window.paint_quad(outline(
         core_bounds,
         if over_budget {
             rgb(theme::DANGER)
         } else {
-            rgb(0x2A3B55)
+            rgb(theme::BORDER_DEFAULT)
         },
         BorderStyle::Solid,
     ));
 
     // 3. Bond-pad pin headers on all 4 sides
-    // Top edge: ui_in[0..7] (8 cyan/gold bond pads)
     let top_step = core_w / 8.0;
     for i in 0..8 {
         let px_center = core_x + top_step * (i as f32 + 0.5);
@@ -468,10 +461,9 @@ fn paint_silicon_die(
         };
         window.paint_quad(fill(pad, rgb(DIE_COMB_CYAN)));
         window.paint_quad(outline(pad, rgb(DIE_PAD_GOLD), BorderStyle::Solid));
-        window.paint_quad(fill(trace, rgb(0x334155)));
+        window.paint_quad(fill(trace, rgb(DIE_TRACE_SLATE)));
     }
 
-    // Bottom edge: uo_out[0..7] (8 emerald/gold bond pads)
     for i in 0..8 {
         let px_center = core_x + top_step * (i as f32 + 0.5);
         let pad = Bounds {
@@ -484,10 +476,9 @@ fn paint_silicon_die(
         };
         window.paint_quad(fill(pad, rgb(DIE_FF_EMERALD)));
         window.paint_quad(outline(pad, rgb(DIE_PAD_GOLD), BorderStyle::Solid));
-        window.paint_quad(fill(trace, rgb(0x334155)));
+        window.paint_quad(fill(trace, rgb(DIE_TRACE_SLATE)));
     }
 
-    // Right edge: uio[0..7] (8 violet bidirectional bond pads)
     let side_step = core_h / 8.0;
     for i in 0..8 {
         let py_center = core_y + side_step * (i as f32 + 0.5);
@@ -501,16 +492,15 @@ fn paint_silicon_die(
         };
         window.paint_quad(fill(pad, rgb(DIE_SRAM_VIOLET)));
         window.paint_quad(outline(pad, rgb(DIE_PAD_GOLD), BorderStyle::Solid));
-        window.paint_quad(fill(trace, rgb(0x334155)));
+        window.paint_quad(fill(trace, rgb(DIE_TRACE_SLATE)));
     }
 
-    // Left edge: clk, rst_n, ena, VDD, GND (5 control/power pads)
     let left_colors = [
-        DIE_PAD_GOLD,   // clk
-        theme::DANGER,  // rst_n
-        DIE_COMB_CYAN,  // ena
-        DIE_FF_EMERALD, // VDD
-        0x64748B,       // GND
+        DIE_PAD_GOLD,
+        theme::DANGER,
+        DIE_COMB_CYAN,
+        DIE_FF_EMERALD,
+        theme::TEXT_MUTED,
     ];
     let left_step = core_h / (left_colors.len() as f32);
     for (i, &col) in left_colors.iter().enumerate() {
@@ -524,7 +514,7 @@ fn paint_silicon_die(
             size: size(px(7.0), px(2.0)),
         };
         window.paint_quad(fill(pad, rgb(col)));
-        window.paint_quad(fill(trace, rgb(0x334155)));
+        window.paint_quad(fill(trace, rgb(DIE_TRACE_SLATE)));
     }
 
     // 4. Inner 8 columns × 4 rows = 32 silicon standard-cell tiles
@@ -549,11 +539,13 @@ fn paint_silicon_die(
                 size: size(px(tile_w), px(tile_h)),
             };
 
-            // Base free-silicon tile bed
             window.paint_quad(fill(tile_bounds, rgb(DIE_FREE_SILICON)));
-            window.paint_quad(outline(tile_bounds, rgb(0x1E293B), BorderStyle::Solid));
+            window.paint_quad(outline(
+                tile_bounds,
+                rgb(DIE_TILE_BORDER),
+                BorderStyle::Solid,
+            ));
 
-            // Proportional macro fill rising from bottom of tile (standard-cell rows)
             if alloc.fill > 0.01
                 && let Some(kind) = alloc.kind
                 && kind != MacroKind::Free
@@ -571,7 +563,6 @@ fn paint_silicon_die(
                 };
                 window.paint_quad(fill(macro_bounds, base_color));
 
-                // Subtle top highlight stripe to suggest metal routing / standard-cell rail
                 let rail_bounds = Bounds {
                     origin: point(px(tx + 1.0), px(fill_y)),
                     size: size(px((tile_w - 2.0).max(2.0)), px(1.5)),
@@ -582,12 +573,12 @@ fn paint_silicon_die(
     }
 }
 
-fn legend_chip(label: &'static str, cells: u32, color_hex: u32) -> Div {
+fn legend_chip(label: &'static str, cells: u32, color_hex: u32, mono: &SharedString) -> Div {
     div()
         .h_flex()
         .items_center()
         .gap(px(4.0))
-        .font_family("Menlo")
+        .font_family(mono.clone())
         .text_xs()
         .child(
             div()
@@ -604,7 +595,11 @@ fn legend_chip(label: &'static str, cells: u32, color_hex: u32) -> Div {
         )
 }
 
-fn render_cell_budget_gauge(metrics: &CellMetrics, budget: &SiliconMacroBudget) -> Div {
+fn render_cell_budget_gauge(
+    metrics: &CellMetrics,
+    budget: &SiliconMacroBudget,
+    mono: &SharedString,
+) -> Div {
     let pct = metrics.budget_percent();
     let clamped = (pct / 100.0).clamp(0.0, 1.0);
     let fits = metrics.fits_budget();
@@ -616,6 +611,7 @@ fn render_cell_budget_gauge(metrics: &CellMetrics, budget: &SiliconMacroBudget) 
         rgb(theme::SUCCESS)
     };
     let used_tiles = budget.used_tiles();
+    let area_mm2 = (used_tiles / TOTAL_TILES as f32).min(2.0);
 
     theme::card()
         .p_2()
@@ -630,13 +626,13 @@ fn render_cell_budget_gauge(metrics: &CellMetrics, budget: &SiliconMacroBudget) 
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("32K STANDARD-CELL BUDGET"),
+                        .child("32K standard-cell budget"),
                 )
                 .child(theme::badge(
                     if fits {
                         "✓ ≤ 32,000 cells"
                     } else {
-                        "✕ OVER 32,000"
+                        "✕ Over 32,000"
                     },
                     bar_color,
                 )),
@@ -663,7 +659,7 @@ fn render_cell_budget_gauge(metrics: &CellMetrics, budget: &SiliconMacroBudget) 
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .child(
                     div()
@@ -676,13 +672,16 @@ fn render_cell_budget_gauge(metrics: &CellMetrics, budget: &SiliconMacroBudget) 
                 )
                 .child(
                     div()
+                        .text_right()
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child(format!("{used_tiles:.1} / {TOTAL_TILES} tiles")),
+                        .child(format!(
+                            "{used_tiles:.1}/{TOTAL_TILES} tiles (~{area_mm2:.2} mm²)"
+                        )),
                 ),
         )
 }
 
-fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
+fn render_single_netlist_lock_card(app: &BitLevelApp, mono: &SharedString) -> Div {
     let locked_hash = app
         .controller
         .save_bundle
@@ -694,27 +693,27 @@ fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
 
     let (lock_status_label, lock_color, display_hash) = match (locked_hash, live_hash) {
         (Some(locked), Some(live)) if locked == live => (
-            "LOCKED & MATCHED ✓",
+            "✓ Locked & matched",
             rgb(theme::SUCCESS),
             format!("0x{}", &locked.to_hex()[..12]),
         ),
         (Some(locked), Some(_live)) => (
-            "HASH MISMATCH ⚠",
+            "✕ Hash mismatch",
             rgb(theme::DANGER),
             format!("Locked 0x{}", &locked.to_hex()[..12]),
         ),
         (Some(locked), None) => (
-            "LOCKED",
+            "● Locked",
             rgb(theme::ACCENT_PRIMARY),
             format!("0x{}", &locked.to_hex()[..12]),
         ),
         (None, Some(live)) => (
-            "READY TO LOCK",
+            "○ Ready to lock",
             rgb(theme::WARNING),
             format!("Live 0x{}", &live.to_hex()[..12]),
         ),
         (None, None) => (
-            "UNCOMPILED",
+            "○ Uncompiled",
             rgb(theme::TEXT_MUTED),
             "No synthesized netlist".into(),
         ),
@@ -739,7 +738,7 @@ fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
             (
                 rgb(theme::BG_ACTIVE),
                 rgb(theme::ACCENT_PRIMARY),
-                rgb(theme::ACCENT_PRIMARY),
+                rgb(theme::TEXT_PRIMARY),
                 "▶ ",
             )
         } else {
@@ -754,6 +753,8 @@ fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
         div()
             .h_flex()
             .items_center()
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .px(px(6.0))
             .py(px(2.0))
             .rounded_sm()
@@ -780,6 +781,16 @@ fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
         })
         .count();
 
+    let stretch_cleared = PROTOCOL_SPECS
+        .iter()
+        .filter(|s| {
+            !s.is_core
+                && completions
+                    .get(&LevelId::new(s.level_id))
+                    .is_some_and(|c| c.cleared)
+        })
+        .count();
+
     theme::card()
         .p_2()
         .gap(px(6.0))
@@ -788,12 +799,13 @@ fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
                 .h_flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("SINGLE-NETLIST LOCK (ASIC RULE)"),
+                        .child("Single-netlist lock"),
                 )
                 .child(theme::badge(lock_status_label, lock_color)),
         )
@@ -803,22 +815,22 @@ fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
                 .items_center()
                 .justify_between()
                 .px_2()
-                .py(px(3.0))
+                .py(px(4.0))
                 .rounded_sm()
                 .bg(rgb(theme::BG_SURFACE))
                 .border_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
-                .font_family("Menlo")
                 .text_xs()
                 .child(
                     div()
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child("Hardware Hash:"),
+                        .child("Structural hash"),
                 )
                 .child(
                     div()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::ACCENT_SECONDARY))
+                        .font_family(mono.clone())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::ACCENT_PRIMARY))
                         .child(display_hash),
                 ),
         )
@@ -827,7 +839,7 @@ fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
                 .text_xs()
                 .text_color(rgb(theme::TEXT_MUTED))
                 .child(format!(
-                    "Required Core ({core_cleared}/4 proven on same hardware; ROM swaps allowed):"
+                    "Core protocols ({core_cleared}/4 on fixed hardware; ROM swaps allowed)"
                 )),
         )
         .child(
@@ -846,7 +858,7 @@ fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
             div()
                 .text_xs()
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Stretch Boss Protocols:"),
+                .child(format!("Stretch protocols ({stretch_cleared}/5)")),
         )
         .child(
             div()
@@ -862,12 +874,12 @@ fn render_single_netlist_lock_card(app: &BitLevelApp) -> Div {
         )
 }
 
-fn render_export_card(cx: &mut Context<BitLevelApp>) -> Div {
+fn render_export_card(mono: &SharedString, cx: &mut Context<BitLevelApp>) -> Div {
     let last_dir = LAST_EXPORT_DIR.with(|c| c.borrow().clone());
 
     theme::card()
         .p_2()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .child(
             div()
                 .h_flex()
@@ -878,11 +890,11 @@ fn render_export_card(cx: &mut Context<BitLevelApp>) -> Div {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("TINY TAPEOUT EXPORT"),
+                        .child("Tiny Tapeout export"),
                 )
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(mono.clone())
                         .text_xs()
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child("IHP SG13G2"),
@@ -891,7 +903,7 @@ fn render_export_card(cx: &mut Context<BitLevelApp>) -> Div {
         .child(
             theme::action_btn(
                 "asic-export-tt-bundle",
-                "Export Tiny Tapeout Bundle",
+                "Export Tiny Tapeout bundle",
                 Some(theme::ACCENT_PRIMARY),
             )
             .w_full()
@@ -915,35 +927,38 @@ fn render_export_card(cx: &mut Context<BitLevelApp>) -> Div {
                 .h_flex()
                 .flex_wrap()
                 .gap_1()
-                .font_family("Menlo")
+                .font_family(mono.clone())
                 .text_xs()
                 .child(theme::icon_pill(
                     "tt_um_bitlevel_asic.v",
                     theme::BG_SURFACE,
-                    theme::ACCENT_PRIMARY,
+                    theme::TEXT_SECONDARY,
                 ))
                 .child(theme::icon_pill(
                     "test.py",
                     theme::BG_SURFACE,
-                    theme::SUCCESS,
+                    theme::TEXT_SECONDARY,
                 ))
                 .child(theme::icon_pill(
                     "info.yaml",
                     theme::BG_SURFACE,
-                    theme::WARNING,
+                    theme::TEXT_SECONDARY,
                 )),
         )
         .when_some(last_dir, |card, dir| {
             card.child(
                 div()
                     .px_2()
-                    .py(px(3.0))
+                    .py(px(4.0))
                     .rounded_sm()
                     .bg(rgb(theme::BG_SURFACE))
                     .border_1()
                     .border_color(rgb(theme::SUCCESS))
-                    .font_family("Menlo")
+                    .font_family(mono.clone())
                     .text_xs()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_color(rgb(theme::SUCCESS))
                     .child(format!("✓ Saved: {}", dir.display())),
             )

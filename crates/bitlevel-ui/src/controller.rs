@@ -417,12 +417,15 @@ impl GameController {
     /// Move an existing node to a new snapped world coordinate.
     pub fn move_node(&mut self, id: NodeId, pos: Vec2) {
         let snapped = pos.snap(16.0);
-        if let Some(node) = self.schematic.nodes.iter_mut().find(|n| n.id == id) {
-            if node.position != snapped {
-                self.push_undo();
-                if let Some(node_mut) = self.schematic.nodes.iter_mut().find(|n| n.id == id) {
-                    node_mut.position = snapped;
-                }
+        if self
+            .schematic
+            .nodes
+            .iter()
+            .any(|n| n.id == id && n.position != snapped)
+        {
+            self.push_undo();
+            if let Some(node_mut) = self.schematic.nodes.iter_mut().find(|n| n.id == id) {
+                node_mut.position = snapped;
             }
         }
     }
@@ -558,12 +561,11 @@ impl GameController {
     pub fn live_pin_value(&self, pin: PinId) -> Option<LogicVec> {
         let net_id = self.pin_to_net.get(&pin).copied()?;
         let engine = self.sim_engine.as_ref()?;
-        if let Some(cycle) = self.scrub_cycle {
-            if let Some(net) = engine.netlist().net(net_id)
-                && let Some(val) = self.waveform.value_at(&net.name, cycle)
-            {
-                return Some(val.clone());
-            }
+        if let Some(cycle) = self.scrub_cycle
+            && let Some(net) = engine.netlist().net(net_id)
+            && let Some(val) = self.waveform.value_at(&net.name, cycle)
+        {
+            return Some(val.clone());
         }
         engine.get_net(net_id).cloned()
     }
