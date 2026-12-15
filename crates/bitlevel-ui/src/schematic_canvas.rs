@@ -127,6 +127,10 @@ pub(crate) struct SchematicUiState {
     show_help: bool,
     /// Fit the board (incl. the machine device) once the canvas has real bounds after a level switch.
     autofit_pending: bool,
+    /// Hint ghost blueprint, built once per level: `(level id, ghost)`, `None` = no reference.
+    ghost: Option<(String, Option<SchematicGraph>)>,
+    /// The player hid the ghost blueprint from the toolbar (reset on level change).
+    ghost_hidden: bool,
 }
 
 impl SchematicUiState {
@@ -159,6 +163,8 @@ impl SchematicUiState {
             node_materializations: BTreeMap::new(),
             show_help: false,
             autofit_pending: false,
+            ghost: None,
+            ghost_hidden: false,
         }
     }
 }
@@ -1037,6 +1043,46 @@ struct CanvasPaintSnapshot {
     device: Option<DeviceItem>,
     /// Gap between the inputs and the outputs/machine, in world units: (left x, right x, centre y).
     empty_hint: Option<(f32, f32, f32)>,
+    ghost: Option<GhostPaint>,
+}
+
+/// The hint's ghost blueprint in world units: faint parts `(kind, label, position, size)` and
+/// dashed wire routes. Paint-only: never hit-tested, selected or compiled.
+struct GhostPaint {
+    parts: Vec<(SchematicNodeKind, String, Vec2, Vec2)>,
+    wires: Vec<Vec<Vec2>>,
+}
+
+/// The ghost blueprint to paint this frame, if the player revealed it and hasn't hidden it.
+/// Wires to the switches and outputs follow the board's live port positions.
+fn ghost_paint(ctrl: &crate::controller::GameController, ui: &SchematicUiState) -> Option<GhostPaint> {
+    if ui.ghost_hidden || !ctrl.ghost_blueprint_active() {
+        return None;
+    }
+    let ghost = ui
+        .ghost
+        .as_ref()
+        .filter(|(id, _)| *id == ctrl.active_level_id.0)?
+        .1
+        .as_ref()?;
+    let board = &ctrl.schematic;
+    let pin_pos = |pin: PinId| {
+        let on_port = ghost.node(pin.node).is_some_and(|n| is_port_kind(&n.kind));
+        if on_port { board.pin_world_pos(pin) } else { ghost.pin_world_pos(pin) }
+    };
+    Some(GhostPaint {
+        parts: ghost
+            .nodes
+            .iter()
+            .filter(|n| !is_port_kind(&n.kind))
+            .map(|n| (n.kind.clone(), n.label.clone(), n.position, n.size))
+            .collect(),
+        wires: ghost
+            .wires
+            .iter()
+            .filter_map(|w| Some(manhattan_wire_points(pin_pos(w.from)?, pin_pos(w.to)?)))
+            .collect(),
+    })
 }
 
 fn is_port_kind(kind: &SchematicNodeKind) -> bool {
@@ -1252,9 +1298,11 @@ fn build_paint_snapshot(
         })
     });
 
+    let ghost = ghost_paint(ctrl, ui);
     let empty_hint = (ctrl.bench_mode == BenchMode::Build
         && ctrl.board_is_editable()
         && dock_ghost.is_none()
+        && ghost.is_none()
         && graph.nodes.iter().all(|n| is_port_kind(&n.kind)))
     .then(|| {
         let ins = graph.nodes.iter().filter(|n| matches!(n.kind, SchematicNodeKind::InputPort { .. } | SchematicNodeKind::InOutPort { .. }));
@@ -1284,6 +1332,7 @@ fn build_paint_snapshot(
         dock_ghost,
         device,
         empty_hint,
+        ghost,
     }
 }
 
@@ -1399,6 +1448,20 @@ fn paint_schematic_canvas(
             let tl = world_to_screen(dev.pos, vp, origin);
             let rect = Bounds::new(tl, size(px(dev.size.x * vp.zoom), px(dev.size.y * vp.zoom)));
             dev.device.paint(rect, vp.zoom, window);
+        }
+
+        // 3b. Hint ghost blueprint: faint parts and dashed amber wires under the real board
+        if let Some(ghost) = &snap.ghost {
+            let wire_w = 1.5 * vp.zoom.clamp(0.7, 1.5);
+            for route in &ghost.wires {
+                let pts: Vec<Point<Pixels>> = route.iter().map(|&p| world_to_screen(p, vp, origin)).collect();
+                paint_trace(window, &pts, wire_w, 6.0 * vp.zoom, theme::rgba_hex(theme::AMBER, 0.55), true);
+            }
+            for (kind, label, pos, node_size) in &ghost.parts {
+                let tl = world_to_screen(*pos, vp, origin);
+                let rect = Bounds::new(tl, size(px(node_size.x * vp.zoom), px(node_size.y * vp.zoom)));
+                gate_shapes::paint_blueprint_ghost(kind, label, rect, vp.zoom, window, cx);
+            }
         }
 
         // 4. Flat wires: copper 0, green 1, bright segment travels on value change
@@ -2083,8 +2146,19 @@ fn render_floating_controls(
     let has_clock = board_has_clock(app.controller.board_graph());
     let is_running = app.controller.sim_running;
     let show_help = ui_state.read(cx).show_help;
+    // The blueprint toggle appears only once the hint revealed a ghost for this level.
+    let ghost_shown = {
+        let ui = ui_state.read(cx);
+        let has_ghost = app.controller.ghost_blueprint_active()
+            && ui
+                .ghost
+                .as_ref()
+                .is_some_and(|(id, g)| *id == app.controller.active_level_id.0 && g.is_some());
+        has_ghost.then_some(!ui.ghost_hidden)
+    };
 
-    let (ui_out, ui_in, ui_fit, ui_run, ui_help) = (
+    let (ui_out, ui_in, ui_fit, ui_run, ui_help, ui_ghost) = (
+        ui_state.clone(),
         ui_state.clone(),
         ui_state.clone(),
         ui_state.clone(),
@@ -2190,6 +2264,22 @@ fn render_floating_controls(
                         cx.notify();
                     })),
                 )
+        })
+        .when_some(ghost_shown, |bar, shown| {
+            bar.child(toolbar_divider()).child(
+                tool_btn(
+                    "flt-ghost",
+                    if shown { IconName::Eye } else { IconName::EyeOff },
+                    if shown { "Hide the blueprint" } else { "Show the blueprint" },
+                    None,
+                    true,
+                    shown,
+                )
+                .on_click(cx.listener(move |_app, _, _, cx| {
+                    ui_ghost.update(cx, |s, _| s.ghost_hidden = !s.ghost_hidden);
+                    cx.notify();
+                })),
+            )
         })
         .child(toolbar_divider())
         .child(
@@ -2408,6 +2498,7 @@ pub fn render(
                     .unwrap_or_default();
                 s.autofit_pending = has_device;
                 s.show_help = false;
+                s.ghost_hidden = false;
                 return false;
             }
 
@@ -2486,6 +2577,22 @@ pub fn render(
     } else {
         None
     };
+
+    // Build the hint's ghost blueprint once per level, the first time the player reveals it.
+    if app.controller.ghost_blueprint_active() {
+        let level = &app.controller.active_level_id.0;
+        if ui_state.read(cx).ghost.as_ref().is_none_or(|(id, _)| id != level) {
+            let ghost = app.controller.active_level().and_then(|spec| {
+                crate::verilog_layout::ghost_blueprint(
+                    spec,
+                    &app.controller.schematic,
+                    &app.controller.build_component_library(),
+                )
+            });
+            let level = level.clone();
+            ui_state.update(cx, |s, _| s.ghost = Some((level, ghost)));
+        }
+    }
 
     let snapshot = build_paint_snapshot(app, ui_state.read(cx), active_verilog_line, device, now);
     let (
