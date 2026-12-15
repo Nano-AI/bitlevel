@@ -1,45 +1,40 @@
-//! Four-state digital logic, timing, waveform, and Tier 6 wire-protocol simulation engine.
+//! Four-state digital logic, static timing/CDC, `BL-16` CPU, `BitPIO` pin-timing state machine,
+//! wire-level protocol decoders, and unified verification engine for BitLevel.
 
-use bitlevel_core::{CellMetrics, LogicVec, Netlist, WaveformTrace};
-use std::collections::BTreeMap;
+pub mod cpu;
+pub mod engine;
+pub mod pio;
+pub mod protocols;
+pub mod schematic_compile;
+pub mod timing;
+pub mod verify;
 
-/// Placeholder simulation engine scaffold; full event-driven & protocol implementation lands in Phase 2B.
-#[derive(Debug, Clone)]
-pub struct Simulator {
-    netlist: Netlist,
-    cycle: u64,
-    trace: WaveformTrace,
-}
+pub use cpu::{
+    default_custom_op, Bl16Cpu, Bl16Snapshot, CpuFlags, CpuMode, CpuStats, CpuStopReason,
+    ExWbLatch, IfExLatch, MmioBus, DEFAULT_MMIO_BASE, RAM_SIZE_BYTES,
+};
+pub use engine::{ContentionEvent, SimConfig, SimEngine, SimSnapshot, MAX_SETTLE_ITERS};
+pub use pio::{
+    decode_bitpio_word, BitPioBlock, BitPioBlockSnapshot, BitPioMachine, PinMapping, PioPinBus,
+    PioSmConfig, PioSmSnapshot, ShiftDir,
+};
+pub use protocols::{
+    can_crc15, decode_can, decode_i2c, decode_jtag, decode_mystery, decode_ps2, decode_pwm,
+    decode_spi, decode_uart, decode_ws2812b, encode_mystery_packet, sample_bit_stream,
+    summarize_protocol_frames, CanConfig, I2cConfig, I2cSlaveFixture, JtagTapState, MysteryConfig,
+    MysteryEncoding, PwmConfig, SpiConfig, SpiMode, SpiSlaveFixture, UartConfig, UartFixture,
+    UartParity, Ws2812bConfig,
+};
+pub use schematic_compile::{compile_schematic, ComponentLibrary, SchematicCompileResult};
+pub use timing::{
+    analyze_timing, cell_delay_model, CdcFinding, CdcStatus, TimingConfig, TimingPathNode,
+    TimingReport, TimingViolation, TimingViolationKind,
+};
+pub use verify::{
+    verify_bl16_program, verify_pio_protocol, verify_sequential,
+    verify_single_netlist_multi_protocol, verify_truth_table, Bl16Expectation, MedalThresholds,
+    MultiProtocolRun, PioProtocolDecoder, PioProtocolSpec,
+};
 
-impl Simulator {
-    pub fn new(netlist: Netlist) -> Self {
-        Self {
-            netlist,
-            cycle: 0,
-            trace: WaveformTrace::new(20),
-        }
-    }
-
-    pub fn netlist(&self) -> &Netlist {
-        &self.netlist
-    }
-
-    pub fn cycle(&self) -> u64 {
-        self.cycle
-    }
-
-    pub fn metrics(&self) -> CellMetrics {
-        CellMetrics::estimate_from_netlist(&self.netlist)
-    }
-
-    pub fn step(&mut self, inputs: &BTreeMap<String, LogicVec>) {
-        for (name, value) in inputs {
-            self.trace.record(name, self.cycle, value.clone());
-        }
-        self.cycle += 1;
-    }
-
-    pub fn trace(&self) -> &WaveformTrace {
-        &self.trace
-    }
-}
+/// Backward-compatible alias for [`SimEngine`].
+pub type Simulator = SimEngine;
