@@ -1,30 +1,21 @@
-//! `BL-16` RISC assembler, `BitPIO` protocol-engine assembler, and transparent Tiny-C -> IR -> ASM compiler.
+//! `BL-16` 16-bit RISC assembler & disassembler, `BitPIO` 9-instruction cycle-exact
+//! pin-timing protocol assembler, and transparent **Tiny-C -> Three-Address IR -> BL-16**
+//! educational compiler.
 
-use bitlevel_core::{AssembledProgram, ProgramTarget};
-use std::collections::BTreeMap;
+pub mod bitpio;
+pub mod bl16;
+pub mod tiny_c;
 
-/// Scaffold entry point for assembling `BL-16` assembly (implemented in Phase 2B).
-pub fn assemble_bl16(_source: &str) -> AssembledProgram {
-    AssembledProgram {
-        target: ProgramTarget::Bl16,
-        words: Vec::new(),
-        source_map: Vec::new(),
-        symbols: BTreeMap::new(),
-        ir_listing: None,
-        asm_listing: None,
-        diagnostics: Vec::new(),
-    }
-}
-
-/// Scaffold entry point for assembling `BitPIO` protocol firmware (implemented in Phase 2B).
-pub fn assemble_bitpio(_source: &str) -> AssembledProgram {
-    AssembledProgram {
-        target: ProgramTarget::BitPio,
-        words: Vec::new(),
-        source_map: Vec::new(),
-        symbols: BTreeMap::new(),
-        ir_listing: None,
-        asm_listing: None,
-        diagnostics: Vec::new(),
-    }
-}
+pub use bitpio::{
+    assemble_bitpio, assemble_bitpio_detailed, assemble_bitpio_program, decode_bitpio_word,
+    disassemble_bitpio, firmware as bitpio_firmware, format_bitpio_instruction, BitPioAssembly,
+    MAX_BITPIO_INSTRUCTIONS,
+};
+pub use bl16::{
+    assemble_bl16, assemble_bl16_full, assemble_bl16_with_isa, default_custom_isa_table,
+    disassemble_bl16, disassemble_bl16_detailed, disassemble_bl16_with_isa, disassemble_bl16_word,
+    format_bl16_instruction, line_to_pc, pc_to_line, OpcodeRemap,
+};
+pub use tiny_c::{
+    compile_tiny_c, compile_tiny_c_with_isa, examples as tiny_c_examples, CompiledTinyC,
+};
