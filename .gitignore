@@ -1,0 +1,29 @@
+# Rust / Cargo
+/target
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Git worktrees
+.worktrees/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Editors & swap files
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.iml
+
+# Local environment & logs
+.env
+.env.local
+*.log
