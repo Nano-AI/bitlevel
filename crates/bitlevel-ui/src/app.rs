@@ -665,16 +665,6 @@ impl BitLevelApp {
         let report = self.controller.verify_current_level();
         self.checks_cache = None;
         payoff::on_verify_result(self, &report, window, cx);
-        if !report.passed {
-            self.set_status(
-                format!(
-                    "{} of {} checks pass. Red columns show where.",
-                    report.passed_tests, report.total_tests
-                ),
-                true,
-                cx,
-            );
-        }
     }
 
     /// Save the active code buffer to disk and open it in Zed / VS Code / `$EDITOR`.

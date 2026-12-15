@@ -3,20 +3,15 @@
 //! Collects the circuit's live port values every frame, remembers when each port last changed so
 //! mechanisms can tween (event-driven, no idle loops), and picks which machine a mission drives.
 
-use crate::app::BitLevelApp;
-use crate::board_device;
 use crate::controller::{AppScreen, GameController};
 use crate::theme;
 use bitlevel_core::{LevelId, LogicVec, PortDir, ProtocolKind, TierId};
 use bitlevel_curriculum::ContraptionKind;
-use gpui_kit::component::StyledExt as _;
-use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// Width of the legacy machine bay column (removed from the layout by the shell; kept while referenced).
-pub const BAY_W: f32 = 300.0;
 
 /// Snapshot of live circuit values plus per-port change timestamps.
 #[derive(Debug, Clone)]
@@ -265,69 +260,6 @@ pub(crate) fn sentence_case(s: &str) -> String {
     out
 }
 
-/// Legacy machine bay: the device drawn large plus the mission goal. The shell agent is removing
-/// the call site; delete this and `BAY_W` once nothing references them.
-pub fn render_bay(
-    app: &mut BitLevelApp,
-    window: &mut Window,
-    _cx: &mut Context<BitLevelApp>,
-) -> Option<AnyElement> {
-    let device = board_device::snapshot(&app.controller);
-    if device.as_ref().is_some_and(|d| d.is_animating()) {
-        window.request_animation_frame();
-    }
-    let mission = app.controller.active_mission.as_ref();
-    let title = mission
-        .map(|m| sentence_case(&m.codename))
-        .unwrap_or_else(|| "Machine".to_string());
-    let goal = mission.map(|m| sentence_case(&m.goal)).unwrap_or_default();
-
-    let scene = device.map(|d| {
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let (ww, wh) = d.world_size();
-                let s = (bounds.size.width.as_f32() / ww)
-                    .min(bounds.size.height.as_f32() / wh)
-                    .max(0.1);
-                let (w, h) = (ww * s, wh * s);
-                let origin = point(
-                    bounds.origin.x + px((bounds.size.width.as_f32() - w) * 0.5),
-                    bounds.origin.y + px((bounds.size.height.as_f32() - h) * 0.5),
-                );
-                d.paint(Bounds::new(origin, size(px(w), px(h))), s, window);
-            },
-        )
-        .size_full()
-    });
-
-    Some(
-        div()
-            .v_flex()
-            .w(px(BAY_W))
-            .h_full()
-            .bg(rgb(theme::STEEL_800))
-            .child(
-                div()
-                    .px_4()
-                    .pt_3()
-                    .text_size(px(theme::T15))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::INK))
-                    .child(title),
-            )
-            .child(div().flex_1().min_h_0().p_3().children(scene))
-            .child(
-                div()
-                    .px_4()
-                    .pb_4()
-                    .text_size(px(theme::T13))
-                    .text_color(rgb(theme::INK_2))
-                    .child(goal),
-            )
-            .into_any_element(),
-    )
-}
 
 #[cfg(test)]
 mod tests {
