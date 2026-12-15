@@ -15,7 +15,7 @@ use crate::app::BitLevelApp;
 use crate::board_device::{self, DeviceSnapshot};
 use crate::controller::{BenchMode, default_geometry_for_kind};
 use crate::gate_shapes::{self, HardwareNodeStyle, VectorPinStub};
-use crate::theme;
+use crate::theme::{self, FocusRing as _};
 use bitlevel_core::{
     CellKind, LogicBit, LogicVec, NodeId, PinId, PortDir, SchematicGraph, SchematicNode,
     SchematicNodeKind, Vec2, Viewport, Wire, WireId,
@@ -1977,6 +1977,7 @@ fn tool_btn(
                 .build(window, cx)
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(enabled, |d| d.focus_ring())
         .child(content)
 }
 
