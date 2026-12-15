@@ -1,19 +1,19 @@
-//! Embedded GPUI Code Editor (`Verilog RTL`, `BL-16 ASM`, `BitPIO ASM`, `Tiny-C`, and live
-//! 3-Pane Transparent Compiler Split View `Tiny-C -> IR -> BL-16 ASM`) with external Zed / VS Code
-//! live-sync controls and collapsible bottom live diagnostics tray.
+//! Clean, Minimal Split-Screen & Pop-Out Code Editor (`Verilog`, `BL-16`, `BitPIO`, `Tiny-C`)
+//! with real built-in VIM modal keybindings (via `.capture_key_down(...)`), inline 148px live
+//! Register / BitPIO strip, toggleable Tiny-C 3-Pane (`Tiny-C | IR | ASM`), and slim single-line
+//! Vim status / diagnostics bar.
 //!
-//! Styled per GPUI Kit Design Guides: seamless dark-mode `Editor` integration (zero double-border
-//! noise), segmented language switcher, restrained primary emphasis budget, theme monospace font
-//! with tabular column alignment, and native desktop pointer/state conventions.
-//!
-//! Phase 3B UI module contract: keep `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
+//! Styled in BitLevel's **Anodized Silicon Bench** palette (`BG_CHROME #1D2025`, `BG_RECESSED #111316`,
+//! Signal Amber-Copper `#E89B2D`, Phosphor Lime-Mint `#3EE67B`, Vermilion `#F25C54`).
 
-use crate::app::BitLevelApp;
-use crate::controller::EditorTab;
+use crate::app::{BitLevelApp, CenterViewMode, CodeSplitMode};
+use crate::controller::{AppScreen, EditorTab};
 use crate::theme;
+use crate::vim_editor::{self, VimCommandAction, VimMode};
 use bitlevel_asm::{bitpio_firmware, MAX_BITPIO_INSTRUCTIONS};
-use bitlevel_core::{Diagnostic, ProtocolKind, Severity};
-use gpui_kit::component::input::Editor;
+use bitlevel_core::{Diagnostic, LevelMode, PlayMode, ProtocolKind, Severity, TierId};
+use bitlevel_sim::{BitPioMachine, Bl16Cpu};
+use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -26,14 +26,22 @@ struct CodeEditorUiState {
     tiny_c_split_enabled: bool,
     diagnostics_expanded: bool,
     show_verilog_mirror: bool,
+    show_inline_regs: bool,
+    last_cpu_cycle: u64,
+    last_cpu_regs: [u16; 8],
+    changed_regs_mask: u8,
 }
 
 impl Default for CodeEditorUiState {
     fn default() -> Self {
         Self {
-            tiny_c_split_enabled: true,
-            diagnostics_expanded: true,
+            tiny_c_split_enabled: false,
+            diagnostics_expanded: false,
             show_verilog_mirror: false,
+            show_inline_regs: true,
+            last_cpu_cycle: 0,
+            last_cpu_regs: [0; 8],
+            changed_regs_mask: 0,
         }
     }
 }
@@ -42,8 +50,31 @@ thread_local! {
     static EDITOR_UI_STATE: RefCell<CodeEditorUiState> = RefCell::new(CodeEditorUiState::default());
 }
 
-fn read_ui_state() -> CodeEditorUiState {
-    EDITOR_UI_STATE.with(|s| s.borrow().clone())
+fn read_and_sync_ui_state(cpu: Option<&Bl16Cpu>) -> CodeEditorUiState {
+    EDITOR_UI_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(cpu) = cpu {
+            if cpu.stats.cycles == 0 {
+                st.last_cpu_cycle = 0;
+                st.last_cpu_regs = cpu.regs;
+                st.changed_regs_mask = 0;
+            } else if cpu.stats.cycles != st.last_cpu_cycle {
+                let mut mask = 0u8;
+                for i in 0..8 {
+                    if cpu.regs[i] != st.last_cpu_regs[i] {
+                        mask |= 1u8 << i;
+                    }
+                }
+                st.changed_regs_mask = mask;
+                st.last_cpu_regs = cpu.regs;
+                st.last_cpu_cycle = cpu.stats.cycles;
+            }
+        } else {
+            st.changed_regs_mask = 0;
+            st.last_cpu_cycle = 0;
+        }
+        st.clone()
+    })
 }
 
 fn mutate_ui_state(f: impl FnOnce(&mut CodeEditorUiState)) {
@@ -77,7 +108,7 @@ const PIO_PRESETS: &[PioFirmwarePreset] = &[
     },
     PioFirmwarePreset {
         id: "pio-preset-spi",
-        label: "SPI M0",
+        label: "SPI",
         protocol: ProtocolKind::Spi,
         source: bitpio_firmware::SPI_MODE0,
         sample_tx: &[0xA5, 0x3C],
@@ -98,7 +129,7 @@ const PIO_PRESETS: &[PioFirmwarePreset] = &[
     },
     PioFirmwarePreset {
         id: "pio-preset-manchester",
-        label: "Manchester",
+        label: "Manch",
         protocol: ProtocolKind::Mystery,
         source: bitpio_firmware::MYSTERY_MANCHESTER,
         sample_tx: &[0x5A, 0xA5],
@@ -111,7 +142,7 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
-    let ui = read_ui_state();
+    let ui = read_and_sync_ui_state(app.controller.bl16_cpu.as_ref());
     let mono = cx.theme().mono_font_family.clone();
     let active_tab = app.controller.active_tab;
     let effective_tab = match active_tab {
@@ -120,10 +151,10 @@ pub fn render(
         other => other,
     };
 
-    let top_bar = render_action_bar(app, effective_tab, &ui, &mono, cx);
-    let context_subbar = render_context_subbar(app, effective_tab, cx);
-    let main_body = render_editor_body(app, effective_tab, &ui, &mono);
-    let diagnostics_tray = render_diagnostics_tray(app, &ui, &mono, cx);
+    let header_bar = render_header_bar(app, effective_tab, &ui, &mono, cx);
+    let pio_strip = render_pio_preset_strip(app, effective_tab, &mono, cx);
+    let main_body = render_editor_body(app, effective_tab, &ui, &mono, cx);
+    let status_bar = render_bottom_status_bar(app, effective_tab, &ui, &mono, cx);
 
     div()
         .v_flex()
@@ -131,9 +162,9 @@ pub fn render(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(rgb(theme::BG_CANVAS))
-        .child(top_bar)
-        .children(context_subbar)
+        .bg(rgb(theme::BG_RECESSED))
+        .child(header_bar)
+        .children(pio_strip)
         .child(
             div()
                 .flex_1()
@@ -142,40 +173,116 @@ pub fn render(
                 .w_full()
                 .child(main_body),
         )
-        .child(diagnostics_tray)
+        .child(status_bar)
         .into_any_element()
 }
 
-fn render_action_bar(
+/// Filter visible language tabs to those relevant to the active level (or all 4 in Sandbox).
+fn visible_lang_tabs(app: &BitLevelApp, effective_tab: EditorTab) -> Vec<(EditorTab, &'static str, &'static str)> {
+    const ALL: [(EditorTab, &str, &str); 4] = [
+        (EditorTab::Verilog, "Verilog", "ce-tab-verilog"),
+        (EditorTab::Bl16Asm, "BL-16", "ce-tab-asm"),
+        (EditorTab::BitPioAsm, "BitPIO", "ce-tab-pio"),
+        (EditorTab::TinyC, "Tiny-C", "ce-tab-tinyc"),
+    ];
+
+    let is_sandbox = app.controller.screen == AppScreen::Sandbox
+        || app.controller.save_bundle.progress.play_mode == PlayMode::Sandbox;
+    let Some(level) = app.controller.active_level() else {
+        return ALL.to_vec();
+    };
+    if is_sandbox {
+        return ALL.to_vec();
+    }
+
+    let mut chosen: Vec<EditorTab> = match level.tier {
+        TierId::Tier1Logic | TierId::Tier2Sequential | TierId::Tier3HdlBridge => {
+            vec![EditorTab::Verilog]
+        }
+        TierId::Tier4CpuArch => vec![EditorTab::Verilog, EditorTab::Bl16Asm],
+        TierId::Tier5AssemblyC => match level.mode {
+            LevelMode::TinyC => vec![EditorTab::TinyC, EditorTab::Bl16Asm],
+            _ => vec![EditorTab::Bl16Asm, EditorTab::TinyC],
+        },
+        TierId::Tier6ProtocolAsic => vec![EditorTab::BitPioAsm, EditorTab::Verilog],
+    };
+
+    if !chosen.contains(&effective_tab) {
+        chosen.push(effective_tab);
+    }
+
+    ALL.into_iter()
+        .filter(|(tab, _, _)| chosen.contains(tab))
+        .collect()
+}
+
+/// Compile active buffer, advance execution when applicable, refresh live peripherals & status.
+fn compile_and_run_active(app: &mut BitLevelApp, effective_tab: EditorTab, cx: &mut Context<BitLevelApp>) {
+    app.pull_active_editor_into_controller(cx);
+    app.controller.compile_code();
+
+    let err_count = app
+        .controller
+        .diagnostics
+        .iter()
+        .filter(|d| d.is_error())
+        .count();
+    let warn_count = app
+        .controller
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .count();
+
+    if err_count == 0 {
+        match effective_tab {
+            EditorTab::BitPioAsm => app.controller.run_cycles(64),
+            EditorTab::Bl16Asm | EditorTab::TinyC => app.controller.run_cycles(256),
+            _ => {}
+        }
+        app.controller.refresh_hardware_displays();
+        mutate_ui_state(|s| s.diagnostics_expanded = false);
+        app.set_status(
+            format!(
+                "Ran {} ({warn_count} warn).",
+                app.controller.active_tab.label(),
+            ),
+            false,
+            cx,
+        );
+    } else {
+        mutate_ui_state(|s| s.diagnostics_expanded = true);
+        app.set_status(
+            format!(
+                "{err_count} error{} — see diagnostics below.",
+                if err_count == 1 { "" } else { "s" }
+            ),
+            true,
+            cx,
+        );
+    }
+}
+
+/// Single compact 32px anodized header bar (replaces v1's stacked dual toolbars).
+fn render_header_bar(
     app: &BitLevelApp,
     effective_tab: EditorTab,
     ui: &CodeEditorUiState,
     mono: &SharedString,
     cx: &mut Context<BitLevelApp>,
 ) -> Div {
+    let lang_tabs = visible_lang_tabs(app, effective_tab);
     let ext_name = app.external_editor.detected_editor().display_name();
-    let watching_file = app
-        .external_editor
-        .active_file_path()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .map(str::to_string);
-    let is_watching = app.external_editor.is_watching() && watching_file.is_some();
+    let is_watching = app.external_editor.is_watching()
+        && app.external_editor.active_file_path().is_some();
 
-    let lang_tabs: [(EditorTab, &'static str, &'static str); 4] = [
-        (EditorTab::Verilog, "Verilog RTL (.v)", "ce-tab-verilog"),
-        (EditorTab::Bl16Asm, "BL-16 ASM (.asm)", "ce-tab-asm"),
-        (EditorTab::BitPioAsm, "BitPIO (.pio)", "ce-tab-pio"),
-        (EditorTab::TinyC, "Tiny-C (.c)", "ce-tab-tinyc"),
-    ];
-
-    // Unified segmented control: shared outer silhouette + concentric inner active fill.
+    // Left: compact segmented language switcher
     let segmented_tabs = div()
         .h_flex()
         .items_center()
         .gap(px(2.0))
         .p(px(2.0))
-        .rounded_md()
+        .rounded_sm()
         .bg(rgb(theme::BG_VOID))
         .border_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
@@ -194,8 +301,9 @@ fn render_action_bar(
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px_2()
-                .py(px(3.0))
-                .rounded_sm()
+                .py(px(2.0))
+                .rounded(px(3.0))
+                .cursor(CursorStyle::Arrow)
                 .bg(bg)
                 .text_xs()
                 .font_weight(if is_active {
@@ -212,176 +320,310 @@ fn render_action_bar(
                             .text_color(rgb(theme::TEXT_PRIMARY))
                     }
                 })
-                .active(|s| s.bg(rgb(theme::BG_ACTIVE)))
                 .on_click(cx.listener(move |app, _, _window, cx| {
                     app.pull_active_editor_into_controller(cx);
                     app.controller.active_tab = tab;
+                    app.vim_state.reset_to_normal();
                     app.controller.sync_and_simulate();
                     cx.notify();
                 }))
                 .child(label)
         }));
 
-    // Single primary CTA (`Compile & Sim`); secondary commands remain restrained and scannable.
-    let actions_row = div()
+    // Optional single context toggle (3-Pane on Tiny-C, Mirror on Verilog)
+    let context_toggle: Option<Stateful<Div>> = match effective_tab {
+        EditorTab::TinyC => Some(compact_toggle_pill(
+            "ce-toggle-tinyc-split",
+            "3-Pane",
+            ui.tiny_c_split_enabled,
+            cx.listener(|_app, _, _, cx| {
+                mutate_ui_state(|s| s.tiny_c_split_enabled = !s.tiny_c_split_enabled);
+                cx.notify();
+            }),
+        )),
+        EditorTab::Verilog => Some(compact_toggle_pill(
+            "ce-verilog-mirror-toggle",
+            "Mirror",
+            ui.show_verilog_mirror,
+            cx.listener(|_app, _, _, cx| {
+                mutate_ui_state(|s| s.show_verilog_mirror = !s.show_verilog_mirror);
+                cx.notify();
+            }),
+        )),
+        _ => None,
+    };
+
+    // VIM toggle pill with live mode badge when active
+    let vim_active = app.vim_enabled;
+    let vim_mode = app.vim_state.mode;
+    let vim_accent = match vim_mode {
+        VimMode::Normal => theme::ACCENT_AMBER,
+        VimMode::Insert => theme::SIG_HIGH,
+        VimMode::Visual { .. } => theme::MEDAL_GOLD,
+        VimMode::Command => theme::ACCENT_AMBER,
+    };
+
+    let vim_pill = div()
+        .id("ce-vim-toggle")
         .h_flex()
         .items_center()
-        .gap_2()
-        .child(
-            theme::action_btn("ce-compile-sim", "Compile & Sim", Some(theme::SUCCESS)).on_click(
-                cx.listener(|app, _, _window, cx| {
-                    app.pull_active_editor_into_controller(cx);
-                    app.controller.compile_code();
-                    let err_count = app
-                        .controller
-                        .diagnostics
-                        .iter()
-                        .filter(|d| d.is_error())
-                        .count();
-                    let warn_count = app
-                        .controller
-                        .diagnostics
-                        .iter()
-                        .filter(|d| d.severity == Severity::Warning)
-                        .count();
-                    if err_count == 0 {
-                        app.set_status(
-                            format!(
-                                "Compiled {} ({warn_count} warning{}). Simulator updated.",
-                                app.controller.active_tab.label(),
-                                if warn_count == 1 { "" } else { "s" }
-                            ),
-                            false,
-                            cx,
-                        );
-                    } else {
-                        app.set_status(
-                            format!(
-                                "Compilation failed with {err_count} error{}. Review diagnostics below.",
-                                if err_count == 1 { "" } else { "s" }
-                            ),
-                            true,
-                            cx,
-                        );
-                    }
-                }),
-            ),
-        )
-        .child(
+        .gap_1()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h(px(22.0))
+        .px_2()
+        .rounded_sm()
+        .cursor(CursorStyle::Arrow)
+        .bg(if vim_active {
+            theme::rgba_hex(vim_accent, 0.16)
+        } else {
+            rgb(theme::BG_SURFACE)
+        })
+        .border_1()
+        .border_color(if vim_active {
+            rgb(vim_accent)
+        } else {
+            rgb(theme::BORDER_SUBTLE)
+        })
+        .font_family(mono.clone())
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if vim_active {
+            rgb(vim_accent)
+        } else {
+            rgb(theme::TEXT_MUTED)
+        })
+        .hover(move |s| {
+            if vim_active {
+                s.bg(theme::rgba_hex(vim_accent, 0.24))
+            } else {
+                s.bg(rgb(theme::BG_HOVER))
+                    .border_color(rgb(theme::BORDER_RIM))
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+            }
+        })
+        .on_click(cx.listener(move |app, _, window, cx| {
+            app.vim_enabled = !app.vim_enabled;
+            app.vim_state.reset_to_normal();
+            let ed = app.editor_for_tab(effective_tab);
+            ed.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+        }))
+        .child("VIM")
+        .when(vim_active, |el| {
+            el.child(
+                div()
+                    .px(px(4.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(vim_accent))
+                    .text_color(rgb(theme::TEXT_INVERSE))
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child(vim_mode.badge_label()),
+            )
+        });
+
+    // Split | Float | Full layout switcher
+    let layout_modes: [(CodeSplitMode, CenterViewMode, &'static str, &'static str); 3] = [
+        (
+            CodeSplitMode::Split,
+            CenterViewMode::SplitSchematicCode,
+            "Split",
+            "ce-layout-split",
+        ),
+        (
+            CodeSplitMode::Float,
+            CenterViewMode::SplitSchematicCode,
+            "Float",
+            "ce-layout-float",
+        ),
+        (
+            CodeSplitMode::Full,
+            CenterViewMode::Code,
+            "Full",
+            "ce-layout-full",
+        ),
+    ];
+
+    let layout_switcher = div()
+        .h_flex()
+        .items_center()
+        .gap(px(1.0))
+        .p(px(2.0))
+        .rounded_sm()
+        .bg(rgb(theme::BG_VOID))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .children(layout_modes.into_iter().map(|(mode, legacy, label, id)| {
+            let active = app.code_layout == mode;
             div()
+                .id(id)
                 .h_flex()
                 .items_center()
-                .gap_1()
-                .child(
-                    theme::action_btn("ce-load-starter", "Load starter", None).on_click(
-                        cx.listener(|app, _, window, cx| {
-                            app.controller.load_starter_for_level();
-                            app.controller.sync_and_simulate();
-                            app.sync_editors_from_controller(window, cx);
-                            app.set_status("Restored starter code and reset simulator.", false, cx);
-                        }),
-                    ),
-                )
-                .child(
-                    theme::action_btn("ce-load-ref", "Load reference", None).on_click(cx.listener(
-                        |app, _, window, cx| {
-                            app.controller.load_reference_solution();
-                            app.sync_editors_from_controller(window, cx);
-                            app.set_status("Loaded worked reference implementation.", false, cx);
-                        },
-                    )),
-                )
-                .when(effective_tab == EditorTab::TinyC, |row| {
-                    let split_label = if ui.tiny_c_split_enabled {
-                        "3-pane IR/ASM: On"
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(3.0))
+                .cursor(CursorStyle::Arrow)
+                .bg(if active {
+                    rgb(theme::BG_ACTIVE)
+                } else {
+                    rgba(0x00000000)
+                })
+                .text_size(px(10.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    rgb(theme::ACCENT_AMBER)
+                } else {
+                    rgb(theme::TEXT_MUTED)
+                })
+                .hover(move |s| {
+                    if active {
+                        s
                     } else {
-                        "3-pane IR/ASM: Off"
-                    };
-                    row.child(toggle_pill(
-                        "ce-toggle-tinyc-split",
-                        split_label,
-                        ui.tiny_c_split_enabled,
-                        cx.listener(|_app, _, _, cx| {
-                            mutate_ui_state(|s| s.tiny_c_split_enabled = !s.tiny_c_split_enabled);
-                            cx.notify();
-                        }),
-                    ))
-                }),
-        );
+                        s.bg(rgb(theme::BG_HOVER))
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                    }
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.code_layout = mode;
+                    app.center_view_mode = legacy;
+                    cx.notify();
+                }))
+                .child(label)
+        }));
 
-    let external_sync_group = div()
+    // External Zed / VS Code button
+    let ext_btn = div()
+        .id("ce-open-external")
         .h_flex()
         .items_center()
-        .gap_2()
-        .when_some(
-            if is_watching { watching_file } else { None },
-            |row, fname| {
-                row.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px_2()
-                        .py(px(3.0))
-                        .rounded_sm()
-                        .bg(rgb(theme::BG_SURFACE))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_DEFAULT))
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(rgb(theme::SUCCESS))
-                        .child(div().size(px(6.0)).rounded_full().bg(rgb(theme::SUCCESS)))
-                        .child(format!("Watching live/{fname}")),
-                )
-            },
-        )
-        .child(
-            theme::action_btn("ce-open-external", format!("Open in {ext_name}"), None).on_click(
-                cx.listener(|app, _, _, cx| {
-                    app.open_active_in_external_editor(cx);
-                }),
-            ),
-        );
+        .gap_1()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h(px(22.0))
+        .px(px(7.0))
+        .rounded_sm()
+        .cursor(CursorStyle::Arrow)
+        .bg(rgb(theme::BG_SURFACE))
+        .border_1()
+        .border_color(if is_watching {
+            rgb(theme::SIG_HIGH)
+        } else {
+            rgb(theme::BORDER_SUBTLE)
+        })
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if is_watching {
+            rgb(theme::SIG_HIGH)
+        } else {
+            rgb(theme::TEXT_SECONDARY)
+        })
+        .hover(|s| {
+            s.bg(rgb(theme::BG_HOVER))
+                .border_color(rgb(theme::BORDER_RIM))
+                .text_color(rgb(theme::TEXT_PRIMARY))
+        })
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.open_active_in_external_editor(cx);
+        }))
+        .when(is_watching, |el| {
+            el.child(div().size(px(5.0)).rounded_full().bg(rgb(theme::SIG_HIGH)))
+        })
+        .child(ext_name);
+
+    // Primary ▶ Run CTA
+    let run_btn = div()
+        .id("ce-compile-sim")
+        .h_flex()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h(px(22.0))
+        .px_2()
+        .rounded_sm()
+        .cursor(CursorStyle::Arrow)
+        .bg(rgb(theme::SIG_HIGH))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::TEXT_INVERSE))
+        .hover(|s| s.opacity(0.90))
+        .active(|s| s.opacity(0.78))
+        .on_click(cx.listener(move |app, _, _window, cx| {
+            compile_and_run_active(app, effective_tab, cx);
+        }))
+        .child("▶ Run");
+
+    // Close × button
+    let close_btn = div()
+        .id("ce-close-btn")
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(22.0))
+        .rounded_sm()
+        .cursor(CursorStyle::Arrow)
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(theme::TEXT_MUTED))
+        .hover(|s| {
+            s.bg(rgb(theme::BG_HOVER))
+                .text_color(rgb(theme::TEXT_PRIMARY))
+        })
+        .on_click(cx.listener(|app, _, window, cx| {
+            app.pull_active_editor_into_controller(cx);
+            app.code_layout = CodeSplitMode::Hidden;
+            app.center_view_mode = CenterViewMode::Schematic;
+            app.controller.active_tab = EditorTab::Schematic;
+            app.vim_state.reset_to_normal();
+            window.focus(&app.focus_handle, cx);
+            cx.notify();
+        }))
+        .child("×");
 
     div()
-        .v_flex()
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .h(px(32.0))
         .w_full()
-        .bg(rgb(theme::BG_TOOLBAR))
+        .px_2()
+        .gap_2()
+        .bg(rgb(theme::BG_CHROME))
         .border_b_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
             div()
                 .h_flex()
-                .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap_2()
-                .px_3()
-                .py(px(6.0))
+                .gap_1p5()
+                .min_w_0()
+                .overflow_hidden()
                 .child(segmented_tabs)
-                .child(external_sync_group),
+                .children(context_toggle),
         )
         .child(
             div()
                 .h_flex()
-                .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap_2()
-                .px_3()
-                .py(px(5.0))
-                .bg(rgb(theme::BG_SURFACE))
-                .border_t_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .child(actions_row)
-                .children(render_header_metrics_strip(app, effective_tab, ui, mono, cx)),
+                .gap_1p5()
+                .flex_shrink_0()
+                .child(vim_pill)
+                .child(layout_switcher)
+                .child(ext_btn)
+                .child(run_btn)
+                .child(close_btn),
         )
 }
 
-/// Restrained toggle pill with persistent selected surface (no competing neon fill).
-fn toggle_pill(
+fn compact_toggle_pill(
     id: &'static str,
     label: &'static str,
     active: bool,
@@ -389,15 +631,15 @@ fn toggle_pill(
 ) -> Stateful<Div> {
     let (bg, border, fg) = if active {
         (
-            rgb(theme::BG_ACTIVE),
-            rgb(theme::ACCENT_PRIMARY),
-            rgb(theme::TEXT_PRIMARY),
+            theme::rgba_hex(theme::ACCENT_AMBER, 0.14),
+            rgb(theme::ACCENT_AMBER),
+            rgb(theme::ACCENT_AMBER),
         )
     } else {
         (
-            rgb(theme::BG_ELEVATED),
-            rgb(theme::BORDER_DEFAULT),
-            rgb(theme::TEXT_SECONDARY),
+            rgb(theme::BG_SURFACE),
+            rgb(theme::BORDER_SUBTLE),
+            rgb(theme::TEXT_MUTED),
         )
     };
 
@@ -407,203 +649,29 @@ fn toggle_pill(
         .items_center()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px_2()
-        .py(px(4.0))
+        .h(px(22.0))
+        .px(px(7.0))
         .rounded_sm()
+        .cursor(CursorStyle::Arrow)
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_xs()
+        .text_size(px(10.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
-        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
-        .active(|s| s.bg(rgb(theme::BG_ACTIVE)))
+        .hover(|s| {
+            s.bg(rgb(theme::BG_HOVER))
+                .text_color(rgb(theme::TEXT_PRIMARY))
+        })
         .on_click(on_click)
         .child(label)
 }
 
-/// Render restrained contextual telemetry pills beside editor actions (Verilog synthesis metrics,
-/// BitPIO 32-word IRAM budget, or Tiny-C lowering counts).
-fn render_header_metrics_strip(
+/// Compact BitPIO Firmware Preset strip — shown ONLY on the BitPIO tab.
+fn render_pio_preset_strip(
     app: &BitLevelApp,
     effective_tab: EditorTab,
-    ui: &CodeEditorUiState,
     mono: &SharedString,
-    cx: &mut Context<BitLevelApp>,
-) -> Option<Div> {
-    match effective_tab {
-        EditorTab::Verilog => {
-            let m = &app.controller.cell_metrics;
-            let short_hash = app
-                .controller
-                .netlist_hash
-                .map(|h| short_hex_hash(&h.to_hex()))
-                .unwrap_or_else(|| "uncompiled".into());
-            let cells_color = if m.fits_budget() {
-                theme::TEXT_PRIMARY
-            } else {
-                theme::DANGER
-            };
-
-            Some(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(metric_chip(
-                        "Cells",
-                        format!("{}", m.standard_cells),
-                        cells_color,
-                        mono,
-                    ))
-                    .child(metric_chip(
-                        "FFs",
-                        format!("{}", m.flip_flops),
-                        theme::TEXT_PRIMARY,
-                        mono,
-                    ))
-                    .child(metric_chip(
-                        "Hash",
-                        short_hash,
-                        theme::ACCENT_PRIMARY,
-                        mono,
-                    ))
-                    .child(toggle_pill(
-                        "ce-verilog-mirror-toggle",
-                        if ui.show_verilog_mirror {
-                            "Mirror: On"
-                        } else {
-                            "Schematic mirror"
-                        },
-                        ui.show_verilog_mirror,
-                        cx.listener(|_app, _, _, cx| {
-                            mutate_ui_state(|s| s.show_verilog_mirror = !s.show_verilog_mirror);
-                            cx.notify();
-                        }),
-                    )),
-            )
-        }
-        EditorTab::BitPioAsm => {
-            let words = app
-                .controller
-                .assembled_pio
-                .as_ref()
-                .map(|a| a.program.instructions.len())
-                .unwrap_or(0);
-            let words_color = if words <= MAX_BITPIO_INSTRUCTIONS {
-                theme::SUCCESS
-            } else {
-                theme::DANGER
-            };
-            Some(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(metric_chip(
-                        "IRAM",
-                        format!("{words}/{MAX_BITPIO_INSTRUCTIONS}"),
-                        words_color,
-                        mono,
-                    ))
-                    .child(metric_chip(
-                        "Protocol",
-                        format!("{:?}", app.controller.active_protocol_hint),
-                        theme::ACCENT_PRIMARY,
-                        mono,
-                    )),
-            )
-        }
-        EditorTab::Bl16Asm => {
-            let words = app
-                .controller
-                .assembled_bl16
-                .as_ref()
-                .map(|p| p.words.len())
-                .unwrap_or(0);
-            let syms = app
-                .controller
-                .assembled_bl16
-                .as_ref()
-                .map(|p| p.symbols.len())
-                .unwrap_or(0);
-            Some(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(metric_chip(
-                        "Words",
-                        format!("{words}"),
-                        theme::TEXT_PRIMARY,
-                        mono,
-                    ))
-                    .child(metric_chip(
-                        "Labels",
-                        format!("{syms}"),
-                        theme::TEXT_SECONDARY,
-                        mono,
-                    )),
-            )
-        }
-        EditorTab::TinyC => {
-            let (ir_lines, asm_words) = app
-                .controller
-                .compiled_tiny_c
-                .as_ref()
-                .map(|c| (c.ir_listing.lines().count(), c.program.words.len()))
-                .unwrap_or((0, 0));
-            Some(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(metric_chip(
-                        "IR ops",
-                        format!("{ir_lines}"),
-                        theme::TEXT_PRIMARY,
-                        mono,
-                    ))
-                    .child(metric_chip(
-                        "BL-16 words",
-                        format!("{asm_words}"),
-                        theme::ACCENT_PRIMARY,
-                        mono,
-                    )),
-            )
-        }
-        _ => None,
-    }
-}
-
-fn metric_chip(label: &'static str, value: String, value_hex: u32, mono: &SharedString) -> Div {
-    div()
-        .h_flex()
-        .items_center()
-        .gap_1()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px_2()
-        .py(px(3.0))
-        .rounded_sm()
-        .bg(rgb(theme::BG_PANEL))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .font_family(mono.clone())
-        .text_xs()
-        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(value_hex))
-                .child(value),
-        )
-}
-
-/// Optional sub-bar for BitPIO protocol firmware preset pills (swap protocols on fixed ASIC netlist).
-fn render_context_subbar(
-    app: &BitLevelApp,
-    effective_tab: EditorTab,
     cx: &mut Context<BitLevelApp>,
 ) -> Option<Div> {
     if effective_tab != EditorTab::BitPioAsm {
@@ -611,54 +679,142 @@ fn render_context_subbar(
     }
 
     let current_protocol = app.controller.active_protocol_hint;
+    let words = app
+        .controller
+        .assembled_pio
+        .as_ref()
+        .map(|a| a.program.instructions.len())
+        .unwrap_or(0);
+    let words_col = if words <= MAX_BITPIO_INSTRUCTIONS {
+        theme::SIG_HIGH
+    } else {
+        theme::DANGER
+    };
 
     Some(
         div()
             .h_flex()
-            .flex_wrap()
             .items_center()
+            .justify_between()
+            .h(px(28.0))
+            .px_2()
             .gap_2()
-            .px_3()
-            .py(px(5.0))
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::BG_SURFACE))
             .border_b_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Firmware presets (fixed ASIC netlist):"),
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("Firmware:"),
+                    )
+                    .children(PIO_PRESETS.iter().copied().map(|preset| {
+                        let is_active = current_protocol == preset.protocol
+                            && app.controller.pio_source.trim() == preset.source.trim();
+                        compact_toggle_pill(
+                            preset.id,
+                            preset.label,
+                            is_active,
+                            cx.listener(move |app, _, window, cx| {
+                                app.controller.active_tab = EditorTab::BitPioAsm;
+                                app.controller.active_protocol_hint = preset.protocol;
+                                app.controller.pio_source = preset.source.to_string();
+                                app.controller.pio_tx_bytes = preset.sample_tx.to_vec();
+                                app.pio_editor.update(cx, |ed, cx| {
+                                    ed.set_value(preset.source.to_string(), window, cx);
+                                });
+                                app.controller.compile_code();
+                                app.controller.run_cycles(128);
+                                app.controller.refresh_hardware_displays();
+                                app.vim_state.reset_to_normal();
+                                app.set_status(
+                                    format!("Loaded BitPIO {} on fixed ASIC netlist.", preset.label),
+                                    false,
+                                    cx,
+                                );
+                            }),
+                        )
+                    })),
             )
-            .children(PIO_PRESETS.iter().copied().map(|preset| {
-                let is_active = current_protocol == preset.protocol
-                    && app.controller.pio_source.trim() == preset.source.trim();
-                toggle_pill(
-                    preset.id,
-                    preset.label,
-                    is_active,
-                    cx.listener(move |app, _, window, cx| {
-                        app.controller.active_tab = EditorTab::BitPioAsm;
-                        app.controller.active_protocol_hint = preset.protocol;
-                        app.controller.pio_source = preset.source.to_string();
-                        app.controller.pio_tx_bytes = preset.sample_tx.to_vec();
-                        app.pio_editor.update(cx, |ed, cx| {
-                            ed.set_value(preset.source.to_string(), window, cx);
-                        });
-                        app.controller.compile_code();
-                        app.controller.run_cycles(128);
-                        app.set_status(
-                            format!(
-                                "Loaded BitPIO {} firmware on fixed ASIC netlist (128 cycles simulated).",
-                                preset.label
-                            ),
-                            false,
-                            cx,
-                        );
-                    }),
-                )
-            })),
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono.clone())
+                    .text_size(px(10.5))
+                    .text_color(rgb(words_col))
+                    .child(format!("IRAM {words}/{MAX_BITPIO_INSTRUCTIONS}")),
+            ),
     )
+}
+
+/// Wrap the GPUI Tree-sitter [`Editor`] with `.capture_key_down(...)` so Vim keys never leak.
+fn render_vim_wrapped_editor(
+    editor_entity: &Entity<EditorState>,
+    effective_tab: EditorTab,
+    cx: &mut Context<BitLevelApp>,
+) -> Div {
+    let ed_for_keys = editor_entity.clone();
+    div()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .bg(rgb(theme::BG_RECESSED))
+        .capture_key_down(cx.listener(move |app, ev: &KeyDownEvent, window, cx| {
+            let (consumed, action) = vim_editor::handle_editor_key_down(
+                &mut app.vim_state,
+                app.vim_enabled,
+                &ed_for_keys,
+                ev,
+                window,
+                cx,
+            );
+            if !consumed {
+                return;
+            }
+            cx.stop_propagation();
+            window.prevent_default();
+
+            match action {
+                VimCommandAction::None => {}
+                VimCommandAction::WriteAndCompile => {
+                    compile_and_run_active(app, effective_tab, cx);
+                }
+                VimCommandAction::QuitEditor => {
+                    app.pull_active_editor_into_controller(cx);
+                    app.code_layout = CodeSplitMode::Hidden;
+                    app.center_view_mode = CenterViewMode::Schematic;
+                    app.controller.active_tab = EditorTab::Schematic;
+                    app.vim_state.reset_to_normal();
+                    window.focus(&app.focus_handle, cx);
+                }
+                VimCommandAction::WriteAndQuit => {
+                    compile_and_run_active(app, effective_tab, cx);
+                    app.code_layout = CodeSplitMode::Hidden;
+                    app.center_view_mode = CenterViewMode::Schematic;
+                    app.controller.active_tab = EditorTab::Schematic;
+                    app.vim_state.reset_to_normal();
+                    window.focus(&app.focus_handle, cx);
+                }
+            }
+            cx.notify();
+        }))
+        .child(
+            Editor::new(editor_entity)
+                .h_full()
+                .appearance(false)
+                .bordered(false)
+                .px_2()
+                .py_1(),
+        )
 }
 
 fn render_editor_body(
@@ -666,43 +822,634 @@ fn render_editor_body(
     effective_tab: EditorTab,
     ui: &CodeEditorUiState,
     mono: &SharedString,
+    cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
     let editor_entity = app.editor_for_tab(effective_tab);
 
-    if effective_tab == EditorTab::TinyC && ui.tiny_c_split_enabled {
-        return render_tiny_c_three_pane_split(app, &editor_entity, mono).into_any_element();
-    }
+    let main_editor: AnyElement = if effective_tab == EditorTab::TinyC && ui.tiny_c_split_enabled {
+        render_tiny_c_three_pane_split(app, &editor_entity, mono, cx).into_any_element()
+    } else if effective_tab == EditorTab::Verilog && ui.show_verilog_mirror {
+        render_verilog_with_mirror(app, &editor_entity, mono, cx).into_any_element()
+    } else {
+        render_vim_wrapped_editor(&editor_entity, effective_tab, cx).into_any_element()
+    };
 
-    if effective_tab == EditorTab::Verilog && ui.show_verilog_mirror {
-        return render_verilog_with_mirror(app, &editor_entity, mono).into_any_element();
-    }
+    // Optional slim 148px inline live Register / BitPIO strip docked inside the right edge
+    let inline_rail = if ui.show_inline_regs {
+        match effective_tab {
+            EditorTab::Bl16Asm | EditorTab::TinyC => {
+                Some(render_inline_bl16_rail(app, ui, mono, cx))
+            }
+            EditorTab::BitPioAsm => Some(render_inline_bitpio_rail(app, mono, cx)),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
-    // Seamless dark-mode Editor: `appearance(false).bordered(false)` removes the outer
-    // input box chrome so syntax-highlighted code sits directly on BitLevel's obsidian canvas.
     div()
+        .h_flex()
         .size_full()
         .min_w_0()
         .min_h_0()
-        .bg(rgb(theme::BG_CANVAS))
         .child(
-            Editor::new(&editor_entity)
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
                 .h_full()
-                .appearance(false)
-                .bordered(false)
-                .px_2()
-                .py_1(),
+                .child(main_editor),
         )
+        .children(inline_rail)
         .into_any_element()
 }
 
-/// 3-Pane Transparent Compiler Split View:
-/// - Left (50%): Editable Tiny-C GPUI `Editor`
-/// - Middle (25%): Read-only Three-Address IR (`compiled_tiny_c.ir_listing`) with numbered lines
-/// - Right (25%): Read-only Generated BL-16 ASM (`compiled_tiny_c.asm_listing`) with PC addresses
+/// Slim 148px right rail displaying live BL-16 `r0..r7`, `PC`, `SP`, `ZCNV`, and step controls.
+fn render_inline_bl16_rail(
+    app: &BitLevelApp,
+    ui: &CodeEditorUiState,
+    mono: &SharedString,
+    cx: &mut Context<BitLevelApp>,
+) -> Div {
+    let cpu_opt = app.controller.bl16_cpu.as_ref();
+    let reg_names = ["r0", "r1", "r2", "r3", "r4", "r5", "SP", "RA"];
+
+    let controls = div()
+        .h_flex()
+        .items_center()
+        .gap(px(3.0))
+        .child(rail_micro_btn(
+            "ce-rail-cpu-step",
+            "Step",
+            Some(theme::ACCENT_AMBER),
+            cx.listener(|app, _, _, cx| {
+                if app.controller.bl16_cpu.is_none() {
+                    app.pull_active_editor_into_controller(cx);
+                    app.controller.compile_code();
+                }
+                app.controller.step_clock();
+                app.controller.refresh_hardware_displays();
+                cx.notify();
+            }),
+        ))
+        .child(rail_micro_btn(
+            "ce-rail-cpu-run",
+            "Run",
+            None,
+            cx.listener(|app, _, _, cx| {
+                if app.controller.bl16_cpu.is_none() {
+                    app.pull_active_editor_into_controller(cx);
+                    app.controller.compile_code();
+                }
+                app.controller.run_cycles(64);
+                app.controller.refresh_hardware_displays();
+                cx.notify();
+            }),
+        ))
+        .child(rail_micro_btn(
+            "ce-rail-cpu-rst",
+            "↺",
+            None,
+            cx.listener(|app, _, _, cx| {
+                if let Some(cpu) = &mut app.controller.bl16_cpu {
+                    cpu.reset();
+                }
+                app.controller.refresh_hardware_displays();
+                mutate_ui_state(|s| {
+                    s.changed_regs_mask = 0;
+                    s.last_cpu_cycle = 0;
+                });
+                cx.notify();
+            }),
+        ));
+
+    let body = if let Some(cpu) = cpu_opt {
+        div()
+            .v_flex()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded_sm()
+                    .bg(rgb(theme::BG_RECESSED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .font_family(mono.clone())
+                    .text_size(px(10.5))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::ACCENT_AMBER))
+                            .child(format!("PC {:04X}", cpu.pc)),
+                    )
+                    .child(
+                        div()
+                            .text_color(if cpu.halted {
+                                rgb(theme::WARNING)
+                            } else {
+                                rgb(theme::TEXT_MUTED)
+                            })
+                            .child(if cpu.halted {
+                                "HALT".to_string()
+                            } else {
+                                format!("c{}", cpu.stats.cycles)
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .gap(px(2.0))
+                    .children((0..8).map(|i| {
+                        let val = cpu.reg(i as u8);
+                        let changed = (ui.changed_regs_mask & (1u8 << i)) != 0;
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(if changed {
+                                theme::rgba_hex(theme::ACCENT_AMBER, 0.16)
+                            } else {
+                                rgb(theme::BG_RECESSED)
+                            })
+                            .border_1()
+                            .border_color(if changed {
+                                rgb(theme::ACCENT_AMBER)
+                            } else {
+                                rgb(theme::BORDER_SUBTLE)
+                            })
+                            .font_family(mono.clone())
+                            .text_size(px(10.5))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if changed {
+                                        rgb(theme::ACCENT_AMBER)
+                                    } else if i == 0 {
+                                        rgb(theme::TEXT_MUTED)
+                                    } else {
+                                        rgb(theme::TEXT_SECONDARY)
+                                    })
+                                    .child(reg_names[i]),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(if changed || val != 0 {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if changed {
+                                        rgb(theme::TEXT_PRIMARY)
+                                    } else if val != 0 {
+                                        rgb(theme::SIG_HIGH)
+                                    } else {
+                                        rgb(theme::TEXT_MUTED)
+                                    })
+                                    .child(format!("0x{val:04X}")),
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(3.0))
+                    .pt(px(3.0))
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .child(mini_flag_pip("Z", cpu.flags.z, theme::ACCENT_AMBER, mono))
+                    .child(mini_flag_pip("C", cpu.flags.c, theme::SIG_HIGH, mono))
+                    .child(mini_flag_pip("N", cpu.flags.n, theme::WARNING, mono))
+                    .child(mini_flag_pip("V", cpu.flags.v, theme::DANGER, mono)),
+            )
+    } else {
+        div()
+            .p_2()
+            .rounded_sm()
+            .bg(rgb(theme::BG_RECESSED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .text_size(px(10.5))
+            .text_color(rgb(theme::TEXT_MUTED))
+            .child("Press ▶ Run or :w to assemble & live-step registers.")
+    };
+
+    div()
+        .v_flex()
+        .w(px(148.0))
+        .flex_shrink_0()
+        .h_full()
+        .bg(rgb(theme::BG_SURFACE))
+        .border_l_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .h(px(24.0))
+                .px_2()
+                .bg(rgb(theme::BG_CHROME))
+                .border_b_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::ACCENT_AMBER))
+                        .child("BL-16 REGS"),
+                ),
+        )
+        .child(
+            div()
+                .id("ce-bl16-rail-scroll")
+                .v_flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(6.0))
+                .gap(px(6.0))
+                .child(controls)
+                .child(body),
+        )
+}
+
+/// Slim 148px right rail displaying live BitPIO `PC`, `X`, `Y`, `OSR`, `ISR`, TX/RX FIFOs, and `uo_out` LEDs.
+fn render_inline_bitpio_rail(
+    app: &BitLevelApp,
+    mono: &SharedString,
+    cx: &mut Context<BitLevelApp>,
+) -> Div {
+    let sm_opt: Option<&BitPioMachine> = app.controller.bitpio_machine.as_ref();
+    let uo_out = app
+        .controller
+        .bitpio_block
+        .as_ref()
+        .map(|b| b.bus.uo_out)
+        .unwrap_or(0);
+
+    let controls = div()
+        .h_flex()
+        .items_center()
+        .gap(px(3.0))
+        .child(rail_micro_btn(
+            "ce-rail-pio-step",
+            "Step",
+            Some(theme::ACCENT_AMBER),
+            cx.listener(|app, _, _, cx| {
+                app.controller.active_tab = EditorTab::BitPioAsm;
+                if app.controller.bitpio_machine.is_none() {
+                    app.pull_active_editor_into_controller(cx);
+                    app.controller.compile_code();
+                }
+                app.controller.step_clock();
+                app.controller.refresh_hardware_displays();
+                cx.notify();
+            }),
+        ))
+        .child(rail_micro_btn(
+            "ce-rail-pio-run",
+            "+64",
+            None,
+            cx.listener(|app, _, _, cx| {
+                app.controller.active_tab = EditorTab::BitPioAsm;
+                if app.controller.bitpio_machine.is_none() {
+                    app.pull_active_editor_into_controller(cx);
+                    app.controller.compile_code();
+                }
+                app.controller.run_cycles(64);
+                app.controller.refresh_hardware_displays();
+                cx.notify();
+            }),
+        ))
+        .child(rail_micro_btn(
+            "ce-rail-pio-rst",
+            "↺",
+            None,
+            cx.listener(|app, _, _, cx| {
+                app.controller.active_tab = EditorTab::BitPioAsm;
+                app.controller.reset_sim();
+                app.controller.refresh_hardware_displays();
+                cx.notify();
+            }),
+        ));
+
+    let body = if let Some(sm) = sm_opt {
+        let osr_rem = 32u8.saturating_sub(sm.osr_shift_count.min(32));
+        let isr_fill = sm.isr_shift_count.min(32);
+        let tx_len = sm.tx_fifo.len();
+        let rx_len = sm.rx_fifo.len();
+
+        div()
+            .v_flex()
+            .gap(px(4.0))
+            .font_family(mono.clone())
+            .text_size(px(10.5))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded_sm()
+                    .bg(rgb(theme::BG_RECESSED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::ACCENT_AMBER))
+                            .child(format!("PC {:02}", sm.pc)),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("c{}", sm.cycle)),
+                    ),
+            )
+            .child(rail_kv("X", format!("{:08X}", sm.x), theme::ACCENT_AMBER))
+            .child(rail_kv("Y", format!("{:08X}", sm.y), theme::PIN_GOLD))
+            .child(rail_shift_bar("OSR", sm.osr, osr_rem, theme::ACCENT_AMBER))
+            .child(rail_shift_bar("ISR", sm.isr, isr_fill, theme::SIG_HIGH))
+            .child(rail_fifo_dots("TX FIFO", tx_len, theme::ACCENT_AMBER))
+            .child(rail_fifo_dots("RX FIFO", rx_len, theme::SIG_HIGH))
+            .child(
+                div()
+                    .v_flex()
+                    .gap(px(3.0))
+                    .pt(px(3.0))
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .h_flex()
+                            .justify_between()
+                            .text_size(px(10.0))
+                            .child(div().text_color(rgb(theme::TEXT_MUTED)).child("uo_out"))
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::SIG_HIGH))
+                                    .child(format!("0x{uo_out:02X}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .justify_between()
+                            .children((0..8).rev().map(|bit| {
+                                let high = ((uo_out >> bit) & 1) != 0;
+                                div()
+                                    .size(px(11.0))
+                                    .rounded_full()
+                                    .bg(if high {
+                                        rgb(theme::SIG_HIGH)
+                                    } else {
+                                        rgb(theme::BG_RECESSED)
+                                    })
+                                    .border_1()
+                                    .border_color(if high {
+                                        rgb(theme::SIG_HIGH_CORE)
+                                    } else {
+                                        rgb(theme::BORDER_SUBTLE)
+                                    })
+                            })),
+                    ),
+            )
+    } else {
+        div()
+            .p_2()
+            .rounded_sm()
+            .bg(rgb(theme::BG_RECESSED))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .text_size(px(10.5))
+            .text_color(rgb(theme::TEXT_MUTED))
+            .child("Pick a firmware preset or press ▶ Run to start BitPIO.")
+    };
+
+    div()
+        .v_flex()
+        .w(px(148.0))
+        .flex_shrink_0()
+        .h_full()
+        .bg(rgb(theme::BG_SURFACE))
+        .border_l_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .h(px(24.0))
+                .px_2()
+                .bg(rgb(theme::BG_CHROME))
+                .border_b_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::ACCENT_AMBER))
+                        .child("BITPIO SM0"),
+                ),
+        )
+        .child(
+            div()
+                .id("ce-pio-rail-scroll")
+                .v_flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(6.0))
+                .gap(px(6.0))
+                .child(controls)
+                .child(body),
+        )
+}
+
+fn rail_micro_btn(
+    id: &'static str,
+    label: &'static str,
+    accent: Option<u32>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (bg, border, fg) = match accent {
+        Some(col) => (rgb(col), rgb(col), rgb(theme::TEXT_INVERSE)),
+        None => (
+            rgb(theme::BG_ELEVATED),
+            rgb(theme::BORDER_SUBTLE),
+            rgb(theme::TEXT_SECONDARY),
+        ),
+    };
+    div()
+        .id(id)
+        .flex_1()
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .h(px(20.0))
+        .rounded(px(3.0))
+        .cursor(CursorStyle::Arrow)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .hover(move |s| {
+            if accent.is_some() {
+                s.opacity(0.90)
+            } else {
+                s.bg(rgb(theme::BG_HOVER))
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+            }
+        })
+        .on_click(on_click)
+        .child(label)
+}
+
+fn mini_flag_pip(label: &'static str, active: bool, active_hex: u32, mono: &SharedString) -> Div {
+    div()
+        .flex_1()
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .py(px(2.0))
+        .rounded(px(3.0))
+        .bg(if active {
+            rgb(active_hex)
+        } else {
+            rgb(theme::BG_RECESSED)
+        })
+        .border_1()
+        .border_color(if active {
+            rgb(active_hex)
+        } else {
+            rgb(theme::BORDER_SUBTLE)
+        })
+        .font_family(mono.clone())
+        .text_size(px(10.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(if active {
+            rgb(theme::TEXT_INVERSE)
+        } else {
+            rgb(theme::TEXT_MUTED)
+        })
+        .child(label)
+}
+
+fn rail_kv(label: &'static str, value: String, accent: u32) -> Div {
+    div()
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(3.0))
+        .bg(rgb(theme::BG_RECESSED))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(accent))
+                .child(label),
+        )
+        .child(div().text_color(rgb(theme::TEXT_PRIMARY)).child(value))
+}
+
+fn rail_shift_bar(label: &'static str, val: u32, bits: u8, accent: u32) -> Div {
+    let frac = (bits as f32 / 32.0).clamp(0.0, 1.0);
+    div()
+        .v_flex()
+        .gap(px(2.0))
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(3.0))
+        .bg(rgb(theme::BG_RECESSED))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .child(
+            div()
+                .h_flex()
+                .justify_between()
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(accent))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .child(format!("{:04X} ({bits}b)", val & 0xFFFF)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(3.0))
+                .rounded_full()
+                .bg(rgb(theme::BG_VOID))
+                .overflow_hidden()
+                .child(div().h_full().w(relative(frac)).bg(rgb(accent))),
+        )
+}
+
+fn rail_fifo_dots(label: &'static str, count: usize, accent: u32) -> Div {
+    div()
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(3.0))
+        .bg(rgb(theme::BG_RECESSED))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .child(
+            div()
+                .text_size(px(10.0))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(label),
+        )
+        .child(div().h_flex().gap(px(3.0)).children((0..4).map(|slot| {
+            let filled = slot < count;
+            div()
+                .size(px(8.0))
+                .rounded(px(2.0))
+                .bg(if filled {
+                    rgb(accent)
+                } else {
+                    rgb(theme::BG_SURFACE)
+                })
+                .border_1()
+                .border_color(if filled {
+                    rgb(accent)
+                } else {
+                    rgb(theme::BORDER_SUBTLE)
+                })
+        })))
+}
+
+/// 3-Pane Transparent Compiler Split View (`Tiny-C | IR | BL-16 ASM`).
 fn render_tiny_c_three_pane_split(
     app: &BitLevelApp,
-    tiny_c_editor: &Entity<gpui_kit::component::input::EditorState>,
+    tiny_c_editor: &Entity<EditorState>,
     mono: &SharedString,
+    cx: &mut Context<BitLevelApp>,
 ) -> Div {
     let compiled = app.controller.compiled_tiny_c.as_ref();
     let active_pc = app.controller.bl16_cpu.as_ref().map(|c| c.pc);
@@ -724,9 +1471,9 @@ fn render_tiny_c_three_pane_split(
         .border_l_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(pane_mini_header(
-            "Three-address IR",
-            format!("{} lines", ir_lines.len()),
-            theme::ACCENT_PRIMARY,
+            "IR",
+            format!("{} ln", ir_lines.len()),
+            theme::ACCENT_AMBER,
             mono,
         ))
         .child(
@@ -744,15 +1491,15 @@ fn render_tiny_c_three_pane_split(
                 .when(ir_lines.is_empty(), |el| {
                     el.child(
                         div()
-                            .p_2()
+                            .p_1()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Compile Tiny-C to inspect lowered Three-Address IR."),
+                            .child("Run Tiny-C to inspect lowered IR."),
                     )
                 })
                 .children(ir_lines.into_iter().enumerate().map(|(idx, line)| {
                     let trimmed = line.trim();
                     let line_color = if trimmed.starts_with("func ") || trimmed.ends_with(':') {
-                        rgb(theme::ACCENT_PRIMARY)
+                        rgb(theme::ACCENT_AMBER)
                     } else if trimmed.starts_with(';') || trimmed.starts_with("//") {
                         rgb(theme::TEXT_MUTED)
                     } else if trimmed.starts_with("ret")
@@ -760,7 +1507,7 @@ fn render_tiny_c_three_pane_split(
                         || trimmed.starts_with("jmp")
                         || trimmed.starts_with("call")
                     {
-                        rgb(theme::WARNING)
+                        rgb(theme::PIN_GOLD)
                     } else {
                         rgb(theme::TEXT_PRIMARY)
                     };
@@ -768,18 +1515,17 @@ fn render_tiny_c_three_pane_split(
                     div()
                         .h_flex()
                         .items_start()
-                        .gap_2()
+                        .gap_1p5()
                         .px_1()
                         .py(px(1.0))
-                        .rounded_sm()
-                        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+                        .rounded(px(2.0))
                         .child(
                             div()
-                                .w_8()
+                                .w_6()
                                 .flex_shrink_0()
                                 .text_right()
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child(format!("{:>3}", idx + 1)),
+                                .child(format!("{:>2}", idx + 1)),
                         )
                         .child(
                             div()
@@ -803,11 +1549,11 @@ fn render_tiny_c_three_pane_split(
         .border_l_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(pane_mini_header(
-            "BL-16 ASM output",
+            "ASM",
             compiled
-                .map(|c| format!("{} words", c.program.words.len()))
-                .unwrap_or_else(|| "0 words".into()),
-            theme::ACCENT_SECONDARY,
+                .map(|c| format!("{}w", c.program.words.len()))
+                .unwrap_or_else(|| "0w".into()),
+            theme::SIG_HIGH,
             mono,
         ))
         .child(
@@ -825,9 +1571,9 @@ fn render_tiny_c_three_pane_split(
                 .when(asm_rows.is_empty(), |el| {
                     el.child(
                         div()
-                            .p_2()
+                            .p_1()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Generated BL-16 assembly with PC addresses appears here."),
+                            .child("Generated BL-16 assembly appears here."),
                     )
                 })
                 .children(asm_rows.into_iter().map(|(pc_opt, line)| {
@@ -836,7 +1582,7 @@ fn render_tiny_c_three_pane_split(
                     let text_col = if is_current_pc {
                         rgb(theme::TEXT_PRIMARY)
                     } else if trimmed.ends_with(':') {
-                        rgb(theme::ACCENT_PRIMARY)
+                        rgb(theme::ACCENT_AMBER)
                     } else if trimmed.starts_with(';') {
                         rgb(theme::TEXT_MUTED)
                     } else {
@@ -852,26 +1598,18 @@ fn render_tiny_c_three_pane_split(
                         .gap_1()
                         .px_1()
                         .py(px(1.0))
-                        .rounded_sm()
+                        .rounded(px(2.0))
                         .when(is_current_pc, |el| {
                             el.bg(rgb(theme::BG_ACTIVE))
                                 .border_1()
-                                .border_color(rgb(theme::SUCCESS))
+                                .border_color(rgb(theme::SIG_HIGH))
                         })
-                        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
                         .child(
                             div()
-                                .w_3()
-                                .flex_shrink_0()
-                                .text_color(rgb(theme::SUCCESS))
-                                .child(if is_current_pc { "▶" } else { " " }),
-                        )
-                        .child(
-                            div()
-                                .w_10()
+                                .w_9()
                                 .flex_shrink_0()
                                 .text_color(if is_current_pc {
-                                    rgb(theme::SUCCESS)
+                                    rgb(theme::SIG_HIGH)
                                 } else {
                                     rgb(theme::TEXT_MUTED)
                                 })
@@ -901,27 +1639,15 @@ fn render_tiny_c_three_pane_split(
                 .w_1_2()
                 .min_w_0()
                 .h_full()
-                .bg(rgb(theme::BG_CANVAS))
-                .child(pane_mini_header(
-                    "Tiny-C source (.c)",
-                    "Editable",
-                    theme::SUCCESS,
-                    mono,
-                ))
+                .bg(rgb(theme::BG_RECESSED))
+                .child(pane_mini_header("Tiny-C", ".c", theme::SIG_HIGH, mono))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .w_full()
-                        .child(
-                            Editor::new(tiny_c_editor)
-                                .h_full()
-                                .appearance(false)
-                                .bordered(false)
-                                .px_2()
-                                .py_1(),
-                        ),
+                        .child(render_vim_wrapped_editor(tiny_c_editor, EditorTab::TinyC, cx)),
                 ),
         )
         .child(ir_pane)
@@ -931,8 +1657,9 @@ fn render_tiny_c_three_pane_split(
 /// Optional side-by-side Schematic -> Verilog read-only mirror alongside the editable Verilog buffer.
 fn render_verilog_with_mirror(
     app: &BitLevelApp,
-    verilog_editor: &Entity<gpui_kit::component::input::EditorState>,
+    verilog_editor: &Entity<EditorState>,
     mono: &SharedString,
+    cx: &mut Context<BitLevelApp>,
 ) -> Div {
     let mirror_lines: Vec<String> = app
         .controller
@@ -952,11 +1679,11 @@ fn render_verilog_with_mirror(
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .bg(rgb(theme::BG_CANVAS))
+                .bg(rgb(theme::BG_RECESSED))
                 .child(pane_mini_header(
-                    "Verilog RTL (.v)",
+                    "Verilog RTL",
                     "Editable",
-                    theme::ACCENT_PRIMARY,
+                    theme::ACCENT_AMBER,
                     mono,
                 ))
                 .child(
@@ -965,14 +1692,11 @@ fn render_verilog_with_mirror(
                         .min_w_0()
                         .min_h_0()
                         .w_full()
-                        .child(
-                            Editor::new(verilog_editor)
-                                .h_full()
-                                .appearance(false)
-                                .bordered(false)
-                                .px_2()
-                                .py_1(),
-                        ),
+                        .child(render_vim_wrapped_editor(
+                            verilog_editor,
+                            EditorTab::Verilog,
+                            cx,
+                        )),
                 ),
         )
         .child(
@@ -985,9 +1709,9 @@ fn render_verilog_with_mirror(
                 .border_l_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
                 .child(pane_mini_header(
-                    "Schematic -> Verilog mirror",
-                    format!("{} lines", mirror_lines.len()),
-                    theme::ACCENT_SECONDARY,
+                    "Board Mirror",
+                    format!("{} ln", mirror_lines.len()),
+                    theme::PIN_GOLD,
                     mono,
                 ))
                 .child(
@@ -1005,14 +1729,14 @@ fn render_verilog_with_mirror(
                         .children(mirror_lines.into_iter().enumerate().map(|(i, line)| {
                             div()
                                 .h_flex()
-                                .gap_2()
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .w_8()
+                                        .w_6()
                                         .flex_shrink_0()
                                         .text_right()
                                         .text_color(rgb(theme::TEXT_MUTED))
-                                        .child(format!("{:>3}", i + 1)),
+                                        .child(format!("{:>2}", i + 1)),
                                 )
                                 .child(
                                     div()
@@ -1039,32 +1763,20 @@ fn pane_mini_header(
         .h_flex()
         .items_center()
         .justify_between()
-        .gap_2()
+        .h(px(24.0))
         .px_2()
-        .py(px(5.0))
-        .bg(rgb(theme::BG_TOOLBAR))
+        .bg(rgb(theme::BG_CHROME))
         .border_b_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
             div()
                 .h_flex()
                 .items_center()
-                .gap(px(6.0))
-                .min_w_0()
+                .gap(px(5.0))
+                .child(div().size(px(5.0)).rounded_full().bg(rgb(accent)))
                 .child(
                     div()
-                        .size(px(6.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(rgb(accent)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_xs()
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_SECONDARY))
                         .child(title),
@@ -1072,126 +1784,226 @@ fn pane_mini_header(
         )
         .child(
             div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
                 .font_family(mono.clone())
-                .text_xs()
+                .text_size(px(10.0))
                 .text_color(rgb(theme::TEXT_MUTED))
                 .child(right.into()),
         )
 }
 
-/// Bottom collapsible Live Diagnostics Tray showing severity icon, code, Line:Col, message, and Hint.
-fn render_diagnostics_tray(
+/// Slim single-line bottom Vim status / command bar + on-demand expandable diagnostics tray.
+fn render_bottom_status_bar(
     app: &BitLevelApp,
+    effective_tab: EditorTab,
     ui: &CodeEditorUiState,
     mono: &SharedString,
     cx: &mut Context<BitLevelApp>,
 ) -> Div {
     let diags = &app.controller.diagnostics;
-    if diags.is_empty() {
-        return div()
-            .h_flex()
-            .items_center()
-            .justify_between()
-            .px_3()
-            .py(px(5.0))
-            .bg(rgb(theme::BG_TOOLBAR))
-            .border_t_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::SUCCESS))
-                    .child(div().size(px(6.0)).rounded_full().bg(rgb(theme::SUCCESS)))
-                    .child("✓ 0 diagnostics — ready to simulate"),
-            )
-            .child(
-                div()
-                    .font_family(mono.clone())
-                    .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child(format!("Level {}", app.controller.active_level_id)),
-            );
-    }
-
     let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
     let warnings = diags
         .iter()
         .filter(|d| d.severity == Severity::Warning)
         .count();
-    let infos = diags.len().saturating_sub(errors + warnings);
 
-    let header = div()
-        .id("ce-diag-tray-toggle")
-        .h_flex()
-        .items_center()
-        .justify_between()
-        .px_3()
-        .py(px(5.0))
-        .bg(rgb(theme::BG_TOOLBAR))
-        .border_t_1()
-        .border_color(rgb(if errors > 0 {
+    let ed_entity = app.editor_for_tab(effective_tab);
+    let pos = ed_entity.read(cx).cursor_position();
+    let ln = pos.line + 1;
+    let col = pos.character + 1;
+
+    let in_vim_cmd = app.vim_enabled && app.vim_state.mode == VimMode::Command;
+    let top_border = if in_vim_cmd {
+        theme::ACCENT_AMBER
+    } else if errors > 0 {
+        theme::DANGER
+    } else if warnings > 0 {
+        theme::WARNING
+    } else {
+        theme::BORDER_SUBTLE
+    };
+
+    // Left: Vim command-line OR mode badge + cursor coordinates
+    let left_status = if in_vim_cmd {
+        div()
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .font_family(mono.clone())
+            .text_xs()
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme::ACCENT_AMBER))
+                    .child(format!(":{}█", app.vim_state.command_buf)),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("(:w compile · :q close · :wq both)"),
+            )
+    } else {
+        let mode_badge = if app.vim_enabled {
+            let (lbl, col_hex) = match app.vim_state.mode {
+                VimMode::Normal => ("NORMAL", theme::ACCENT_AMBER),
+                VimMode::Insert => ("INSERT", theme::SIG_HIGH),
+                VimMode::Visual { .. } => ("VISUAL", theme::MEDAL_GOLD),
+                VimMode::Command => ("COMMAND", theme::ACCENT_AMBER),
+            };
+            Some(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(theme::rgba_hex(col_hex, 0.18))
+                    .border_1()
+                    .border_color(rgb(col_hex))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(col_hex))
+                    .child(lbl),
+            )
+        } else {
+            None
+        };
+
+        let pending_badge = app.vim_state.pending_key.map(|k| {
+            div()
+                .text_color(rgb(theme::ACCENT_AMBER))
+                .font_weight(FontWeight::BOLD)
+                .child(format!("{k}…"))
+        });
+
+        let msg = app.vim_state.status_message.as_ref().map(|m| {
+            div()
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(m.clone())
+        });
+
+        div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .font_family(mono.clone())
+            .text_size(px(10.5))
+            .children(mode_badge)
+            .child(
+                div()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(format!("Ln {ln}, Col {col}")),
+            )
+            .children(pending_badge)
+            .children(msg)
+    };
+
+    // Right: compact single-line diagnostic summary (expands ONLY when errors/warnings exist)
+    let right_diag: AnyElement = if diags.is_empty() {
+        let extra = match effective_tab {
+            EditorTab::Verilog => format!("{} cells", app.controller.cell_metrics.standard_cells),
+            EditorTab::Bl16Asm => format!(
+                "{}w",
+                app.controller
+                    .assembled_bl16
+                    .as_ref()
+                    .map(|p| p.words.len())
+                    .unwrap_or(0)
+            ),
+            EditorTab::TinyC => format!(
+                "{}w",
+                app.controller
+                    .compiled_tiny_c
+                    .as_ref()
+                    .map(|c| c.program.words.len())
+                    .unwrap_or(0)
+            ),
+            EditorTab::BitPioAsm => format!(
+                "{}/{MAX_BITPIO_INSTRUCTIONS}",
+                app.controller
+                    .assembled_pio
+                    .as_ref()
+                    .map(|a| a.program.instructions.len())
+                    .unwrap_or(0)
+            ),
+            _ => String::new(),
+        };
+
+        div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .font_family(mono.clone())
+            .text_size(px(10.5))
+            .when(!extra.is_empty(), |el| {
+                el.child(div().text_color(rgb(theme::TEXT_MUTED)).child(extra))
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(rgb(theme::SIG_HIGH))
+                    .child(div().size(px(5.0)).rounded_full().bg(rgb(theme::SIG_HIGH)))
+                    .child("0 errors"),
+            )
+            .into_any_element()
+    } else {
+        let summary_col = if errors > 0 {
             theme::DANGER
         } else {
             theme::WARNING
-        }))
-        .hover(|s| s.bg(rgb(theme::BG_HOVER)))
-        .active(|s| s.bg(rgb(theme::BG_ACTIVE)))
-        .on_click(cx.listener(|_app, _, _, cx| {
-            mutate_ui_state(|s| s.diagnostics_expanded = !s.diagnostics_expanded);
-            cx.notify();
-        }))
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child(format!(
-                            "{} Diagnostics ({})",
-                            if ui.diagnostics_expanded { "▾" } else { "▸" },
-                            diags.len()
-                        )),
-                )
-                .when(errors > 0, |row| {
-                    row.child(theme::badge(
-                        format!("✕ {errors} error{}", if errors == 1 { "" } else { "s" }),
-                        rgb(theme::DANGER),
-                    ))
-                })
-                .when(warnings > 0, |row| {
-                    row.child(theme::badge(
-                        format!("▲ {warnings} warning{}", if warnings == 1 { "" } else { "s" }),
-                        rgb(theme::WARNING),
-                    ))
-                })
-                .when(infos > 0, |row| {
-                    row.child(theme::badge(format!("ℹ {infos} info"), rgb(theme::INFO)))
-                }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(if ui.diagnostics_expanded {
-                    "Collapse"
-                } else {
-                    "Expand"
-                }),
-        );
+        };
+        let summary_text = if errors > 0 && warnings > 0 {
+            format!("✕ {errors} err · ▲ {warnings} warn")
+        } else if errors > 0 {
+            format!("✕ {errors} error{}", if errors == 1 { "" } else { "s" })
+        } else {
+            format!("▲ {warnings} warn{}", if warnings == 1 { "" } else { "s" })
+        };
 
-    let mut container = div().v_flex().w_full().child(header);
+        div()
+            .id("ce-diag-tray-toggle")
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py(px(1.0))
+            .rounded(px(3.0))
+            .cursor(CursorStyle::Arrow)
+            .bg(theme::rgba_hex(summary_col, 0.14))
+            .border_1()
+            .border_color(rgb(summary_col))
+            .font_family(mono.clone())
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(summary_col))
+            .hover(move |s| s.bg(theme::rgba_hex(summary_col, 0.22)))
+            .on_click(cx.listener(|_app, _, _, cx| {
+                mutate_ui_state(|s| s.diagnostics_expanded = !s.diagnostics_expanded);
+                cx.notify();
+            }))
+            .child(format!(
+                "{summary_text} {}",
+                if ui.diagnostics_expanded { "▾" } else { "▸" }
+            ))
+            .into_any_element()
+    };
 
-    if ui.diagnostics_expanded {
+    let bar = div()
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .h(px(24.0))
+        .px_2p5()
+        .gap_2()
+        .bg(rgb(theme::BG_CHROME))
+        .border_t_1()
+        .border_color(rgb(top_border))
+        .child(left_status)
+        .child(right_diag);
+
+    let mut container = div().v_flex().w_full().child(bar);
+
+    if !diags.is_empty() && ui.diagnostics_expanded {
         let rows: Vec<Div> = diags
             .iter()
             .map(|d| render_diagnostic_row(d, mono))
@@ -1200,9 +2012,9 @@ fn render_diagnostics_tray(
             div()
                 .id("ce-diag-scroll")
                 .v_flex()
-                .max_h(px(148.0))
+                .max_h(px(124.0))
                 .overflow_y_scroll()
-                .bg(rgb(theme::BG_PANEL))
+                .bg(rgb(theme::BG_SURFACE))
                 .border_t_1()
                 .border_color(rgb(theme::BORDER_SUBTLE))
                 .p_2()
@@ -1229,11 +2041,11 @@ fn render_diagnostic_row(diag: &Diagnostic, mono: &SharedString) -> Div {
 
     div()
         .v_flex()
-        .gap(px(3.0))
+        .gap(px(2.0))
         .px_2()
-        .py(px(5.0))
+        .py(px(4.0))
         .rounded_sm()
-        .bg(rgb(theme::BG_SURFACE))
+        .bg(rgb(theme::BG_RECESSED))
         .border_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
@@ -1253,22 +2065,12 @@ fn render_diagnostic_row(diag: &Diagnostic, mono: &SharedString) -> Div {
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .font_family(mono.clone())
-                        .child(theme::badge(diag.code.clone(), sev_col)),
-                )
-                .child(
-                    div()
-                        .w_16()
+                        .w(px(56.0))
                         .flex_shrink_0()
                         .text_right()
-                        .px_1()
-                        .py(px(1.0))
-                        .rounded_sm()
-                        .bg(rgb(theme::BG_ELEVATED))
                         .font_family(mono.clone())
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .text_color(rgb(theme::TEXT_MUTED))
                         .child(loc_label),
                 )
                 .child(
@@ -1286,13 +2088,13 @@ fn render_diagnostic_row(diag: &Diagnostic, mono: &SharedString) -> Div {
                     .h_flex()
                     .items_start()
                     .gap_1()
-                    .pl_4()
+                    .pl_3()
                     .text_xs()
                     .child(
                         div()
                             .flex_shrink_0()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::ACCENT_PRIMARY))
+                            .text_color(rgb(theme::ACCENT_AMBER))
                             .child("Hint:"),
                     )
                     .child(
@@ -1307,6 +2109,7 @@ fn render_diagnostic_row(diag: &Diagnostic, mono: &SharedString) -> Div {
 }
 
 /// Format a deterministic short hex prefix (`0xABCD1234`) from a 32-char `NetlistHash` hex string.
+#[allow(dead_code)]
 pub(crate) fn short_hex_hash(full_hex: &str) -> String {
     let prefix: String = full_hex.chars().take(8).collect();
     if prefix.is_empty() {
