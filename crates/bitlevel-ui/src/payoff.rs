@@ -8,14 +8,13 @@
 use crate::app::BitLevelApp;
 use crate::contraptions::sentence_case;
 use crate::controller::{BenchMode, GameController};
-use crate::theme;
+use crate::theme::{self, FocusRing as _};
 use bitlevel_core::{LevelId, LogicVec, Medal, NetlistHash, TierId, VerificationReport};
 use bitlevel_curriculum::{PayoffStep, VerificationSpec};
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::{FocusTrapElement as _, StyledExt as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,11 +24,6 @@ type CircuitKey = (LevelId, Option<NetlistHash>);
 static LAST_PLAYED_PAYOFF: OnceLock<Mutex<Option<CircuitKey>>> = OnceLock::new();
 /// Plain-words failure for the circuit that last failed; hidden once the circuit changes.
 static FAIL_NOTE: OnceLock<Mutex<Option<(CircuitKey, String)>>> = OnceLock::new();
-
-thread_local! {
-    /// Focus target of the success card so Enter reaches it without touching app-level key routing.
-    static CARD_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
-}
 
 /// Scenario steps are brief: the point is to see the machine work, not to wait.
 const STEP_HOLD_MS: (u32, u32) = (350, 650);
@@ -516,10 +510,9 @@ fn render_success_card(
         l.tier == TierId::Tier1Logic || matches!(l.verification_spec, VerificationSpec::TruthTable { .. })
     }) && app.controller.bench_mode != BenchMode::VerilogHw;
 
-    let focus = CARD_FOCUS.with(|f| f.borrow_mut().get_or_insert_with(|| cx.focus_handle()).clone());
-    if !focus.is_focused(window) {
-        window.focus(&focus, cx);
-    }
+    // Tab cycles inside the card; it opens on its primary button so Enter takes the next step.
+    let (trap, primary_focus) = theme::modal_focus_handles("success-card", window, cx);
+    theme::hold_modal_focus(&trap, Some(&primary_focus), window, cx);
 
     let medal_hex = medal_hex(medal);
     let medal_art = canvas(
@@ -540,7 +533,6 @@ fn render_success_card(
         .child(
             div()
                 .id("success-card")
-                .track_focus(&focus)
                 .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                     let m = &ev.keystroke.modifiers;
                     if ev.keystroke.key == "enter" && !(m.platform || m.control || m.alt || m.shift) {
@@ -597,6 +589,7 @@ fn render_success_card(
                         .pt_2()
                         .child(
                             flat_button("card-keep-building", "Keep building", ButtonKind::Ghost)
+                                .when(!has_next, |b| b.track_focus(&primary_focus))
                                 .tooltip(|window, cx| Tooltip::new("Back to the board (Esc)").build(window, cx))
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     close_card(app, cx);
@@ -620,11 +613,13 @@ fn render_success_card(
                                 .when(has_next, |row| {
                                     row.child(
                                         flat_button("card-next", "Next mission →  ↵", ButtonKind::Primary)
+                                            .track_focus(&primary_focus)
                                             .on_click(cx.listener(|app, _, window, cx| go_next(app, window, cx))),
                                     )
                                 }),
                         ),
-                ),
+                )
+                .focus_trap("success-card-trap", &trap),
         )
         .into_any_element()
 }
@@ -665,6 +660,10 @@ fn flat_button(id: &'static str, label: &'static str, kind: ButtonKind) -> State
         .when_some(bg, |el, bg| el.bg(rgb(bg)))
         .hover(move |s| s.bg(rgb(hover)))
         .active(move |s| s.bg(rgb(press)))
+        .map(|el| match kind {
+            ButtonKind::Primary => el.focus_ring_on_fill(),
+            ButtonKind::Secondary | ButtonKind::Ghost => el.focus_ring(),
+        })
         .child(label)
 }
 

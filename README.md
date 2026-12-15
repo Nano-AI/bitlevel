@@ -119,7 +119,7 @@ cargo run -p bitlevel-ui -- --sandbox 3
 | `Cmd+B` / `Cmd+K` | Toggle Split / Float Code Editor (with optional VIM mode) |
 | `Cmd+M` | Toggle Campaign Map |
 | `Cmd+W` | Toggle Logic Analyzer Waveform Oscilloscope |
-| `Tab` | Collapse or expand the Hardware Parts Bay |
+| `Tab` / `Shift+Tab` | Move keyboard focus between buttons (amber ring); `Enter` / `Space` press the focused one. Dialogs keep focus inside until closed |
 | `1`–`6` | Jump to Parts Bay category slot (when not typing in code) |
 | `?` / `Cmd+/` | Toggle Mission Brief & 4-tier Hint Sheet |
 | `Cmd+E` | Open active source file in Zed (or configured external editor) |

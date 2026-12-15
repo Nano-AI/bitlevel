@@ -7,11 +7,11 @@
 //! Click a medallion to preview it in the footer; double-click or `Start` to play it.
 
 use crate::app::BitLevelApp;
-use crate::theme;
+use crate::theme::{self, FocusRing as _};
 use bitlevel_core::{LevelId, LevelTrack, Medal, PlayMode, TierId};
 use bitlevel_curriculum::{mission_for, LevelSpec};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::{FocusTrapElement as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -65,6 +65,10 @@ fn flat_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Btn,
         .text_color(rgb(fg))
         .hover(move |s| s.bg(rgb(hover)))
         .active(move |s| s.bg(rgb(press)))
+        .map(|el| match kind {
+            Btn::Primary => el.focus_ring_on_fill(),
+            Btn::Ghost => el.focus_ring(),
+        })
         .child(label.into())
 }
 
@@ -776,6 +780,7 @@ pub fn render(
                 .cursor_pointer()
                 .when(is_sel, |d| d.bg(rgb(theme::STEEL_700)))
                 .hover(|d| d.bg(rgb(theme::STEEL_600)))
+                .focus_ring()
                 .child(
                     div()
                         .text_size(px(theme::T13))
@@ -830,6 +835,7 @@ pub fn render(
                         .rounded(px(4.0))
                         .cursor_pointer()
                         .hover(|d| d.bg(rgb(theme::STEEL_500)))
+                        .focus_ring()
                         .child(
                             div()
                                 .size(px(16.0))
@@ -999,6 +1005,11 @@ pub fn render(
             .size_full(),
         );
 
+    // ---- Modal focus: Tab stays in the map; it opens on the play button when there is one ----
+    let (trap, play_focus) = theme::modal_focus_handles("campaign-map", window, cx);
+    let has_play = preview_node.as_ref().is_some_and(|n| n.unlocked);
+    theme::hold_modal_focus(&trap, has_play.then_some(&play_focus), window, cx);
+
     // ---- Footer: selected mission detail -----------------------------------
     let footer_bar = div()
         .h_flex()
@@ -1033,6 +1044,7 @@ pub fn render(
                     "Start"
                 };
                 flat_btn("map-play-selected", label, Btn::Primary, false)
+                    .track_focus(&play_focus)
                     .h(px(36.0))
                     .px_5()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1153,7 +1165,8 @@ pub fn render(
                 })
                 .child(header_bar)
                 .child(map_canvas)
-                .child(footer_bar),
+                .child(footer_bar)
+                .focus_trap("campaign-map-trap", &trap),
         )
         .into_any_element()
 }

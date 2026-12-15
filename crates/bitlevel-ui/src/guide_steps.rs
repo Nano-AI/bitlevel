@@ -10,11 +10,12 @@
 
 use crate::app::{BitLevelApp, CodeSplitMode};
 use crate::controller::{AppScreen, BenchMode, GameController};
+use crate::theme::FocusRing as _;
 use crate::{lesson_panel, theme};
 use bitlevel_core::{HintTier, PinId, PortDir, SchematicGraph, SchematicNodeKind};
 use bitlevel_curriculum::{concept_for, guided_steps, ConceptTable, GuideStep, StepCheck};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, Icon, StyledExt as _};
+use gpui_kit::component::{h_flex, FocusTrapElement as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -35,7 +36,6 @@ const SCRIM_ALPHA: f32 = 0.55;
 #[derive(Default)]
 struct GuideState {
     levels: HashMap<String, LevelGuide>,
-    focus: Option<FocusHandle>,
 }
 
 impl Global for GuideState {}
@@ -516,17 +516,9 @@ pub fn render_concept(
     let concept = concept_for(&spec);
     let learn_more = guide(cx, &key).learn_more;
 
-    let focus = match cx.default_global::<GuideState>().focus.clone() {
-        Some(f) => f,
-        None => {
-            let f = cx.focus_handle();
-            cx.global_mut::<GuideState>().focus = Some(f.clone());
-            f
-        }
-    };
-    if !focus.is_focused(window) {
-        window.focus(&focus, cx);
-    }
+    // Tab cycles inside the card; it opens with "Start building" focused (Enter starts).
+    let (trap, start_focus) = theme::modal_focus_handles("guide-concept", window, cx);
+    theme::hold_modal_focus(&trap, Some(&start_focus), window, cx);
 
     let dismiss = {
         let key = key.clone();
@@ -565,7 +557,6 @@ pub fn render_concept(
 
     let card = div()
         .id("guide-concept-card")
-        .track_focus(&focus)
         .w_full()
         .max_w(px(CONCEPT_W))
         .max_h_full()
@@ -635,10 +626,12 @@ pub fn render_concept(
                 .child(div().flex_1())
                 .child(
                     primary_btn("guide-start", "Start building")
+                        .track_focus(&start_focus)
                         .child(kbd_on_amber("⏎"))
                         .on_click(cx.listener(move |app, _, window, cx| dismiss(app, window, cx))),
                 ),
-        );
+        )
+        .focus_trap("guide-concept-trap", &trap);
 
     let card = fade_in(card, format!("guide-concept-{key}").into());
 
@@ -787,6 +780,7 @@ fn primary_btn(id: &'static str, label: &'static str) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|s| s.bg(rgb(AMBER_HOVER)))
         .active(|s| s.bg(rgb(AMBER_PRESSED)))
+        .focus_ring_on_fill()
         .child(label)
 }
 
@@ -802,6 +796,7 @@ fn ghost_btn(id: &'static str, label: &'static str) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme::STEEL_700)).text_color(rgb(theme::INK)))
         .active(|s| s.bg(rgb(theme::STEEL_900)))
+        .focus_ring()
         .child(label)
 }
 
@@ -818,6 +813,7 @@ fn icon_btn(id: &'static str, icon: IconName, tip: &'static str) -> Stateful<Div
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme::STEEL_700)).text_color(rgb(theme::INK)))
         .active(|s| s.bg(rgb(theme::STEEL_900)))
+        .focus_ring()
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
         .child(Icon::new(icon).size(px(14.0)))
 }

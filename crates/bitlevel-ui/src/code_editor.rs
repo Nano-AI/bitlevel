@@ -5,7 +5,7 @@
 
 use crate::app::{BitLevelApp, CenterViewMode, CodeSplitMode};
 use crate::controller::{AppScreen, BenchMode, EditorTab};
-use crate::theme;
+use crate::theme::{self, FocusRing as _};
 use crate::vim_editor::{self, VimCommandAction, VimMode};
 use bitlevel_asm::{MAX_BITPIO_INSTRUCTIONS, bitpio_firmware};
 use bitlevel_core::{Diagnostic, LevelMode, NodeId, PlayMode, ProtocolKind, Severity, TierId};
@@ -600,6 +600,7 @@ fn icon_btn(
             }
         })
         .active(|s| s.bg(rgb(theme::STEEL_600)))
+        .focus_ring()
         .tooltip(tooltip_text(tooltip))
         .on_click(on_click)
         .child(Icon::new(icon).with_size(px(14.0)))
@@ -634,6 +635,7 @@ fn text_btn(
             }
         })
         .active(|s| s.bg(rgb(theme::STEEL_600)))
+        .focus_ring()
         .on_click(on_click)
         .child(label.into())
 }
@@ -681,6 +683,7 @@ fn render_toolbar(
                 .when(!is_active, |el| {
                     el.cursor_pointer()
                         .hover(|s| s.bg(rgb(theme::STEEL_800)).text_color(rgb(theme::INK_2)))
+                        .focus_ring()
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.pull_active_editor_into_controller(cx);
                             app.controller.active_tab = tab;
@@ -1545,6 +1548,7 @@ fn rail_micro_btn(
                 s.bg(rgb(theme::STEEL_600)).text_color(rgb(theme::INK))
             }
         })
+        .map(|el| if accent.is_some() { el.focus_ring_on_fill() } else { el.focus_ring() })
         .on_click(on_click)
         .child(label)
 }
@@ -2131,6 +2135,7 @@ fn render_bottom_status_bar(
             el.cursor_pointer()
                 .when(expanded, |el| el.bg(rgb(theme::STEEL_700)))
                 .hover(|s| s.bg(rgb(theme::STEEL_700)))
+                .focus_ring()
                 .on_click(cx.listener(|_, _, _, cx| {
                     mutate_ui_state(|s| s.diagnostics_expanded = !s.diagnostics_expanded);
                     cx.notify();
@@ -2221,6 +2226,7 @@ fn render_diagnostic_row(
         .when_some(line, |el, ln| {
             el.cursor_pointer()
                 .hover(|s| s.bg(rgb(theme::STEEL_700)))
+                .focus_ring()
                 .on_click(cx.listener(move |app, _, window, cx| {
                     let ed = app.editor_for_tab(tab);
                     jump_editor_to_line(&ed, ln, window, cx);
