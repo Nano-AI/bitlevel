@@ -214,6 +214,17 @@ pub fn render_micro_card(
     )
 }
 
+/// Brief sheet sliding down under the mission bar (situation, goal, port legend, hint stepper).
+/// Contract stub: the missions worktree implements it; `app.rs` already mounts it while
+/// `brief_open` is set.
+pub fn render_brief_sheet(
+    _app: &mut BitLevelApp,
+    _window: &mut Window,
+    _cx: &mut Context<BitLevelApp>,
+) -> Option<AnyElement> {
+    None
+}
+
 /// Render the sleek 368px floating `? Guide` pop-out sheet (concise goal, bullet steps,
 /// compact truth table, and 4-tier progressive Hint Stepper).
 pub fn render_popout(

@@ -11,6 +11,7 @@
 use bitlevel_core::{LogicBit, LogicVec, Medal, Severity, TierId};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::*;
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Surface & Border Palette ("Anodized Silicon Bench")
@@ -55,14 +56,14 @@ pub const TEXT_INVERSE: u32 = 0x0F1012; // Dark ink on amber/phosphor pills
 // Hardware Signal & Metallic Palette
 // ---------------------------------------------------------------------------
 
-pub const SIG_ZERO: u32 = 0x4C515C; // Quiet oxidized copper trace (logic 0)
+pub const SIG_ZERO: u32 = COPPER_DIM; // Logic 0 is copper, never gray
 pub const SIG_LOW: u32 = SIG_ZERO;
 pub const SIG_ONE: u32 = 0x3EE67B; // Luminous Phosphor Lime-Mint (logic 1)
 pub const SIG_HIGH: u32 = SIG_ONE;
 pub const SIG_HIGH_CORE: u32 = 0xC2FFD8; // Specular core of animated pulse beads
 pub const SIG_X: u32 = 0xF25C54; // Signal Vermilion (unknown / contention X)
 pub const SIG_Z: u32 = 0x7EB8DA; // Cool Quartz Ice (high-impedance Z)
-pub const SIG_BUS: u32 = 0xE89B2D; // Electroplated Copper-Amber (multi-bit bus)
+pub const SIG_BUS: u32 = 0xCBD3DB; // Tinned trace (non-zero multi-bit bus)
 pub const PIN_GOLD: u32 = 0xD4A955; // Gold-plated IC legs & solder pads
 pub const LED_OFF_BG: u32 = 0x342429; // Matte unlit LED bezel tint
 pub const LED_OFF_RIM: u32 = 0x6A3F47; // Subtle unlit LED rim
@@ -83,6 +84,79 @@ pub const MEDAL_BRONZE: u32 = 0xC97A40;
 pub const MEDAL_SILVER: u32 = 0xC8CDD6;
 pub const MEDAL_GOLD: u32 = 0xF0B840;
 pub const MEDAL_SILICON: u32 = 0x3EE67B;
+
+// ---------------------------------------------------------------------------
+// Phase 6 · Solder-Mask Flight Bench tokens (names are contract, values are tunable by W1)
+// ---------------------------------------------------------------------------
+
+// Board (solder mask)
+pub const MASK_DEEP: u32 = 0x0A1310; // board base fill
+pub const MASK: u32 = 0x0E1A15; // board mid tone, ruler gutter
+pub const MASK_HAIR: u32 = 0x162720; // minor grid hairline
+pub const MASK_HAIR_MAJOR: u32 = 0x1E3529; // major grid hairline
+pub const COPPER: u32 = 0xB87333; // ruler ticks, idle-pad edges, title block rules
+pub const COPPER_DIM: u32 = 0x6E4A2F; // logic-0 trace
+pub const COPPER_HI: u32 = 0xD9925A; // logic-0 trace center highlight
+pub const SILK: u32 = 0xE9E4D4; // silkscreen ink, primary text on board
+pub const SILK_DIM: u32 = 0x9AA49A; // secondary silkscreen
+
+// Bench (gunmetal steel)
+pub const STEEL_950: u32 = 0x0C0E10; // window void, behind panels
+pub const STEEL_900: u32 = 0x121417; // recessed wells
+pub const STEEL_800: u32 = 0x181B1F; // panel base
+pub const STEEL_700: u32 = 0x20242A; // raised plate
+pub const STEEL_600: u32 = 0x2A2F37; // hover plate
+pub const STEEL_500: u32 = 0x363C46; // pressed edge / dividers
+pub const STEEL_RIM_HI: u32 = 0x58606D; // 1px top specular rim
+pub const SHADOW_INK: u32 = 0x040506; // drop silhouettes (never pure black)
+pub const INK: u32 = 0xEDEAE2; // primary text on steel
+pub const INK_2: u32 = 0xB4B9C2; // secondary text
+pub const INK_3: u32 = 0x8B929D; // metadata (>= 4.5:1 on STEEL_800)
+
+// Signals and lamps (SIG_ZERO, SIG_ONE, SIG_X, SIG_Z, SIG_BUS live in the signal palette above)
+pub const SIG_ONE_CORE: u32 = 0xC2FFD8; // glow core
+pub const AMBER: u32 = 0xF2A33A; // single action accent: TEST, selection, amber lamps
+pub const LAMP_OFF: u32 = 0x1B1613; // smoked lens
+pub const LAMP_AMBER_TOP: u32 = 0xFFC86E;
+pub const LAMP_AMBER_BOT: u32 = 0xE0861C;
+pub const LAMP_GREEN_TOP: u32 = 0x9CFFC0;
+pub const LAMP_GREEN_BOT: u32 = 0x2DBE62;
+pub const LAMP_RED_TOP: u32 = 0xFF948A;
+pub const LAMP_RED_BOT: u32 = 0xCF3E35;
+pub const LAMP_ICE_TOP: u32 = 0xBFE6F7; // contract addition: `LampState::Ice` lens
+pub const LAMP_ICE_BOT: u32 = 0x4F9CC4;
+
+// Type: bundled OFL faces (see `fonts.rs`) with system fallbacks named only here.
+pub const FONT_DISPLAY: &str = "Barlow Condensed";
+pub const FONT_MONO: &str = "JetBrains Mono";
+pub const FONT_DISPLAY_FALLBACK: &str = "DIN Condensed";
+pub const FONT_MONO_FALLBACK: &str = "Menlo";
+
+// Type scale (ratio ~1.33, base 13). No text under 11px anywhere.
+pub const T11: f32 = 11.0; // mono legends only
+pub const T13: f32 = 13.0; // body
+pub const T15: f32 = 15.0; // goal sentence, card titles
+pub const T20: f32 = 20.0; // section heads
+pub const T28: f32 = 28.0; // mission title
+pub const T40: f32 = 40.0; // big readouts
+
+// Motion (all ease-out cubic, no bounce).
+pub const MOTION_PRESS: Duration = Duration::from_millis(90);
+pub const MOTION_SWEEP: Duration = Duration::from_millis(180);
+pub const MOTION_PANEL: Duration = Duration::from_millis(220);
+pub const MOTION_MECH: Duration = Duration::from_millis(320);
+
+/// Ease-out cubic on `t` in `0.0..=1.0` (clamped).
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Register the bundled Barlow Condensed and JetBrains Mono faces with the GPUI text system.
+/// Call once at startup, right after `gpui_kit::init(cx)`.
+pub fn register_fonts(cx: &mut App) {
+    let _ = crate::fonts::register(cx);
+}
 
 // ---------------------------------------------------------------------------
 // Domain Color Mappers
@@ -243,7 +317,7 @@ pub fn kbd_cap(shortcut: impl Into<SharedString>, on_accent: bool) -> Div {
         .bg(bg_col)
         .border_1()
         .border_color(border_col)
-        .font_family("Menlo")
+        .font_family(FONT_MONO)
         .text_size(px(10.0))
         .text_color(fg_col)
         .child(shortcut.into())
@@ -415,4 +489,22 @@ pub fn section_header(title: impl Into<SharedString>) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(TEXT_SECONDARY))
         .child(title.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn ease_out_cubic_is_clamped_and_monotonic() {
+        assert_eq!(ease_out_cubic(-1.0), 0.0);
+        assert_eq!(ease_out_cubic(2.0), 1.0);
+        assert!(ease_out_cubic(0.25) < ease_out_cubic(0.5));
+        assert!(ease_out_cubic(0.5) > 0.5);
+    }
+
+    #[::core::prelude::v1::test]
+    fn logic_zero_is_copper() {
+        assert_eq!(SIG_ZERO, COPPER_DIM);
+    }
 }

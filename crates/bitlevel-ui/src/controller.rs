@@ -12,11 +12,13 @@ use bitlevel_core::{
     ProtocolKind, SchematicGraph, SchematicNodeKind, SourceKind, TestResult, Vec2,
     VerificationReport, Viewport, WaveformTrace, WireId, TINY_TAPEOUT_CELL_BUDGET,
 };
+use crate::verilog_layout::SynthLayout;
 use bitlevel_curriculum::{
     available_components_for_level, compute_campaign_summary, default_campaign_levels,
-    is_level_unlocked, level_by_id, record_level_completion, reference_component_by_id,
-    reference_library_components, reference_library_entries, sandbox_presets, CampaignSummary,
-    LevelSpec, ProgressStore, ReferenceIcEntry, SandboxPreset, SaveBundle, VerificationSpec,
+    is_level_unlocked, level_by_id, mission_for, record_level_completion,
+    reference_component_by_id, reference_library_components, reference_library_entries,
+    sandbox_presets, CampaignSummary, LevelSpec, MissionBrief, ProgressStore, ReferenceIcEntry,
+    SandboxPreset, SaveBundle, VerificationSpec,
 };
 use bitlevel_hdl::{
     emit_verilog_from_schematic, evaluate_mutants, export_tiny_tapeout_bundle, synthesize_verilog,
@@ -40,6 +42,18 @@ pub enum AppScreen {
     TechTree,
     Workbench,
     Sandbox,
+}
+
+/// Which of the three bench positions the player is working in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BenchMode {
+    /// Drag parts and wire them on the board.
+    #[default]
+    Build,
+    /// Write Verilog and watch it become hardware on the board.
+    VerilogHw,
+    /// Assembly, BitPIO and Tiny-C firmware editing.
+    Firmware,
 }
 
 /// Active primary editor tab inside the Workbench / Sandbox.
@@ -180,6 +194,18 @@ pub struct GameController {
     pub hardware_displays: HardwareDisplayState,
     /// Monotonic phase counter for subtle animated signal-flow pulses on active HIGH wires.
     pub pulse_tick: u64,
+
+    // Phase 6 · Flight Bench contract state
+    /// Active bench position (`Build` until the Verilog worktree wires the selector).
+    pub bench_mode: BenchMode,
+    /// Authored mission for the active level or sandbox, if one exists (`mission_for`).
+    pub active_mission: Option<MissionBrief>,
+    /// Hardware synthesized from the Verilog buffer in `BenchMode::VerilogHw`.
+    pub synth_layout: Option<SynthLayout>,
+    /// Last synthesis failure message (the last good layout stays on the board).
+    pub synth_error: Option<String>,
+    /// Bumped on every input change; cache key for the mission bar checks.
+    pub input_generation: u64,
 }
 
 impl GameController {
@@ -260,8 +286,14 @@ impl GameController {
             active_protocol_hint: ProtocolKind::Uart,
             hardware_displays: HardwareDisplayState::default(),
             pulse_tick: 0,
+            bench_mode: BenchMode::Build,
+            active_mission: None,
+            synth_layout: None,
+            synth_error: None,
+            input_generation: 0,
         };
 
+        controller.active_mission = mission_for(&controller.active_level_id);
         controller.load_starter_for_level();
         controller.sync_and_simulate();
         controller
@@ -322,6 +354,10 @@ impl GameController {
         self.selected_node = None;
         self.wiring_from_pin = None;
         self.hardware_displays.clear();
+        self.bench_mode = BenchMode::Build;
+        self.synth_layout = None;
+        self.synth_error = None;
+        self.active_mission = mission_for(&self.active_level_id);
 
         if let Some(level) = self.active_level().cloned() {
             self.active_tab = default_tab_for_mode(level.mode);
@@ -353,6 +389,13 @@ impl GameController {
         self.selected_node = None;
         self.wiring_from_pin = None;
         self.hardware_displays.clear();
+        self.bench_mode = BenchMode::Build;
+        self.synth_layout = None;
+        self.synth_error = None;
+        self.active_mission = self
+            .sandbox_presets
+            .get(idx)
+            .and_then(|p| mission_for(&LevelId::new(p.id.as_str())));
 
         if let Some(preset) = self.sandbox_presets.get(idx).cloned() {
             self.active_tab = default_tab_for_mode(preset.mode);
@@ -816,6 +859,7 @@ impl GameController {
         for (port_name, val) in vec.inputs {
             self.input_port_states.insert(port_name, val);
         }
+        self.input_generation = self.input_generation.wrapping_add(1);
         self.hardware_displays.truth_table_preview_row = Some(row_idx);
 
         if let Some(engine) = &mut self.sim_engine {
@@ -1089,8 +1133,14 @@ impl GameController {
             (1u64 << width) - 1
         };
         let next = (cur.wrapping_add(1)) & mask;
-        self.input_port_states
-            .insert(port_name.clone(), LogicVec::from_u64(next, width));
+        self.set_input_value(&port_name, LogicVec::from_u64(next, width));
+    }
+
+    /// Drive input port `name` to `v`, bump the input generation, re-evaluate the live netlist and
+    /// refresh the hardware peripherals. Shared by board rockers, machine hotspots and the payoff run.
+    pub fn set_input_value(&mut self, name: &str, v: LogicVec) {
+        self.input_port_states.insert(name.to_string(), v);
+        self.input_generation = self.input_generation.wrapping_add(1);
 
         if let Some(engine) = &mut self.sim_engine {
             engine.set_inputs(&self.input_port_states);
@@ -1100,6 +1150,64 @@ impl GameController {
             self.sync_and_simulate();
         }
         self.refresh_hardware_displays();
+    }
+
+    /// Current driven value of input port `name`, if the port exists.
+    pub fn input_value(&self, name: &str) -> Option<LogicVec> {
+        self.input_port_states.get(name).cloned()
+    }
+
+    /// Current simulated value of output port `name`, if a netlist is live.
+    pub fn output_value(&self, name: &str) -> Option<LogicVec> {
+        self.sim_engine.as_ref()?.get_output(name).cloned()
+    }
+
+    /// Player-facing name for a port: the mission's machine label, else the raw port name.
+    pub fn port_display_label(&self, port: &str) -> String {
+        self.active_mission
+            .as_ref()
+            .and_then(|m| m.label_for(port))
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| port.to_string())
+    }
+
+    /// Switch bench position. The contract stub only records the choice; the Verilog worktree adds
+    /// the tab switch and synthesis.
+    pub fn set_bench_mode(&mut self, mode: BenchMode) {
+        self.bench_mode = mode;
+    }
+
+    /// Every bench position with its lock reason (`None` means unlocked).
+    /// Contract stub: only `Build` is open.
+    pub fn allowed_bench_modes(&self) -> Vec<(BenchMode, Option<&'static str>)> {
+        vec![
+            (BenchMode::Build, None),
+            (
+                BenchMode::VerilogHw,
+                Some("Clear 1.01 to replay it in Verilog"),
+            ),
+            (BenchMode::Firmware, Some("Firmware opens in Tier 4")),
+        ]
+    }
+
+    /// The graph the board paints and hit-tests: synthesized hardware in `VerilogHw`, else the
+    /// player's schematic.
+    pub fn board_graph(&self) -> &SchematicGraph {
+        match (self.bench_mode, &self.synth_layout) {
+            (BenchMode::VerilogHw, Some(layout)) => &layout.graph,
+            _ => &self.schematic,
+        }
+    }
+
+    /// Whether the player may drop, wire, move or delete parts. Inputs stay clickable regardless.
+    pub fn board_is_editable(&self) -> bool {
+        self.bench_mode != BenchMode::VerilogHw
+    }
+
+    /// Run a pending debounced Verilog compile. Returns `true` when the board changed.
+    /// Contract stub: nothing is ever pending.
+    pub fn poll_debounced_compile(&mut self) -> bool {
+        false
     }
 
     /// Query the live 4-state signal value on any schematic pin (respecting active `scrub_cycle`).
@@ -1928,6 +2036,7 @@ impl GameController {
             }
         }
         self.input_port_states = next;
+        self.input_generation = self.input_generation.wrapping_add(1);
     }
 
     /// Look up any [`LevelSpec`] in the catalog by ID.

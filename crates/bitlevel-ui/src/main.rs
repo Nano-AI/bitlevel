@@ -5,17 +5,24 @@ pub mod asic_floorplan;
 pub mod campaign_map;
 pub mod coachmarks;
 pub mod code_editor;
+pub mod contraptions;
 pub mod controller;
 pub mod external_editor;
+pub mod fonts;
 pub mod gate_shapes;
 pub mod hardware_displays;
 pub mod inspector_panel;
 pub mod lesson_panel;
+pub mod materials;
+pub mod mission_bar;
+pub mod parts_bay;
+pub mod payoff;
 pub mod schematic_canvas;
 pub mod syntax;
 pub mod tech_tree;
 pub mod theme;
 pub mod truth_table_strip;
+pub mod verilog_layout;
 pub mod vim_editor;
 pub mod waveform_view;
 
@@ -29,6 +36,7 @@ fn main() -> anyhow::Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            theme::register_fonts(cx);
             gpui_kit::component::theme::Theme::change(
                 gpui_kit::component::theme::ThemeMode::Dark,
                 None,

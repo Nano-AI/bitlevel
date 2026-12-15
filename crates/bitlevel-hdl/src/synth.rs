@@ -9,8 +9,8 @@ use crate::ast::*;
 use crate::lint::lint_module;
 use crate::parser::parse_verilog;
 use bitlevel_core::{
-    CellKind, CellMetrics, Diagnostic, LogicBit, LogicVec, NetId, Netlist, NetlistHash, PortDef,
-    PortDir, SourceKind,
+    CellId, CellKind, CellMetrics, Diagnostic, LogicBit, LogicVec, NetId, Netlist, NetlistHash,
+    PortDef, PortDir, SourceKind, Span,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -41,6 +41,9 @@ pub struct SynthesisResult {
     pub metrics: Option<CellMetrics>,
     pub hash: Option<NetlistHash>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Source span that produced each cell (flattened submodule cells map to their instantiation).
+    /// Empty until synthesis records spans where cells are created.
+    pub cell_spans: BTreeMap<CellId, Span>,
 }
 
 /// Parse, lint, and synthesize a Verilog source string targeting `module_name` (or the last
@@ -75,6 +78,7 @@ pub fn synthesize_verilog_with_options(
             metrics: None,
             hash: None,
             diagnostics,
+            cell_spans: BTreeMap::new(),
         };
     }
 
@@ -119,6 +123,7 @@ pub fn synthesize_verilog_with_options(
             metrics: None,
             hash: None,
             diagnostics,
+            cell_spans: BTreeMap::new(),
         };
     };
 
@@ -142,6 +147,7 @@ pub fn synthesize_verilog_with_options(
             metrics: None,
             hash: None,
             diagnostics,
+            cell_spans: BTreeMap::new(),
         }
     } else {
         let metrics = CellMetrics::estimate_from_netlist(&ctx.netlist);
@@ -151,6 +157,7 @@ pub fn synthesize_verilog_with_options(
             metrics: Some(metrics),
             hash: Some(hash),
             diagnostics,
+            cell_spans: BTreeMap::new(),
         }
     }
 }

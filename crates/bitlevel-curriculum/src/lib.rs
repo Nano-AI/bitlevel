@@ -3,6 +3,7 @@
 
 pub mod catalog;
 pub mod fast_track;
+pub mod missions;
 pub mod model;
 pub mod progress;
 pub mod reference_lib;
@@ -20,6 +21,9 @@ pub use catalog::{
 pub use fast_track::{
     apply_fast_track_pass, next_tier_gate_levels, placement_trial_for_tier, sandbox_presets,
     unlocked_reference_ics, FastTrackOutcome, SandboxPreset,
+};
+pub use missions::{
+    mission_for, ContraptionKind, LampColor, MissionBrief, PayoffStep, PortLabel, PortRole,
 };
 pub use model::{
     CpuProgramExpectation, CurriculumError, LevelSpec, MedalThresholds, ProtocolTestSpec,

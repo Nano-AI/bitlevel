@@ -12,14 +12,14 @@
 //! - Single-snapshot drag undo (`begin_drag_snapshot` + `move_node_live`), `Shift+drag` box
 //!   selection + multi-node move & delete, focus tracking, and `on_mouse_up_out` safety.
 
-use crate::app::{BitLevelApp, DockDragState};
+use crate::app::BitLevelApp;
 use crate::controller::default_geometry_for_kind;
 use crate::gate_shapes::{
     self, HardwareNodeStyle, VectorPinStub,
 };
 use crate::theme;
 use bitlevel_core::{
-    CellKind, ComponentRef, LogicBit, LogicVec, NodeId, PinId, PortDir, SchematicGraph,
+    CellKind, LogicBit, LogicVec, NodeId, PinId, PortDir, SchematicGraph,
     SchematicNode, SchematicNodeKind, Vec2, Viewport, Wire, WireId,
 };
 use gpui_kit::component::StyledExt as _;
@@ -72,19 +72,19 @@ enum DragMode {
     },
 }
 
-struct SchematicUiState {
+pub(crate) struct SchematicUiState {
     drag_mode: DragMode,
     mouse_screen: Option<Point<Pixels>>,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
-    dock_bounds: Rc<Cell<Bounds<Pixels>>>,
-    canvas_focus: FocusHandle,
+    pub(crate) dock_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) canvas_focus: FocusHandle,
     hovered_pin: Option<PinId>,
     hovered_node: Option<NodeId>,
     hovered_wire: Option<WireId>,
     selected_nodes: BTreeSet<NodeId>,
     selected_wire: Option<WireId>,
     space_held: bool,
-    show_ic_popover: bool,
+    pub(crate) show_ic_popover: bool,
     placement_seq: u32,
     sim_task_gen: u64,
 }
@@ -114,6 +114,17 @@ impl SchematicUiState {
             sim_task_gen: 0,
         }
     }
+}
+
+/// Shared per-window canvas state. The parts bay reads it for the dock bounds, the canvas focus
+/// handle and the IC popover flag; both call this from `BitLevelApp::render` so the key matches.
+pub(crate) fn ui_state(
+    window: &mut Window,
+    cx: &mut Context<BitLevelApp>,
+) -> Entity<SchematicUiState> {
+    window.use_keyed_state("bitlevel-schematic-ui-v2", cx, |_, cx| {
+        SchematicUiState::new(cx.focus_handle())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -674,7 +685,7 @@ struct CanvasPaintSnapshot {
 
 fn build_paint_snapshot(app: &BitLevelApp, ui: &SchematicUiState) -> CanvasPaintSnapshot {
     let ctrl = &app.controller;
-    let graph = &ctrl.schematic;
+    let graph = ctrl.board_graph();
 
     let wires = graph
         .wires
@@ -1251,7 +1262,7 @@ pub(crate) fn describe_hover_target(
     hovered_wire: Option<WireId>,
 ) -> Option<HoverReadout> {
     if let Some(pin_id) = hovered_pin {
-        let node = ctrl.schematic.node(pin_id.node)?;
+        let node = ctrl.board_graph().node(pin_id.node)?;
         let pin = node.pins.get(pin_id.index as usize)?;
         let val = ctrl.live_pin_value(pin_id);
         let (accent_hex, _, _) = signal_hex_for_vec(val.as_ref(), pin.width);
@@ -1278,13 +1289,13 @@ pub(crate) fn describe_hover_target(
     }
 
     if let Some(wire_id) = hovered_wire {
-        let wire = ctrl.schematic.wires.iter().find(|w| w.id == wire_id)?;
+        let wire = ctrl.board_graph().wires.iter().find(|w| w.id == wire_id)?;
         let val = ctrl
             .live_pin_value(wire.from)
             .or_else(|| ctrl.live_pin_value(wire.to));
         let (accent_hex, _, _) = signal_hex_for_vec(val.as_ref(), wire.width);
         let src_name = ctrl
-            .schematic
+            .board_graph()
             .node(wire.from.node)
             .and_then(|n| {
                 n.pins
@@ -1304,7 +1315,7 @@ pub(crate) fn describe_hover_target(
     }
 
     let node_id = hovered_node?;
-    let node = ctrl.schematic.node(node_id)?;
+    let node = ctrl.board_graph().node(node_id)?;
     let (kind_tag, title, width_bits, val, action_hint) = match &node.kind {
         SchematicNodeKind::InputPort { name, width } => (
             "INPUT",
@@ -1598,7 +1609,7 @@ fn render_floating_controls(
             move |app, _, _, cx| {
                 let bounds = ui_fit.read(cx).canvas_bounds.get();
                 app.controller.viewport =
-                    compute_fit_viewport(&app.controller.schematic, bounds.size);
+                    compute_fit_viewport(app.controller.board_graph(), bounds.size);
                 cx.notify();
             },
         )))
@@ -1615,325 +1626,9 @@ fn render_floating_controls(
         .child(run_btn)
 }
 
-// ---------------------------------------------------------------------------
-// Progressive Floating Vector Component Dock (Drag-and-Drop + Quick-Click)
-// ---------------------------------------------------------------------------
-
-fn render_floating_dock(
-    app: &mut BitLevelApp,
-    ui_state: Entity<SchematicUiState>,
-    cx: &mut Context<BitLevelApp>,
-) -> impl IntoElement {
-    let dock_kinds = app.controller.unlocked_dock_kinds();
-    let horizontal = dock_kinds.len() <= 4;
-    let show_ic_trigger = app.controller.is_code_unlocked();
-    let ic_open = ui_state.read(cx).show_ic_popover;
-    let dock_bounds_cell = ui_state.read(cx).dock_bounds.clone();
-    let canvas_focus = ui_state.read(cx).canvas_focus.clone();
-
-    let mut tiles = if horizontal {
-        div()
-            .id("floating-dock-horiz")
-            .h_flex()
-            .items_center()
-            .gap_1p5()
-    } else {
-        div()
-            .id("floating-dock-scroll")
-            .v_flex()
-            .items_center()
-            .gap_1()
-            .max_h(px(440.0))
-            .overflow_y_scroll()
-    };
-
-    for (idx, kind) in dock_kinds.into_iter().enumerate() {
-        let label = gate_shapes::dock_tile_label(&kind);
-        let tile_id: SharedString = format!("dock-tile-{idx}-{label}").into();
-        let kind_drag = kind.clone();
-        let label_drag: SharedString = label.clone().into();
-        let focus_clone = canvas_focus.clone();
-        let is_active_drag = app
-            .dock_drag
-            .as_ref()
-            .is_some_and(|d| d.kind == kind && d.is_dragging);
-
-        tiles = tiles.child(
-            div()
-                .id(tile_id)
-                .v_flex()
-                .items_center()
-                .justify_center()
-                .gap(px(2.0))
-                .w(px(56.0))
-                .h(px(48.0))
-                .flex_shrink_0()
-                .rounded_sm()
-                .cursor(CursorStyle::Arrow)
-                .bg(if is_active_drag {
-                    rgb(theme::BG_ACTIVE)
-                } else {
-                    rgb(theme::BG_SURFACE)
-                })
-                .border_1()
-                .border_color(if is_active_drag {
-                    rgb(theme::ACCENT_AMBER)
-                } else {
-                    rgb(theme::BORDER_SUBTLE)
-                })
-                .hover(|s| {
-                    s.bg(rgb(theme::BG_HOVER))
-                        .border_color(rgb(theme::ACCENT_AMBER))
-                })
-                .active(|s| s.bg(rgb(theme::BG_ACTIVE)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&focus_clone, cx);
-                        app.dock_drag = Some(DockDragState {
-                            kind: kind_drag.clone(),
-                            label: label_drag.clone(),
-                            screen_pos: ev.position,
-                            start_pos: ev.position,
-                            is_dragging: false,
-                        });
-                        cx.notify();
-                    }),
-                )
-                .child(gate_shapes::dock_gate_icon(
-                    &kind,
-                    size(px(40.0), px(24.0)),
-                ))
-                .child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SECONDARY))
-                        .whitespace_nowrap()
-                        .child(label),
-                ),
-        );
-    }
-
-    if show_ic_trigger {
-        let ui_ic = ui_state.clone();
-        tiles = tiles.child(
-            div()
-                .id("dock-ics-toggle")
-                .v_flex()
-                .items_center()
-                .justify_center()
-                .w(px(56.0))
-                .h(px(30.0))
-                .flex_shrink_0()
-                .rounded_sm()
-                .cursor(CursorStyle::Arrow)
-                .bg(if ic_open {
-                    rgb(theme::BG_ACTIVE)
-                } else {
-                    rgb(theme::BG_RECESSED)
-                })
-                .border_1()
-                .border_color(if ic_open {
-                    rgb(theme::ACCENT_AMBER)
-                } else {
-                    rgb(theme::BORDER_SUBTLE)
-                })
-                .hover(|s| {
-                    s.bg(rgb(theme::BG_HOVER))
-                        .border_color(rgb(theme::BORDER_RIM))
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |_app, _, _, cx| {
-                    ui_ic.update(cx, |s, _| s.show_ic_popover = !s.show_ic_popover);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .font_family("Menlo")
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if ic_open {
-                            rgb(theme::ACCENT_AMBER)
-                        } else {
-                            rgb(theme::PIN_GOLD)
-                        })
-                        .child("ICs ▸"),
-                ),
-        );
-    }
-
-    // Track dock screen bounds so dropping a dragged tile back onto the dock cancels cleanly
-    let bounds_tracker = canvas(
-        move |bounds, _, _| {
-            dock_bounds_cell.set(bounds);
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .inset_0();
-
-    theme::floating_tray()
-        .relative()
-        .p_1p5()
-        .child(bounds_tracker)
-        .child(tiles)
-}
-
-fn render_custom_ic_popover(
-    app: &mut BitLevelApp,
-    ui_state: Entity<SchematicUiState>,
-    cx: &mut Context<BitLevelApp>,
-) -> Option<impl IntoElement> {
-    if !ui_state.read(cx).show_ic_popover || !app.controller.is_code_unlocked() {
-        return None;
-    }
-
-    let mut custom_ics: Vec<(ComponentRef, String)> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    for versions in app.controller.save_bundle.user_components.versions.values() {
-        for def in versions {
-            if seen.insert(def.component_ref.display_tag()) {
-                custom_ics.push((def.component_ref.clone(), def.display_name.clone()));
-            }
-        }
-    }
-    for def in app.controller.available_components() {
-        if seen.insert(def.component_ref.display_tag()) {
-            custom_ics.push((def.component_ref.clone(), def.display_name.clone()));
-        }
-    }
-    for entry in &app.controller.reference_library {
-        if seen.insert(entry.component.component_ref.display_tag()) {
-            custom_ics.push((
-                entry.component.component_ref.clone(),
-                entry.component.display_name.clone(),
-            ));
-        }
-    }
-
-    let canvas_focus = ui_state.read(cx).canvas_focus.clone();
-    let ui_close = ui_state.clone();
-
-    let mut list = div()
-        .id("dock-ic-popover-list")
-        .v_flex()
-        .gap_1()
-        .max_h(px(300.0))
-        .overflow_y_scroll();
-
-    for (idx, (comp_ref, display_name)) in custom_ics.into_iter().enumerate() {
-        let kind = SchematicNodeKind::CustomComponent(comp_ref.clone());
-        let tag = comp_ref.id.0.clone();
-        let row_id: SharedString = format!("ic-pop-{idx}-{tag}").into();
-        let label_drag: SharedString = tag.clone().into();
-        let focus_clone = canvas_focus.clone();
-        let ui_hide = ui_state.clone();
-
-        list = list.child(
-            div()
-                .id(row_id)
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .cursor(CursorStyle::Arrow)
-                .bg(rgb(theme::BG_SURFACE))
-                .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .hover(|s| {
-                    s.bg(rgb(theme::BG_HOVER))
-                        .border_color(rgb(theme::ACCENT_AMBER))
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&focus_clone, cx);
-                        ui_hide.update(cx, |s, _| s.show_ic_popover = false);
-                        app.dock_drag = Some(DockDragState {
-                            kind: kind.clone(),
-                            label: label_drag.clone(),
-                            screen_pos: ev.position,
-                            start_pos: ev.position,
-                            is_dragging: false,
-                        });
-                        cx.notify();
-                    }),
-                )
-                .child(gate_shapes::dock_gate_icon(
-                    &SchematicNodeKind::CustomComponent(comp_ref),
-                    size(px(28.0), px(18.0)),
-                ))
-                .child(
-                    div()
-                        .v_flex()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .font_family("Menlo")
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::PIN_GOLD))
-                                .child(tag),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(9.5))
-                                .text_color(rgb(theme::TEXT_MUTED))
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(display_name),
-                        ),
-                ),
-        );
-    }
-
-    Some(
-        theme::floating_tray()
-            .absolute()
-            .left(px(86.0))
-            .bottom(px(14.0))
-            .w(px(210.0))
-            .v_flex()
-            .gap_1p5()
-            .p_2()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child("IC LIBRARY · DRAG TO BOARD"),
-                    )
-                    .child(
-                        theme::icon_toggle_btn("ic-pop-close", "×", false)
-                            .h(px(20.0))
-                            .min_w(px(20.0))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                ui_close.update(cx, |s, _| s.show_ic_popover = false);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(list),
-    )
-}
-
 fn render_wiring_chip(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Option<impl IntoElement> {
     let src_pin = app.controller.wiring_from_pin?;
-    let node = app.controller.schematic.node(src_pin.node)?;
+    let node = app.controller.board_graph().node(src_pin.node)?;
     let pin_name = node
         .pins
         .get(src_pin.index as usize)
@@ -1988,16 +1683,14 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
-    let ui_state = window.use_keyed_state("bitlevel-schematic-ui-v2", cx, |_, cx| {
-        SchematicUiState::new(cx.focus_handle())
-    });
+    let ui_state = ui_state(window, cx);
 
     // Keep multi-selection pruned if nodes were deleted/reset by undo or level switch
     {
         let valid_ids: BTreeSet<NodeId> =
-            app.controller.schematic.nodes.iter().map(|n| n.id).collect();
+            app.controller.board_graph().nodes.iter().map(|n| n.id).collect();
         let valid_wires: BTreeSet<WireId> =
-            app.controller.schematic.wires.iter().map(|w| w.id).collect();
+            app.controller.board_graph().wires.iter().map(|w| w.id).collect();
         ui_state.update(cx, |s, _| {
             s.selected_nodes.retain(|id| valid_ids.contains(id));
             if let Some(wid) = s.selected_wire
@@ -2105,13 +1798,17 @@ pub fn render(
                 }
 
                 // 1. Pin hit has top priority (supports BOTH drag-to-wire AND click-to-wire!)
+                //    Structure is read-only when the board follows Verilog (`board_is_editable`).
+                let editable = app.controller.board_is_editable();
                 if let Some(pin_id) = hit_test_pin(
-                    &app.controller.schematic,
+                    app.controller.board_graph(),
                     ev.position,
                     vp,
                     bounds.origin,
                     PIN_HIT_RADIUS_PX,
-                ) {
+                )
+                .filter(|_| editable)
+                {
                     if let Some(src_pin) = app.controller.wiring_from_pin {
                         if src_pin == pin_id {
                             app.controller.wiring_from_pin = None;
@@ -2158,7 +1855,7 @@ pub fn render(
 
                 // 3. Node hit: select (or Shift-toggle) & prepare single-snapshot drag
                 let world_pt = screen_to_world(ev.position, vp, bounds.origin);
-                if let Some(node_id) = hit_test_node(&app.controller.schematic, world_pt) {
+                if let Some(node_id) = hit_test_node(app.controller.board_graph(), world_pt) {
                     let shift = ev.modifiers.shift;
                     let dragged_ids: Vec<NodeId> = ui_down.update(cx, |s, _| {
                         s.selected_wire = None;
@@ -2181,7 +1878,7 @@ pub fn render(
                     let nodes_with_offsets: Vec<(NodeId, Vec2)> = dragged_ids
                         .into_iter()
                         .filter_map(|id| {
-                            app.controller.schematic.node(id).map(|n| {
+                            app.controller.board_graph().node(id).map(|n| {
                                 (
                                     id,
                                     Vec2::new(
@@ -2208,14 +1905,14 @@ pub fn render(
 
                 // 4. Wire hit: select wire, or double-click wire to delete immediately!
                 if let Some(wire_id) = hit_test_wire(
-                    &app.controller.schematic,
+                    app.controller.board_graph(),
                     ev.position,
                     vp,
                     bounds.origin,
                     WIRE_HIT_THRESHOLD_PX,
                 ) {
                     app.controller.selected_node = None;
-                    if ev.click_count >= 2 {
+                    if ev.click_count >= 2 && editable {
                         app.controller.delete_wire(wire_id);
                         ui_down.update(cx, |s, _| {
                             s.selected_nodes.clear();
@@ -2290,12 +1987,15 @@ pub fn render(
                     cx.notify();
                     return;
                 }
+                if !app.controller.board_is_editable() {
+                    return;
+                }
 
                 let bounds = ui_right.read(cx).canvas_bounds.get();
                 let vp = app.controller.viewport;
 
                 if let Some(wire_id) = hit_test_wire(
-                    &app.controller.schematic,
+                    app.controller.board_graph(),
                     ev.position,
                     vp,
                     bounds.origin,
@@ -2311,10 +2011,10 @@ pub fn render(
                 }
 
                 let world_pt = screen_to_world(ev.position, vp, bounds.origin);
-                if let Some(node_id) = hit_test_node(&app.controller.schematic, world_pt) {
+                if let Some(node_id) = hit_test_node(app.controller.board_graph(), world_pt) {
                     let deletable = app
                         .controller
-                        .schematic
+                        .board_graph()
                         .node(node_id)
                         .is_some_and(|n| is_node_deletable(&n.kind));
                     if deletable {
@@ -2335,7 +2035,7 @@ pub fn render(
             let drag = ui_move.read(cx).drag_mode.clone();
 
             let hovered_pin = hit_test_pin(
-                &app.controller.schematic,
+                app.controller.board_graph(),
                 ev.position,
                 vp,
                 bounds.origin,
@@ -2345,13 +2045,13 @@ pub fn render(
             let hovered_node = if hovered_pin.is_some() {
                 None
             } else {
-                hit_test_node(&app.controller.schematic, world_pt)
+                hit_test_node(app.controller.board_graph(), world_pt)
             };
             let hovered_wire = if hovered_pin.is_some() || hovered_node.is_some() {
                 None
             } else {
                 hit_test_wire(
-                    &app.controller.schematic,
+                    app.controller.board_graph(),
                     ev.position,
                     vp,
                     bounds.origin,
@@ -2360,6 +2060,7 @@ pub fn render(
             };
 
             let mut needs_redraw = app.controller.wiring_from_pin.is_some();
+            let editable = app.controller.board_is_editable();
 
             match drag {
                 DragMode::DraggingNodes {
@@ -2372,7 +2073,7 @@ pub fn render(
                         let dist = ((ev.position.x.as_f32() - start_screen.x.as_f32()).powi(2)
                             + (ev.position.y.as_f32() - start_screen.y.as_f32()).powi(2))
                         .sqrt();
-                        if moved || dist > DRAG_THRESHOLD_PX {
+                        if editable && (moved || dist > DRAG_THRESHOLD_PX) {
                             if !moved {
                                 // Capture ONE single undo snapshot for the entire drag gesture!
                                 app.controller.begin_drag_snapshot();
@@ -2443,7 +2144,7 @@ pub fn render(
                 DragMode::BoxSelecting { start_world, .. } => {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         let selected =
-                            nodes_in_world_rect(&app.controller.schematic, start_world, world_pt);
+                            nodes_in_world_rect(app.controller.board_graph(), start_world, world_pt);
                         app.controller.selected_node = selected.iter().next().copied();
                         ui_move.update(cx, |s, _| {
                             s.selected_nodes = selected;
@@ -2488,12 +2189,13 @@ pub fn render(
                     DragMode::Wiring { from, dragged, .. } => {
                         if dragged {
                             if let Some(target) = hit_test_pin(
-                                &app.controller.schematic,
+                                app.controller.board_graph(),
                                 ev.position,
                                 app.controller.viewport,
                                 bounds.origin,
                                 PIN_HIT_RADIUS_PX,
                             ) && target != from
+                                && app.controller.board_is_editable()
                             {
                                 app.controller.connect_pins(from, target);
                             }
@@ -2508,7 +2210,7 @@ pub fn render(
                         moved: false,
                         ..
                     } => {
-                        let is_input = app.controller.schematic.node(primary_node).is_some_and(|n| {
+                        let is_input = app.controller.board_graph().node(primary_node).is_some_and(|n| {
                             matches!(
                                 n.kind,
                                 SchematicNodeKind::InputPort { .. }
@@ -2601,7 +2303,7 @@ pub fn render(
                         cx.notify();
                     }
                 }
-                "backspace" | "delete" => {
+                "backspace" | "delete" if app.controller.board_is_editable() => {
                     let (sel_nodes, sel_wire) = ui_key_down.update(cx, |s, _| {
                         let nodes: Vec<NodeId> = s.selected_nodes.iter().copied().collect();
                         let wire = s.selected_wire.take();
@@ -2689,6 +2391,10 @@ pub fn render(
                 let Some(drag) = app.dock_drag.take() else {
                     return;
                 };
+                if !app.controller.board_is_editable() {
+                    cx.notify();
+                    return;
+                }
                 let (canvas_bounds, dock_bounds, seq) = ui_dock_up.update(cx, |s, _| {
                     let seq = s.placement_seq;
                     s.placement_seq = s.placement_seq.wrapping_add(1);
@@ -2732,14 +2438,6 @@ pub fn render(
             }),
         )
         .child(interactive_canvas)
-        .child(
-            div()
-                .absolute()
-                .left(px(12.0))
-                .bottom(px(14.0))
-                .child(render_floating_dock(app, ui_state.clone(), cx)),
-        )
-        .children(render_custom_ic_popover(app, ui_state.clone(), cx))
         .child(render_floating_controls(app, ui_state, cx))
         .children(render_wiring_chip(app, cx))
         .when(hover_readout.is_some(), |root| {
@@ -2943,7 +2641,7 @@ mod tests {
         ctrl.select_level(bitlevel_core::LevelId::new("1.02"));
 
         let in_node = ctrl
-            .schematic
+            .board_graph()
             .nodes
             .iter()
             .find(|n| matches!(n.kind, SchematicNodeKind::InputPort { .. }))

@@ -7,17 +7,21 @@ use crate::asic_floorplan;
 use crate::campaign_map;
 use crate::coachmarks;
 use crate::code_editor;
+use crate::contraptions;
 use crate::controller::{AppScreen, EditorTab, GameController};
 use crate::external_editor::ExternalEditorBridge;
 use crate::hardware_displays;
 use crate::inspector_panel;
+use crate::mission_bar;
+use crate::parts_bay::{self, PartCategory};
+use crate::payoff;
 use crate::schematic_canvas;
 use crate::tech_tree;
 use crate::theme;
 use crate::truth_table_strip;
 use crate::vim_editor::VimState;
 use crate::waveform_view;
-use bitlevel_core::{LevelId, LevelMode, Medal, SchematicNodeKind, TierId, VerificationReport};
+use bitlevel_core::{LevelId, LevelMode, SchematicNodeKind, TierId};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::StyledExt as _;
@@ -200,6 +204,15 @@ pub struct BitLevelApp {
     pub coachmark_dismissed: bool,
     pub show_victory_stamp: bool,
 
+    // Phase 6 Flight Bench shell state
+    pub parts_bay_open: bool,
+    pub parts_category: PartCategory,
+    pub machine_bay_open: bool,
+    pub brief_open: bool,
+    pub payoff: Option<payoff::PayoffRun>,
+    /// Mission-bar checks cache: `(netlist hash, input generation, passing, total)`.
+    pub checks_cache: Option<(u128, u64, usize, usize)>,
+
     // Legacy dock toggles kept defaulted to `false` for clean Phase 5B compatibility
     pub show_lesson_drawer: bool,
     pub show_waveform_dock: bool,
@@ -270,6 +283,9 @@ impl BitLevelApp {
                             if poll_ext {
                                 app.poll_external_editor(window, cx);
                             }
+                            if app.controller.poll_debounced_compile() {
+                                cx.notify();
+                            }
                             if app.controller.screen != AppScreen::TechTree
                                 && app.active_popout.is_none()
                                 && app.controller.has_active_signals()
@@ -306,6 +322,12 @@ impl BitLevelApp {
             pulse_phase: 0.0,
             coachmark_dismissed: false,
             show_victory_stamp: false,
+            parts_bay_open: true,
+            parts_category: PartCategory::default(),
+            machine_bay_open: true,
+            brief_open: false,
+            payoff: None,
+            checks_cache: None,
             show_lesson_drawer: false,
             show_waveform_dock: false,
             show_inspector_dock: false,
@@ -563,16 +585,11 @@ impl BitLevelApp {
     }
 
     /// Pull code edits, execute full verification on the active level, and surface Victory Stamp or status.
-    pub fn run_verify(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn run_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pull_active_editor_into_controller(cx);
         let report = self.controller.verify_current_level();
-        if report.passed {
-            self.show_victory_stamp = true;
-            self.coachmark_dismissed = true;
-            self.status_banner = None;
-            cx.notify();
-        } else {
-            self.show_victory_stamp = false;
+        payoff::on_verify_result(self, &report, window, cx);
+        if !report.passed {
             self.set_status(
                 format!(
                     "Failed ({}/{} passed) — click a red column in the Truth Table to inspect.",
@@ -655,6 +672,9 @@ impl BitLevelApp {
         let mods = &ev.keystroke.modifiers;
 
         if key == "escape" {
+            if payoff::handle_escape(self, cx) {
+                return;
+            }
             if self.dock_drag.is_some() {
                 self.dock_drag = None;
                 cx.notify();
@@ -662,11 +682,6 @@ impl BitLevelApp {
             }
             if self.controller.wiring_from_pin.is_some() {
                 self.controller.wiring_from_pin = None;
-                cx.notify();
-                return;
-            }
-            if self.show_victory_stamp {
-                self.show_victory_stamp = false;
                 cx.notify();
                 return;
             }
@@ -704,6 +719,7 @@ impl BitLevelApp {
 
         if (key == "backspace" || key == "delete")
             && self.active_popout.is_none()
+            && self.controller.board_is_editable()
             && self.controller.selected_node.is_some()
         {
             self.controller.delete_selected();
@@ -727,336 +743,6 @@ impl BitLevelApp {
             }
             cx.notify();
         }
-    }
-
-    /// Minimal single-row 38px Unified Top HUD Bar with progressive disclosure.
-    fn render_top_hud(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let map_open = self.active_popout == Some(PopoutPanel::Map);
-        let guide_open = self.active_popout == Some(PopoutPanel::Guide);
-        let wave_open = self.active_popout == Some(PopoutPanel::Waveform);
-        let die_open = self.active_popout == Some(PopoutPanel::AsicDie);
-        let insp_open = self.active_popout == Some(PopoutPanel::Inspector);
-        let code_open = self.code_layout != CodeSplitMode::Hidden;
-
-        let code_unlocked = self.controller.is_code_unlocked();
-        let show_wave_btn = self.controller.is_waveform_unlocked() || wave_open;
-        let show_die_btn = self.controller.is_asic_unlocked() || die_open;
-        let show_insp_btn = self.controller.is_inspector_unlocked() || insp_open;
-
-        let (tier_accent, level_title, micro_objective) = match self.controller.active_level() {
-            Some(l) if self.controller.screen != AppScreen::Sandbox => (
-                theme::tier_color(l.tier),
-                format!("{} · {}", l.id, l.title),
-                concise_objective(&l.summary, &l.subtitle),
-            ),
-            _ => {
-                let title = self
-                    .controller
-                    .active_sandbox_idx
-                    .and_then(|i| self.controller.sandbox_presets.get(i))
-                    .map(|p| p.title.clone())
-                    .unwrap_or_else(|| "Sandbox".into());
-                (
-                    rgb(theme::ACCENT_AMBER),
-                    title,
-                    "Free hardware & RTL bench".into(),
-                )
-            }
-        };
-
-        let has_prev = self.prev_level_id().is_some();
-        let has_next = self.next_level_id().is_some();
-
-        div()
-            .h_flex()
-            .justify_between()
-            .items_center()
-            .h(px(38.0))
-            .px_3()
-            .gap_3()
-            .bg(rgb(theme::BG_CHROME))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            // Left: Map pill + Prev/Next arrows + Clean Level Title
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .flex_shrink_0()
-                    .child(
-                        theme::top_bar_btn("hud-map-btn", "⬡ Map", map_open).on_click(
-                            cx.listener(|app, _, _, cx| {
-                                app.toggle_popout(PopoutPanel::Map, cx);
-                            }),
-                        ),
-                    )
-                    .child(div().w(px(1.0)).h_4().bg(rgb(theme::BORDER_SUBTLE)))
-                    .child(
-                        theme::icon_toggle_btn("hud-prev-lvl", "←", false)
-                            .opacity(if has_prev { 1.0 } else { 0.32 })
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.navigate_prev_level(window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .px_1p5()
-                            .child(
-                                div()
-                                    .size(px(7.0))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(tier_accent),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(level_title),
-                            ),
-                    )
-                    .child(
-                        theme::icon_toggle_btn("hud-next-lvl", "→", false)
-                            .opacity(if has_next { 1.0 } else { 0.32 })
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.navigate_next_level(window, cx);
-                            })),
-                    ),
-            )
-            // Center: Subtle single-line objective micro-hint (zero badge soup)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_flex()
-                    .justify_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(micro_objective),
-                    ),
-            )
-            // Right: Progressively Disclosed Pop-Out Toggles + Single Signal Amber Verify CTA
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .child(
-                        theme::icon_toggle_btn("hud-guide-btn", "?", guide_open).on_click(
-                            cx.listener(|app, _, _, cx| {
-                                app.toggle_popout(PopoutPanel::Guide, cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        theme::top_bar_btn(
-                            "hud-code-btn",
-                            if code_unlocked || code_open {
-                                "Code"
-                            } else {
-                                "</>"
-                            },
-                            code_open,
-                        )
-                        .opacity(if code_unlocked || code_open {
-                            1.0
-                        } else {
-                            0.55
-                        })
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.toggle_code_split(cx);
-                        })),
-                    )
-                    .when(show_wave_btn, |bar| {
-                        bar.child(
-                            theme::top_bar_btn("hud-wave-btn", "Wave", wave_open).on_click(
-                                cx.listener(|app, _, _, cx| {
-                                    app.toggle_popout(PopoutPanel::Waveform, cx);
-                                }),
-                            ),
-                        )
-                    })
-                    .when(show_die_btn, |bar| {
-                        bar.child(
-                            theme::top_bar_btn("hud-die-btn", "Die", die_open).on_click(
-                                cx.listener(|app, _, _, cx| {
-                                    app.toggle_popout(PopoutPanel::AsicDie, cx);
-                                }),
-                            ),
-                        )
-                    })
-                    .when(show_insp_btn, |bar| {
-                        bar.child(
-                            theme::top_bar_btn("hud-insp-btn", "Inspect", insp_open).on_click(
-                                cx.listener(|app, _, _, cx| {
-                                    app.toggle_popout(PopoutPanel::Inspector, cx);
-                                }),
-                            ),
-                        )
-                    })
-                    .child(div().w(px(1.0)).h_4().mx_0p5().bg(rgb(theme::BORDER_SUBTLE)))
-                    .child(
-                        theme::action_btn("hud-verify-btn", "Verify", Some(theme::ACCENT_AMBER))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.run_verify(window, cx);
-                            })),
-                    ),
-            )
-    }
-
-    /// Celebratory floating hardware stamp overlay shown when `verify_current_level()` passes.
-    fn render_victory_stamp(
-        &self,
-        report: &VerificationReport,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let has_next = self.next_level_id().is_some();
-        let xp = self
-            .controller
-            .active_level()
-            .map(|l| l.xp_reward)
-            .unwrap_or(0);
-        let m = &report.metrics;
-
-        div()
-            .id("victory-stamp-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x0B0C0E78))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|app, _, _, cx| {
-                    app.show_victory_stamp = false;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id("victory-stamp-card")
-                    .v_flex()
-                    .w(px(360.0))
-                    .p_5()
-                    .gap_4()
-                    .rounded_lg()
-                    .bg(rgb(theme::BG_CHROME))
-                    .border_2()
-                    .border_color(rgb(theme::SIG_HIGH))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .size(px(10.0))
-                                            .rounded_full()
-                                            .bg(rgb(theme::SIG_HIGH)),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family("Menlo")
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(theme::SIG_HIGH))
-                                            .child("CIRCUIT VERIFIED"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::ACCENT_AMBER))
-                                    .child(format!("+{xp} XP")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .children(report.earned_medals.iter().map(|medal| {
-                                theme::badge(medal_stamp_label(*medal), theme::medal_color(*medal))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .justify_between()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(theme::BG_RECESSED))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_SUBTLE))
-                            .font_family("Menlo")
-                            .text_xs()
-                            .child(stat_cell("GATES", format!("{}", m.gate_count)))
-                            .child(stat_cell(
-                                "DELAY",
-                                format!("{}ps", m.propagation_delay.saturating_mul(18)),
-                            ))
-                            .child(stat_cell(
-                                "CHECKS",
-                                format!("{}/{}", report.passed_tests, report.total_tests),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                theme::top_bar_btn("victory-keep-tweaking", "Keep Tweaking", false)
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        app.show_victory_stamp = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(has_next, |row| {
-                                row.child(
-                                    theme::action_btn(
-                                        "victory-next-level",
-                                        "Next Level →",
-                                        Some(theme::ACCENT_AMBER),
-                                    )
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .on_click(cx.listener(|app, _, window, cx| {
-                                        app.show_victory_stamp = false;
-                                        app.navigate_next_level(window, cx);
-                                    })),
-                                )
-                            }),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn render_workbench(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1122,7 +808,19 @@ impl BitLevelApp {
                 .into_any_element(),
         };
 
-        let truth_strip = if self.code_layout != CodeSplitMode::Full {
+        let mission_bar = mission_bar::render(self, window, cx);
+        let mode_selector = mission_bar::render_mode_selector(self, window, cx);
+        let parts_bay = if self.parts_bay_open {
+            Some(parts_bay::render(self, window, cx))
+        } else {
+            None
+        };
+        let machine_bay = if self.machine_bay_open {
+            contraptions::render_bay(self, window, cx)
+        } else {
+            None
+        };
+        let test_panel = if self.code_layout != CodeSplitMode::Full {
             truth_table_strip::render(self, window, cx)
         } else {
             None
@@ -1201,48 +899,96 @@ impl BitLevelApp {
             ),
         };
 
-        let victory_layer = if self.show_victory_stamp {
-            self.controller
-                .last_verification
-                .as_ref()
-                .filter(|r| r.passed)
-                .map(|report| self.render_victory_stamp(report, cx))
+        let payoff_layer = payoff::render(self, window, cx);
+        let brief_layer = if self.brief_open {
+            coachmarks::render_brief_sheet(self, window, cx)
         } else {
             None
         };
 
-        div()
+        // Fixed slots: mission bar / [parts bay | mode selector over board | machine bay] /
+        // test panel, with every overlay anchored to the body below the mission bar.
+        let board_area = div()
             .relative()
-            .size_full()
+            .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(rgb(theme::BG_CANVAS))
             .child(main_stage)
-            .when_some(truth_strip, |root, strip| {
-                root.child(
+            .when_some(hw_displays, |area, disp| {
+                area.child(
                     div()
                         .absolute()
-                        .bottom(px(12.0))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(strip),
-                )
-            })
-            .when_some(hw_displays, |root, disp| {
-                root.child(
-                    div()
-                        .absolute()
-                        .top(px(52.0))
+                        .top(px(14.0))
                         .right(px(14.0))
                         .child(disp),
                 )
             })
-            .children(micro_coach)
+            .children(micro_coach);
+
+        let board_column = div()
+            .v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(mode_selector)
+            .child(board_area);
+
+        let middle_row = div()
+            .h_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .children(parts_bay)
+            .child(board_column)
+            .when_some(machine_bay, |row, bay| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(contraptions::BAY_W))
+                        .h_full()
+                        .child(bay),
+                )
+            });
+
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(theme::BG_CANVAS))
+            .child(
+                div()
+                    .v_flex()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(middle_row)
+                    .when_some(test_panel, |col, panel| {
+                        col.child(
+                            div()
+                                .flex_shrink_0()
+                                .h_flex()
+                                .justify_center()
+                                .py_2()
+                                .child(panel),
+                        )
+                    }),
+            )
             .children(popout_layer)
-            .children(victory_layer)
+            .children(payoff_layer)
+            .children(brief_layer);
+
+        div()
+            .v_flex()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(mission_bar)
+            .child(body)
             .into_any_element()
     }
 }
@@ -1250,7 +996,17 @@ impl BitLevelApp {
 impl Render for BitLevelApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.controller.screen {
-            AppScreen::TechTree => tech_tree::render(self, window, cx),
+            AppScreen::TechTree => div()
+                .v_flex()
+                .size_full()
+                .child(mission_bar::render(self, window, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(tech_tree::render(self, window, cx)),
+                )
+                .into_any_element(),
             AppScreen::Workbench | AppScreen::Sandbox => self.render_workbench(window, cx),
         };
 
@@ -1331,7 +1087,6 @@ impl Render for BitLevelApp {
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 app.handle_key_down(ev, window, cx);
             }))
-            .child(self.render_top_hud(cx))
             .child(
                 div()
                     .flex_1()
@@ -1342,50 +1097,6 @@ impl Render for BitLevelApp {
                     .child(body),
             )
             .children(banner)
-    }
-}
-
-fn concise_objective(summary: &str, subtitle: &str) -> String {
-    let raw = if !summary.trim().is_empty() {
-        summary.trim()
-    } else {
-        subtitle.trim()
-    };
-    let first = raw.split(". ").next().unwrap_or(raw).trim();
-    if first.chars().count() <= 64 {
-        first.to_string()
-    } else {
-        let cut: String = first.chars().take(63).collect();
-        format!("{}…", cut.trim_end())
-    }
-}
-
-fn stat_cell(label: &'static str, value: String) -> Div {
-    div()
-        .v_flex()
-        .items_center()
-        .gap_0p5()
-        .child(
-            div()
-                .text_size(px(9.5))
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme::TEXT_PRIMARY))
-                .child(value),
-        )
-}
-
-fn medal_stamp_label(medal: Medal) -> &'static str {
-    match medal {
-        Medal::Cleared => "Cleared",
-        Medal::EfficiencyStar => "Efficiency",
-        Medal::SpeedStar => "Speed",
-        Medal::ArchitectCrown => "Architect",
     }
 }
 
