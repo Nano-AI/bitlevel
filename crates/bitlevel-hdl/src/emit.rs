@@ -2,8 +2,8 @@
 //! synthesizable Verilog-2005 RTL emitter for BitLevel's live Schematic <-> Verilog mirror.
 
 use bitlevel_core::{
-    Cell, CellKind, CellMetrics, Diagnostic, LogicVec, NetId, Netlist, PinId, PortDef, PortDir,
-    SchematicGraph, SchematicNodeKind, SourceKind,
+    Cell, CellKind, CellMetrics, DeviceKind, Diagnostic, LogicVec, NetId, Netlist, PinId, PortDef,
+    PortDir, SchematicGraph, SchematicNodeKind, SourceKind, keyboard_port_name,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -108,6 +108,9 @@ pub fn schematic_to_netlist(schematic: &SchematicGraph) -> (Netlist, Vec<Diagnos
                 });
                 Some(PortDef::input(cname, 1))
             }
+            SchematicNodeKind::Device(DeviceKind::Keyboard { .. }) => {
+                Some(PortDef::input(keyboard_port_name(node.id), 8))
+            }
             _ => None,
         };
 
@@ -207,7 +210,10 @@ pub fn schematic_to_netlist(schematic: &SchematicGraph) -> (Netlist, Vec<Diagnos
             | SchematicNodeKind::OutputPort { .. }
             | SchematicNodeKind::InOutPort { .. }
             | SchematicNodeKind::ClockSource { .. }
-            | SchematicNodeKind::Probe { .. } => continue,
+            | SchematicNodeKind::Probe { .. }
+            | SchematicNodeKind::Device(_)
+            | SchematicNodeKind::Editor { .. }
+            | SchematicNodeKind::Note { .. } => continue,
         };
 
         let mut ins = BTreeMap::new();

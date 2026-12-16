@@ -1885,6 +1885,10 @@ pub(crate) fn describe_hover_target(
     let node_id = hovered_node?;
     let node = ctrl.board_graph().node(node_id)?;
     let (kind_tag, title, width_bits, val, action_hint) = match &node.kind {
+        // Panels show their own state; no hover pill.
+        SchematicNodeKind::Device(_)
+        | SchematicNodeKind::Editor { .. }
+        | SchematicNodeKind::Note { .. } => return None,
         SchematicNodeKind::InputPort { name, width, .. } => (
             "INPUT",
             ctrl.port_display_label(name),

@@ -2,8 +2,9 @@
 //! and versioned custom component (`IC@vN`) resolution.
 
 use bitlevel_core::{
-    CellId, CellKind, ComponentRef, CustomComponentDef, Diagnostic, NetId, Netlist, PinId, PortDef,
-    PortDir, SchematicGraph, SchematicNode, SchematicNodeKind, SourceKind,
+    CellId, CellKind, ComponentRef, CustomComponentDef, DeviceKind, Diagnostic, NetId, Netlist,
+    PinId, PortDef, PortDir, SchematicGraph, SchematicNode, SchematicNodeKind, SourceKind,
+    keyboard_port_name,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -279,6 +280,9 @@ pub fn compile_schematic(
                 width,
                 pullup,
             } => Some(PortDef::inout(name, *width, *pullup, *pullup)),
+            SchematicNodeKind::Device(DeviceKind::Keyboard { .. }) => {
+                Some(PortDef::input(keyboard_port_name(node.id), 8))
+            }
             _ => None,
         };
 
@@ -415,7 +419,18 @@ pub fn compile_schematic(
         }
     }
 
-    // 8. Emit cells for Primitive and CustomComponent nodes, and record Probes.
+    // 8. Emit cells for Primitive and CustomComponent nodes, and record Probes. Bus devices need
+    //    a Memory bus hub whose CPU side (`dmem_addr`) is wired.
+    let has_cpu_bus = graph.nodes.iter().any(|n| {
+        matches!(n.kind, SchematicNodeKind::Device(DeviceKind::MemoryBus))
+            && n.pins.iter().enumerate().any(|(i, p)| {
+                p.name == "dmem_addr"
+                    && connected_pins.contains(&PinId {
+                        node: n.id,
+                        index: i as u16,
+                    })
+            })
+    });
     let mut node_to_cell: BTreeMap<bitlevel_core::NodeId, CellId> = BTreeMap::new();
     let mut probes: BTreeMap<String, NetId> = BTreeMap::new();
 
@@ -424,7 +439,26 @@ pub fn compile_schematic(
             SchematicNodeKind::InputPort { .. }
             | SchematicNodeKind::OutputPort { .. }
             | SchematicNodeKind::InOutPort { .. }
-            | SchematicNodeKind::ClockSource { .. } => {}
+            | SchematicNodeKind::ClockSource { .. }
+            | SchematicNodeKind::Editor { .. }
+            | SchematicNodeKind::Note { .. } => {}
+
+            SchematicNodeKind::Device(device) => {
+                if device.is_bus_only() && !has_cpu_bus {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            SourceKind::Schematic,
+                            "SCH-E40",
+                            "Connect this part to a CPU's memory bus",
+                        )
+                        .with_hint(format!(
+                            "{} '{}' only works wired to a Memory bus that a CPU drives.",
+                            device.title(),
+                            node.label
+                        )),
+                    );
+                }
+            }
 
             SchematicNodeKind::Probe { label } => {
                 if !node.pins.is_empty() {

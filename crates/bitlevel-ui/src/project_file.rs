@@ -289,7 +289,11 @@ fn check_kind(kind: &SchematicNodeKind) -> Result<(), ProjectError> {
         | SchematicNodeKind::InOutPort { width, .. } => width_ok(*width),
         SchematicNodeKind::Primitive(cell) => check_cell(cell),
         SchematicNodeKind::CustomComponent(r) => check_ic_id(r),
-        SchematicNodeKind::Probe { .. } | SchematicNodeKind::ClockSource { .. } => Ok(()),
+        SchematicNodeKind::Probe { .. }
+        | SchematicNodeKind::ClockSource { .. }
+        | SchematicNodeKind::Device(_)
+        | SchematicNodeKind::Editor { .. }
+        | SchematicNodeKind::Note { .. } => Ok(()),
     }
 }
 
@@ -517,6 +521,31 @@ mod tests {
         let project = sample_project();
         let back = ProjectFile::from_json(&project.to_json()).unwrap();
         assert_eq!(back, project);
+    }
+
+    #[::core::prelude::v1::test]
+    fn project_file_round_trips_device_and_editor_nodes() {
+        use bitlevel_core::{DeviceKind, EditorLanguage};
+        let mut project = sample_project();
+        let kinds = [
+            SchematicNodeKind::Device(DeviceKind::MemoryBus),
+            SchematicNodeKind::Device(DeviceKind::Cartridge { base: 0x1000_0000, size_reg: 0x3000_0010 }),
+            SchematicNodeKind::Device(DeviceKind::Keyboard { base: 0x3000_0004 }),
+            SchematicNodeKind::Editor { language: EditorLanguage::Verilog },
+            SchematicNodeKind::Note { text: "Hello, board\nline two".into() },
+        ];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            project.board.add_node(
+                format!("D{i}"),
+                kind,
+                Vec2::new(500.0, 100.0 * i as f32),
+                Vec2::new(240.0, 160.0),
+                vec![pin("bus", PortDir::InOut, 0.0, 32.0)],
+            );
+        }
+        let back = ProjectFile::from_json(&project.to_json()).unwrap();
+        assert_eq!(back, project);
+        assert_eq!(ProjectFile::from_share_code(&project.to_share_code().unwrap()).unwrap(), project);
     }
 
     #[::core::prelude::v1::test]

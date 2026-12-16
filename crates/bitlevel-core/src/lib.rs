@@ -42,6 +42,7 @@ pub use metrics::{CellMetrics, TINY_TAPEOUT_CELL_BUDGET, TINY_TAPEOUT_COLS, TINY
 pub use netlist::{Cell, CellId, CellKind, Net, NetId, Netlist, NetlistHash, PinBinding, PortDef, PortDir};
 pub use protocol::{ProtocolFrame, ProtocolKind, SignalRadix, WaveformSignal, WaveformTrace, WaveformTransition};
 pub use schematic::{
-    ComponentId, ComponentRef, CustomComponentDef, NetTunnel, NodeId, PinId, PinLayout,
-    SchematicGraph, SchematicNode, SchematicNodeKind, TunnelId, Vec2, Viewport, Wire, WireId,
+    ComponentId, ComponentRef, CustomComponentDef, DeviceKind, EditorLanguage, NetTunnel, NodeId,
+    PinId, PinLayout, SchematicGraph, SchematicNode, SchematicNodeKind, TunnelId, Vec2, Viewport,
+    Wire, WireId, keyboard_port_name,
 };

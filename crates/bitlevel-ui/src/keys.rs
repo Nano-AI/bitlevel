@@ -1,4 +1,4 @@
-//! Real keyboard → machine key codes.
+//! Real keyboard → machine key codes (Doom) and ASCII (Keyboard nodes).
 
 /// doomgeneric key code (`third_party/doomgeneric/doomgeneric/doomkeys.h`) for a gpui key name.
 /// Ctrl and Shift arrive as modifier changes; pass `"control"` / `"shift"` for them.
@@ -23,9 +23,36 @@ pub fn doom_key_for(key: &str) -> Option<u8> {
     })
 }
 
+/// ASCII code a Keyboard node carries for a gpui key name (modifiers ignored, letters
+/// lowercase). Escape stays with the board (it clears the selection); arrows and modifiers
+/// have no ASCII code.
+pub fn ascii_for_key(key: &str) -> Option<u8> {
+    Some(match key {
+        "enter" => 13,
+        "space" => b' ',
+        "tab" => b'\t',
+        "backspace" => 8,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_graphic() => k.as_bytes()[0].to_ascii_lowercase(),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_for_key_maps_printable_keys() {
+        assert_eq!(ascii_for_key("a"), Some(97));
+        assert_eq!(ascii_for_key("A"), Some(97));
+        assert_eq!(ascii_for_key("enter"), Some(13));
+        assert_eq!(ascii_for_key("space"), Some(32));
+        assert_eq!(ascii_for_key("7"), Some(b'7'));
+        assert_eq!(ascii_for_key(";"), Some(b';'));
+        assert_eq!(ascii_for_key("shift"), None);
+        assert_eq!(ascii_for_key("escape"), None);
+        assert_eq!(ascii_for_key("left"), None);
+    }
 
     #[test]
     fn keymap_covers_doom_controls() {

@@ -58,6 +58,8 @@ pub enum HardwareSilhouetteKind {
     DipIc,
     /// Splitter (`split`) or joiner: a bus spine with one thin lead per bit.
     BusComb { split: bool },
+    /// Flat rounded panel with a title line and body text: device nodes, the editor, notes.
+    Panel,
 }
 
 /// Classify a [`SchematicNodeKind`] into its physical hardware silhouette family.
@@ -71,6 +73,9 @@ pub fn classify_silhouette(kind: &SchematicNodeKind) -> HardwareSilhouetteKind {
         }
         SchematicNodeKind::ClockSource { .. } => HardwareSilhouetteKind::ClockOscillator,
         SchematicNodeKind::CustomComponent(_) => HardwareSilhouetteKind::DipIc,
+        SchematicNodeKind::Device(_)
+        | SchematicNodeKind::Editor { .. }
+        | SchematicNodeKind::Note { .. } => HardwareSilhouetteKind::Panel,
         SchematicNodeKind::Primitive(cell) => match cell {
             CellKind::And => HardwareSilhouetteKind::And { inverted: false },
             CellKind::Nand => HardwareSilhouetteKind::And { inverted: true },
@@ -124,6 +129,7 @@ pub fn normalized_body_bounds(kind: &SchematicNodeKind) -> (f32, f32, f32, f32) 
         HardwareSilhouetteKind::VoltageRail => (0.06, 0.10, 0.90, 0.90),
         HardwareSilhouetteKind::DipIc => (0.09, 0.04, 0.91, 0.96),
         HardwareSilhouetteKind::BusComb { .. } => (0.0, 0.04, 1.0, 0.96),
+        HardwareSilhouetteKind::Panel => (0.0, 0.0, 1.0, 1.0),
     }
 }
 
@@ -719,6 +725,27 @@ pub fn paint_hardware_node_body(
             paint_flat_rect(window, spine, r, body_fill(style));
             sel_ring(window, spine, r);
         }
+        HardwareSilhouetteKind::Panel => {
+            let r = (6.0 * z).min(6.0);
+            let fill = match kind {
+                SchematicNodeKind::Note { .. } => theme::STEEL_700,
+                SchematicNodeKind::Editor { .. } => theme::STEEL_900,
+                _ => BODY_FILL,
+            };
+            paint_flat_rect(window, bounds, r, scaled_rgba(fill, a));
+            if style.selected {
+                sel_ring(window, bounds, r);
+            } else if style.hovered {
+                window.paint_quad(quad(
+                    bounds,
+                    px(r),
+                    transparent_black(),
+                    px(1.0),
+                    scaled_rgba(theme::STEEL_RIM_HI, a),
+                    BorderStyle::Solid,
+                ));
+            }
+        }
         HardwareSilhouetteKind::DipIc => {
             let inset_x = (w * 0.09).clamp(3.0, 9.0);
             let inset_y = (h * 0.04).clamp(1.5, 4.0);
@@ -773,6 +800,10 @@ pub fn paint_hardware_node_full(
     cx: &mut App,
 ) {
     let silhouette = classify_silhouette(kind);
+    if silhouette == HardwareSilhouetteKind::Panel {
+        paint_panel_node(kind, label, live_display_val, bounds, node_size, pins, style, window, cx);
+        return;
+    }
     let w = bounds.size.width.as_f32();
     let h = bounds.size.height.as_f32();
     let z = style.zoom.clamp(0.55, 1.8);
@@ -797,8 +828,8 @@ pub fn paint_hardware_node_full(
             }
         }
         HardwareSilhouetteKind::DipIc => (0.10, 0.90),
-        // Comb leads stop at the spine instead (`paint_bus_comb_leads`).
-        HardwareSilhouetteKind::BusComb { .. } => (0.0, 1.0),
+        // Comb leads stop at the spine instead (`paint_bus_comb_leads`); panels returned above.
+        HardwareSilhouetteKind::BusComb { .. } | HardwareSilhouetteKind::Panel => (0.0, 1.0),
     };
     if let HardwareSilhouetteKind::BusComb { split } = silhouette {
         paint_bus_comb_leads(bounds, node_size, pins, split, style, window);
@@ -1058,6 +1089,7 @@ pub fn paint_hardware_node_full(
                 Some(bounds),
             );
         }
+        HardwareSilhouetteKind::Panel => {}
         HardwareSilhouetteKind::BusComb { split } => {
             paint_bus_comb_bit_labels(kind, bounds, node_size, pins, split, style, window, cx);
         }
@@ -1341,6 +1373,234 @@ pub fn paint_bus_value_pill(
     );
 }
 
+/// Height of a panel node's title strip (world units).
+pub const PANEL_TITLE_H: f32 = 28.0;
+
+/// A device, editor or note node: flat panel, pins as short leads, a one-line `title`
+/// (e.g. `Screen · 0x2000_0000`) and `body` text (terminal output, the held key, a note).
+/// The Editor's body is a live editor element drawn over it by the canvas.
+#[allow(clippy::too_many_arguments)]
+fn paint_panel_node(
+    kind: &SchematicNodeKind,
+    title: &str,
+    body: &str,
+    bounds: Bounds<Pixels>,
+    node_size: Vec2,
+    pins: &[VectorPinStub],
+    style: HardwareNodeStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let a = style.alpha;
+    let zoom = style.zoom;
+    paint_hardware_node_body(kind, bounds, style, window);
+
+    // Pins sit on the edge: a short lead into the panel so wires visibly land.
+    let sx = bounds.size.width.as_f32() / node_size.x.max(1.0);
+    let sy = bounds.size.height.as_f32() / node_size.y.max(1.0);
+    for p in pins {
+        let c = point(
+            px(bounds.origin.x.as_f32() + p.offset.x * sx),
+            px(bounds.origin.y.as_f32() + p.offset.y * sy),
+        );
+        paint_circle(window, c, (3.0 * zoom).max(2.0), scaled_rgba(lead_hex(p.color_hex), a));
+    }
+
+    if zoom < 0.6 {
+        return;
+    }
+    let pad = 10.0 * zoom;
+    let title_h = PANEL_TITLE_H * zoom;
+    let inner = Bounds::new(
+        point(px(bounds.origin.x.as_f32() + pad), bounds.origin.y),
+        size(px((bounds.size.width.as_f32() - pad * 2.0).max(1.0)), bounds.size.height),
+    );
+    if !title.is_empty() {
+        paint_text_block(
+            window,
+            cx,
+            title,
+            Bounds::new(inner.origin, size(inner.size.width, px(title_h))),
+            12.0 * zoom,
+            theme::mono_font(FontWeight::MEDIUM),
+            scaled_rgba(theme::INK_2, a),
+            TextBlockAlign::Center,
+            false,
+        );
+    }
+    let below = Bounds::new(
+        point(inner.origin.x, px(bounds.origin.y.as_f32() + title_h)),
+        size(inner.size.width, px((bounds.size.height.as_f32() - title_h - pad * 0.5).max(1.0))),
+    );
+    match kind {
+        SchematicNodeKind::Note { .. } => {
+            let note = Bounds::new(
+                point(inner.origin.x, px(bounds.origin.y.as_f32() + pad)),
+                size(inner.size.width, px((bounds.size.height.as_f32() - pad * 2.0).max(1.0))),
+            );
+            let (text, col) = if body.is_empty() {
+                ("Double-click to write", theme::INK_3)
+            } else {
+                (body, theme::INK)
+            };
+            paint_text_block(
+                window,
+                cx,
+                text,
+                note,
+                13.0 * zoom,
+                ui_font(),
+                scaled_rgba(col, a),
+                TextBlockAlign::Top,
+                true,
+            );
+        }
+        SchematicNodeKind::Device(bitlevel_core::DeviceKind::Keyboard { .. }) => {
+            // Key cap: the held key, or a dim placeholder.
+            let held = !body.is_empty();
+            let cap_w = (if held { 24.0 + 8.0 * body.len() as f32 } else { 40.0 }) * zoom;
+            let cap_h = 28.0 * zoom;
+            let cap = Bounds::new(
+                point(
+                    px(below.origin.x.as_f32() + (below.size.width.as_f32() - cap_w) * 0.5),
+                    px(below.origin.y.as_f32() + (below.size.height.as_f32() - cap_h) * 0.5),
+                ),
+                size(px(cap_w), px(cap_h)),
+            );
+            paint_flat_rect(window, cap, 4.0 * zoom, scaled_rgba(theme::STEEL_800, a));
+            paint_silk_text(
+                window,
+                cx,
+                if held { body.to_string() } else { "–".to_string() },
+                point(
+                    px(cap.origin.x.as_f32() + cap_w * 0.5),
+                    px(cap.origin.y.as_f32() + cap_h * 0.5),
+                ),
+                13.0,
+                zoom,
+                theme::mono_font(FontWeight::BOLD),
+                scaled_rgba(if held { theme::SIG_ONE } else { theme::INK_3 }, a),
+                None,
+            );
+        }
+        SchematicNodeKind::Device(bitlevel_core::DeviceKind::Screen { .. }) => {
+            // 320x200 picture area, letterboxed in the body.
+            let fit = (below.size.width.as_f32() / 320.0).min(below.size.height.as_f32() / 200.0);
+            let (sw, sh) = (320.0 * fit, 200.0 * fit);
+            let scr = Bounds::new(
+                point(
+                    px(below.origin.x.as_f32() + (below.size.width.as_f32() - sw) * 0.5),
+                    below.origin.y,
+                ),
+                size(px(sw), px(sh)),
+            );
+            paint_flat_rect(window, scr, 2.0 * zoom, scaled_rgba(0x000000, a));
+        }
+        SchematicNodeKind::Device(bitlevel_core::DeviceKind::Terminal { .. }) => {
+            let well = below;
+            paint_flat_rect(window, well, 3.0 * zoom, scaled_rgba(theme::STEEL_900, a));
+            let text_box = Bounds::new(
+                point(px(well.origin.x.as_f32() + 6.0 * zoom), px(well.origin.y.as_f32() + 4.0 * zoom)),
+                size(
+                    px((well.size.width.as_f32() - 12.0 * zoom).max(1.0)),
+                    px((well.size.height.as_f32() - 8.0 * zoom).max(1.0)),
+                ),
+            );
+            paint_text_block(
+                window,
+                cx,
+                &format!("{body}_"),
+                text_box,
+                12.0 * zoom,
+                theme::mono_font(FontWeight::NORMAL),
+                scaled_rgba(theme::SIG_ONE, a),
+                TextBlockAlign::Bottom,
+                true,
+            );
+        }
+        _ if !body.is_empty() => {
+            paint_text_block(
+                window,
+                cx,
+                body,
+                below,
+                12.0 * zoom,
+                ui_font(),
+                scaled_rgba(theme::INK_3, a),
+                TextBlockAlign::Top,
+                true,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// The platform UI sans (body text on notes and device details).
+fn ui_font() -> Font {
+    font(".SystemUIFont")
+}
+
+/// Vertical placement of a [`paint_text_block`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextBlockAlign {
+    Top,
+    Center,
+    /// Newest lines stay visible (terminals): overflow is cut at the top.
+    Bottom,
+}
+
+/// Left-aligned text inside `area`, clipped to it; `wrap` breaks lines at the area width.
+/// Text below the 11 px floor is not drawn.
+#[allow(clippy::too_many_arguments)]
+fn paint_text_block(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    area: Bounds<Pixels>,
+    font_px: f32,
+    font: Font,
+    color: Rgba,
+    align: TextBlockAlign,
+    wrap: bool,
+) {
+    if text.is_empty() || font_px < theme::T11 {
+        return;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let wrap_w = wrap.then_some(area.size.width);
+    let Ok(lines) = window.text_system().shape_text(
+        SharedString::from(text.to_string()),
+        px(font_px),
+        &[run],
+        wrap_w,
+        None,
+    ) else {
+        return;
+    };
+    let line_h = px(font_px * 1.35);
+    let total: f32 = lines.iter().map(|l| l.size(line_h).height.as_f32()).sum();
+    let avail = area.size.height.as_f32();
+    let mut y = area.origin.y.as_f32()
+        + match align {
+            TextBlockAlign::Top => 0.0,
+            TextBlockAlign::Center => (avail - total) * 0.5,
+            TextBlockAlign::Bottom => (avail - total).min(0.0),
+        };
+    window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+        for line in &lines {
+            let _ = line.paint(point(area.origin.x, px(y)), line_h, TextAlign::Left, None, window, cx);
+            y += line.size(line_h).height.as_f32();
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Labels & Accent Helpers
 // ---------------------------------------------------------------------------
@@ -1353,6 +1613,8 @@ pub fn dock_accent_hex(kind: &SchematicNodeKind) -> u32 {
         | SchematicNodeKind::Probe { .. } => theme::SIG_ONE,
         SchematicNodeKind::ClockSource { .. } => theme::AMBER,
         SchematicNodeKind::CustomComponent(_) => theme::PIN_GOLD,
+        SchematicNodeKind::Device(_) => theme::PIN_GOLD,
+        SchematicNodeKind::Editor { .. } | SchematicNodeKind::Note { .. } => theme::INK_3,
         SchematicNodeKind::Primitive(ck) => match ck {
             CellKind::Dff { .. }
             | CellKind::Dlatch
@@ -1404,6 +1666,18 @@ pub fn short_dock_glyph(kind: &SchematicNodeKind) -> &'static str {
         SchematicNodeKind::InOutPort { .. } => "IO",
         SchematicNodeKind::ClockSource { .. } => "CLK",
         SchematicNodeKind::Probe { .. } => "PROBE",
+        SchematicNodeKind::Device(d) => match d {
+            bitlevel_core::DeviceKind::MemoryBus => "BUS",
+            bitlevel_core::DeviceKind::Ram { .. } => "RAM",
+            bitlevel_core::DeviceKind::Cartridge { .. } => "CART",
+            bitlevel_core::DeviceKind::Screen { .. } => "SCREEN",
+            bitlevel_core::DeviceKind::Terminal { .. } => "TERM",
+            bitlevel_core::DeviceKind::Keyboard { .. } => "KBD",
+            bitlevel_core::DeviceKind::Timer { .. } => "TIMER",
+            bitlevel_core::DeviceKind::Control => "CTRL",
+        },
+        SchematicNodeKind::Editor { .. } => "EDITOR",
+        SchematicNodeKind::Note { .. } => "NOTE",
         SchematicNodeKind::CustomComponent(cref) => match cref.id.0.as_str() {
             "ADD8" => "ADD8",
             "ALU8" => "ALU8",

@@ -28,6 +28,8 @@ pub enum PartCategory {
     Chips,
     Memory,
     Displays,
+    /// Machine parts (memory bus, RAM, screen, keyboard, …) and the code editor node.
+    Devices,
     Custom,
     Snippets,
 }
@@ -41,6 +43,7 @@ impl PartCategory {
             Self::Chips => "Chips",
             Self::Memory => "Memory",
             Self::Displays => "Probes",
+            Self::Devices => "Devices",
             Self::Custom => "My chips",
             Self::Snippets => "Snippets",
         }
@@ -147,6 +150,9 @@ pub(crate) fn category_for_kind(kind: &SchematicNodeKind) -> PartCategory {
         | SchematicNodeKind::InOutPort { .. }
         | SchematicNodeKind::ClockSource { .. } => PartCategory::Io,
         SchematicNodeKind::Probe { .. } => PartCategory::Displays,
+        SchematicNodeKind::Device(_) | SchematicNodeKind::Editor { .. } => PartCategory::Devices,
+        // Not a part family: `tray_contents` puts the Note at the end of every tab.
+        SchematicNodeKind::Note { .. } => PartCategory::Io,
         SchematicNodeKind::CustomComponent(cref) => match cref.id.0.as_str() {
             "ADD8" | "ALU8" => PartCategory::Chips,
             "REG8" => PartCategory::Memory,
@@ -192,6 +198,12 @@ pub(crate) fn category_for_kind(kind: &SchematicNodeKind) -> PartCategory {
 
 /// Plain-language card name (gate names keep their standard spelling).
 fn part_name(kind: &SchematicNodeKind) -> String {
+    match kind {
+        SchematicNodeKind::Device(d) => return d.title().into(),
+        SchematicNodeKind::Editor { .. } => return "Code editor".into(),
+        SchematicNodeKind::Note { .. } => return "Note".into(),
+        _ => {}
+    }
     let tag = gate_shapes::dock_tile_label(kind);
     match tag.as_str() {
         "IN" => "Switch".into(),
@@ -303,6 +315,9 @@ fn spec_for_kind(kind: &SchematicNodeKind) -> PartSpec {
         SchematicNodeKind::CustomComponent(_) => {
             ("A packaged chip with a tested circuit inside.", &[], &[])
         }
+        SchematicNodeKind::Note { .. } => ("Write a comment anywhere on the board.", &[], &[]),
+        SchematicNodeKind::Editor { .. } => ("Your Verilog code, right on the board.", &[], &[]),
+        SchematicNodeKind::Device(d) => (device_usage(d), &[], &[]),
         _ => ("Ready to wire on the board.", &[], &[]),
     };
     PartSpec {
@@ -310,6 +325,21 @@ fn spec_for_kind(kind: &SchematicNodeKind) -> PartSpec {
         usage,
         truth_headers,
         truth_rows,
+    }
+}
+
+/// One plain sentence per device part.
+fn device_usage(d: &bitlevel_core::DeviceKind) -> &'static str {
+    use bitlevel_core::DeviceKind as D;
+    match d {
+        D::MemoryBus => "Wire a CPU's bus ports in; every other device wires to it.",
+        D::Ram { .. } => "16 MB of memory on the CPU's bus.",
+        D::Cartridge { .. } => "Any file, readable by the CPU.",
+        D::Screen { .. } => "A 320×200 picture the CPU draws.",
+        D::Terminal { .. } => "Prints a character each clock while we is 1.",
+        D::Keyboard { .. } => "Click it, then type: key holds that key's code.",
+        D::Timer { .. } => "Milliseconds since the machine started.",
+        D::Control => "Run, pause and reset the machine.",
     }
 }
 
@@ -592,6 +622,7 @@ fn tray_contents(app: &BitLevelApp) -> Vec<(PartCategory, Vec<SchematicNodeKind>
         PartCategory::Chips,
         PartCategory::Memory,
         PartCategory::Displays,
+        PartCategory::Devices,
     ] {
         let kinds: Vec<_> = unlocked
             .iter()
@@ -611,6 +642,13 @@ fn tray_contents(app: &BitLevelApp) -> Vec<(PartCategory, Vec<SchematicNodeKind>
         .collect();
     if !custom.is_empty() {
         out.push((PartCategory::Custom, custom));
+    }
+    // The Note is a tool, not a part family: last card of every tab, in every level.
+    for (_, kinds) in &mut out {
+        kinds.push(controller::note_kind());
+    }
+    if out.is_empty() {
+        out.push((PartCategory::Gates, vec![controller::note_kind()]));
     }
     out
 }

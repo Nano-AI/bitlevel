@@ -115,6 +115,90 @@ pub enum SchematicNodeKind {
     CustomComponent(ComponentRef),
     Probe { label: String },
     ClockSource { period_ticks: u32 },
+    /// A machine part (memory bus hub, RAM, screen, …). Not compiled to gates except
+    /// `Keyboard` (an 8-bit source) and `Terminal` (a `data` + `we` sink).
+    Device(DeviceKind),
+    /// The code editor as a board node; the source text stays in the bench's code buffer.
+    /// Its size is the node's `size`.
+    Editor { language: EditorLanguage },
+    /// A free-text comment on the board, ignored by compile. Its size is the node's `size`.
+    Note { text: String },
+}
+
+/// Top-level 8-bit input port a gate-level board gets for a Keyboard node (held key's ASCII).
+pub fn keyboard_port_name(node: NodeId) -> String {
+    format!("kbd_{}", node.0)
+}
+
+/// Language of an [`SchematicNodeKind::Editor`] node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditorLanguage {
+    Verilog,
+}
+
+/// A device node and its settings. Bases are byte addresses on the CPU's memory bus.
+/// File paths (cartridge, RAM program) are remembered locally, never stored here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceKind {
+    /// Hub: the CPU's bus ports wire into it; every other device wires to its `devices` pin.
+    MemoryBus,
+    Ram { base: u32 },
+    /// Any file, read-only at `base`; its byte size is readable at `size_reg`.
+    Cartridge { base: u32, size_reg: u32 },
+    Screen { base: u32 },
+    Terminal { base: u32 },
+    Keyboard { base: u32 },
+    Timer { base: u32 },
+    /// Run/Pause, Reset, speed readout. No address.
+    Control,
+}
+
+impl DeviceKind {
+    /// Sentence-case part name.
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::MemoryBus => "Memory bus",
+            Self::Ram { .. } => "RAM",
+            Self::Cartridge { .. } => "Cartridge",
+            Self::Screen { .. } => "Screen",
+            Self::Terminal { .. } => "Terminal",
+            Self::Keyboard { .. } => "Keyboard",
+            Self::Timer { .. } => "Timer",
+            Self::Control => "Control",
+        }
+    }
+
+    /// Base address on the memory bus, if the device has one.
+    pub fn base(&self) -> Option<u32> {
+        match self {
+            Self::Ram { base }
+            | Self::Cartridge { base, .. }
+            | Self::Screen { base }
+            | Self::Terminal { base }
+            | Self::Keyboard { base }
+            | Self::Timer { base } => Some(*base),
+            Self::MemoryBus | Self::Control => None,
+        }
+    }
+
+    /// Set the base address (no-op for devices without one).
+    pub fn set_base(&mut self, addr: u32) {
+        match self {
+            Self::Ram { base }
+            | Self::Cartridge { base, .. }
+            | Self::Screen { base }
+            | Self::Terminal { base }
+            | Self::Keyboard { base }
+            | Self::Timer { base } => *base = addr,
+            Self::MemoryBus | Self::Control => {}
+        }
+    }
+
+    /// Devices that only make sense on a CPU's memory bus (Keyboard and Terminal also work
+    /// wired straight to gates).
+    pub fn is_bus_only(&self) -> bool {
+        !matches!(self, Self::Keyboard { .. } | Self::Terminal { .. })
+    }
 }
 
 /// A placed logic gate, port, probe, or custom IC on the schematic canvas.

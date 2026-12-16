@@ -511,4 +511,14 @@ mod tests {
         assert_eq!(m.read32(0x8000_0000), 5);
         assert_eq!(m.read32(0x8000_0010), 0);
     }
+
+    #[test]
+    fn absent_devices_are_unmapped() {
+        let mut m = DoomMachine::with_map(&[], DeviceMap { screen: None, ..DeviceMap::reference() });
+        m.write32(FB_BASE, 0x00FF_FFFF, 0xF);
+        assert_eq!(m.unmapped_writes(), 1);
+        assert_eq!(m.read32(FB_BASE), 0);
+        assert!(m.framebuffer().iter().all(|&p| p == 0));
+    }
+
 }
