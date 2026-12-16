@@ -13,6 +13,12 @@ pub fn test_kit() -> &'static [(&'static str, &'static [u8])] {
     kit!["alu", "branch", "div", "imm", "jump", "load", "mul", "shift", "store", "x0"]
 }
 
+/// Doom (doomgeneric, GPL-2.0, built by `tools/doom/build.sh`) as a flat image loaded at
+/// address 0. A separate program the emulated CPU runs; it is not linked into BitLevel.
+pub fn doom_cartridge() -> &'static [u8] {
+    include_bytes!("../../../assets/doom/doom.bin")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

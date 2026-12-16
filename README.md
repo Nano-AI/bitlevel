@@ -132,3 +132,6 @@ UI decisions live in [`DESIGN.md`](./DESIGN.md).
 
 Dual-licensed under [Apache-2.0](./LICENSE-APACHE) or [MIT](./LICENSE-MIT), at your option. Bundled fonts (Barlow Condensed,
 JetBrains Mono) are under the SIL Open Font License.
+The Doom cartridge (`assets/doom/doom.bin`) is a separate GPL-2.0 program built from
+`third_party/doomgeneric` and run by the emulated CPU; it is not linked into BitLevel (see
+`third_party/doomgeneric/README.md`).
