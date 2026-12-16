@@ -2,6 +2,7 @@
 //! wire-level protocol decoders, and unified verification engine for BitLevel.
 
 pub mod cpu;
+pub mod doom_machine;
 pub mod engine;
 pub mod pio;
 pub mod protocols;
@@ -13,6 +14,10 @@ pub mod verify;
 pub use cpu::{
     default_custom_op, Bl16Cpu, Bl16Snapshot, CpuFlags, CpuMode, CpuStats, CpuStopReason,
     ExWbLatch, IfExLatch, MmioBus, DEFAULT_MMIO_BASE, RAM_SIZE_BYTES,
+};
+pub use doom_machine::{
+    DoomMachine, MemoryBus, CONSOLE_ADDR, FB_BASE, FB_PIXELS, FRAME_FLIP_ADDR, HALT_ADDR,
+    KEYBOARD_ADDR, NOMINAL_HZ, RAM_BYTES, ROM_BASE, TIMER_MS_ADDR, WAD_SIZE_ADDR,
 };
 pub use engine::{ContentionEvent, SimConfig, SimEngine, SimSnapshot, MAX_SETTLE_ITERS};
 pub use pio::{
