@@ -339,7 +339,7 @@ fn device_usage(d: &bitlevel_core::DeviceKind) -> &'static str {
         D::Terminal { .. } => "Prints a character each clock while we is 1.",
         D::Keyboard { .. } => "Click it, then type: key holds that key's code.",
         D::Timer { .. } => "Milliseconds since the machine started.",
-        D::Control => "Run, pause and reset the machine.",
+        D::Control { .. } => "Run, pause and reset the machine.",
     }
 }
 
@@ -613,7 +613,19 @@ fn collect_custom_ics(app: &BitLevelApp, free_mode: bool) -> Vec<ComponentRef> {
 /// Parts per category for the current mission (only non-empty categories, beginner order).
 fn tray_contents(app: &BitLevelApp) -> Vec<(PartCategory, Vec<SchematicNodeKind>)> {
     if app.controller.bench_mode == BenchMode::VerilogHw {
-        return vec![(PartCategory::Snippets, Vec::new())];
+        // The circuit follows the code; around it a sandbox takes devices, the Editor and Notes.
+        let mut out = vec![(PartCategory::Snippets, Vec::new())];
+        if app.controller.is_free_build() {
+            let mut parts: Vec<_> = app
+                .controller
+                .unlocked_dock_kinds()
+                .into_iter()
+                .filter(|k| category_for_kind(k) == PartCategory::Devices)
+                .collect();
+            parts.push(controller::note_kind());
+            out.push((PartCategory::Devices, parts));
+        }
+        return out;
     }
     let unlocked = app.controller.unlocked_dock_kinds();
     let free_mode = app.controller.is_free_build();
@@ -816,7 +828,7 @@ pub fn render(
     let ui_state = schematic_canvas::ui_state(window, cx);
     let dock_bounds_cell = ui_state.read(cx).dock_bounds.clone();
     let canvas_focus = ui_state.read(cx).canvas_focus.clone();
-    let editable = app.controller.board_is_editable();
+    let editable = app.controller.board_takes_edits();
 
     let contents = tray_contents(app);
     if !contents.iter().any(|(c, _)| *c == app.parts_category)
@@ -872,7 +884,7 @@ pub fn render(
                         MouseButton::Left,
                         cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            if !app.controller.board_is_editable() {
+                            if !app.controller.board_takes_edits() {
                                 app.set_status(
                                     "In Verilog mode the board follows your code.",
                                     true,
@@ -903,7 +915,7 @@ pub fn render(
                         if !ev.is_keyboard() {
                             return;
                         }
-                        if !app.controller.board_is_editable() {
+                        if !app.controller.board_takes_edits() {
                             app.set_status("In Verilog mode the board follows your code.", true, cx);
                             return;
                         }

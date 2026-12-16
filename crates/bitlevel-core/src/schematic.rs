@@ -145,13 +145,35 @@ pub enum DeviceKind {
     Ram { base: u32 },
     /// Any file, read-only at `base`; its byte size is readable at `size_reg`.
     Cartridge { base: u32, size_reg: u32 },
-    Screen { base: u32 },
+    /// `flip`: the "present" register; a store there shows the finished frame.
+    Screen {
+        base: u32,
+        #[serde(default = "default_flip")]
+        flip: u32,
+    },
     Terminal { base: u32 },
     Keyboard { base: u32 },
     Timer { base: u32 },
-    /// Run/Pause, Reset, speed readout. No address.
-    Control,
+    /// Run/Pause, Reset, speed readout; a store to `halt` stops the machine.
+    Control {
+        #[serde(default = "default_halt")]
+        halt: u32,
+    },
 }
+
+/// The reference map's frame-flip register (`bitlevel_sim::doom_machine::FRAME_FLIP_ADDR`).
+fn default_flip() -> u32 {
+    0x3000_000C
+}
+
+/// The reference map's halt register (`bitlevel_sim::doom_machine::HALT_ADDR`).
+fn default_halt() -> u32 {
+    0x3000_0014
+}
+
+/// Node, wire and tunnel ids of a board's user layer start here, so they never clash with the
+/// synthesized circuit drawn on the same board.
+pub const LAYER_ID_BASE: u32 = 1 << 24;
 
 impl DeviceKind {
     /// Sentence-case part name.
@@ -164,7 +186,7 @@ impl DeviceKind {
             Self::Terminal { .. } => "Terminal",
             Self::Keyboard { .. } => "Keyboard",
             Self::Timer { .. } => "Timer",
-            Self::Control => "Control",
+            Self::Control { .. } => "Control",
         }
     }
 
@@ -173,11 +195,11 @@ impl DeviceKind {
         match self {
             Self::Ram { base }
             | Self::Cartridge { base, .. }
-            | Self::Screen { base }
+            | Self::Screen { base, .. }
             | Self::Terminal { base }
             | Self::Keyboard { base }
             | Self::Timer { base } => Some(*base),
-            Self::MemoryBus | Self::Control => None,
+            Self::MemoryBus | Self::Control { .. } => None,
         }
     }
 
@@ -186,11 +208,11 @@ impl DeviceKind {
         match self {
             Self::Ram { base }
             | Self::Cartridge { base, .. }
-            | Self::Screen { base }
+            | Self::Screen { base, .. }
             | Self::Terminal { base }
             | Self::Keyboard { base }
             | Self::Timer { base } => *base = addr,
-            Self::MemoryBus | Self::Control => {}
+            Self::MemoryBus | Self::Control { .. } => {}
         }
     }
 
@@ -199,7 +221,60 @@ impl DeviceKind {
     pub fn is_bus_only(&self) -> bool {
         !matches!(self, Self::Keyboard { .. } | Self::Terminal { .. })
     }
+
+    /// Size and pins. Bus devices carry one `bus` pin that wires to the Memory bus hub's
+    /// `devices` pin; Keyboard and Terminal also have gate-level pins (and their `bus` pin on top).
+    pub fn geometry(&self) -> (Vec2, Vec<PinLayout>) {
+        use PortDir::{InOut, Input, Output};
+        let pin = |name: &str, dir, width, x, y| PinLayout {
+            name: name.into(),
+            dir,
+            width,
+            offset: Vec2::new(x, y),
+        };
+        let bus = |w: f32, h: f32| (Vec2::new(w, h), vec![pin("bus", InOut, 32, 0.0, 32.0)]);
+        match self {
+            Self::MemoryBus => {
+                let mut pins: Vec<PinLayout> = MEMORY_BUS_CPU_PINS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(n, d, w))| pin(n, d, w, 0.0, 32.0 + 16.0 * i as f32))
+                    .collect();
+                pins.push(pin("devices", InOut, 32, 160.0, 80.0));
+                (Vec2::new(160.0, 160.0), pins)
+            }
+            Self::Ram { .. } | Self::Cartridge { .. } => bus(208.0, 80.0),
+            // A 320×200 picture at 1× under the title strip.
+            Self::Screen { .. } => bus(352.0, 256.0),
+            Self::Timer { .. } => bus(160.0, 64.0),
+            Self::Control { .. } => bus(352.0, 320.0),
+            Self::Keyboard { .. } => (
+                Vec2::new(208.0, 80.0),
+                vec![pin("key", Output, 8, 208.0, 48.0), pin("bus", InOut, 32, 96.0, 0.0)],
+            ),
+            Self::Terminal { .. } => (
+                Vec2::new(352.0, 176.0),
+                vec![
+                    pin("data", Input, 8, 0.0, 64.0),
+                    pin("we", Input, 1, 0.0, 96.0),
+                    pin("bus", InOut, 32, 176.0, 0.0),
+                ],
+            ),
+        }
+    }
 }
+
+/// The Memory bus hub's CPU-side pins (name, direction seen from the hub, width), top to bottom.
+/// Each wires to the CPU port of the same name.
+pub const MEMORY_BUS_CPU_PINS: [(&str, PortDir, usize); 7] = [
+    ("imem_addr", PortDir::Input, 32),
+    ("imem_data", PortDir::Output, 32),
+    ("dmem_addr", PortDir::Input, 32),
+    ("dmem_rdata", PortDir::Output, 32),
+    ("dmem_wdata", PortDir::Input, 32),
+    ("dmem_wmask", PortDir::Input, 4),
+    ("dmem_we", PortDir::Input, 1),
+];
 
 /// A placed logic gate, port, probe, or custom IC on the schematic canvas.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -266,6 +341,17 @@ impl SchematicGraph {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// An empty graph whose node, wire and tunnel ids start at `base` (see [`LAYER_ID_BASE`]).
+    pub fn with_id_base(name: impl Into<String>, base: u32) -> Self {
+        Self {
+            name: name.into(),
+            next_node_id: base,
+            next_wire_id: base,
+            next_tunnel_id: base,
             ..Default::default()
         }
     }

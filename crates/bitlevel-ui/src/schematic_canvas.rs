@@ -1296,8 +1296,13 @@ fn build_paint_snapshot(
                     .get(name)
                     .cloned()
                     .or_else(|| ctrl.live_pin_value(pin0)),
-                SchematicNodeKind::OutputPort { .. }
-                | SchematicNodeKind::Probe { .. }
+                // A running machine's CPU drives its own output ports (`system_board`).
+                SchematicNodeKind::OutputPort { name, .. } => ctrl
+                    .machine_outputs
+                    .get(name)
+                    .cloned()
+                    .or_else(|| ctrl.live_pin_value(pin0)),
+                SchematicNodeKind::Probe { .. }
                 | SchematicNodeKind::ClockSource { .. } => ctrl.live_pin_value(pin0),
                 _ => node
                     .pins
@@ -2266,7 +2271,7 @@ fn render_floating_controls(
     cx: &mut Context<BitLevelApp>,
 ) -> impl IntoElement {
     let zoom_pct = (app.controller.viewport.zoom * 100.0).round() as i32;
-    let editable = app.controller.board_is_editable();
+    let editable = app.controller.board_takes_edits();
     let can_undo = editable && !app.controller.undo_stack.is_empty();
     let can_redo = editable && !app.controller.redo_stack.is_empty();
     let has_clock = board_has_clock(app.controller.board_graph());
@@ -2578,10 +2583,14 @@ pub fn render(
         let graph = ctrl.board_graph();
         let valid_ids: BTreeSet<NodeId> = graph.nodes.iter().map(|n| n.id).collect();
         let valid_wires: BTreeSet<WireId> = graph.wires.iter().map(|w| w.id).collect();
-        let context_key = format!("{}::{:?}", ctrl.active_level_id.0, ctrl.bench_mode);
+        let context_key = format!(
+            "{}::{:?}::{:?}",
+            ctrl.active_level_id.0, ctrl.active_sandbox_idx, ctrl.bench_mode
+        );
+        // A machine built from nodes is fitted into view like a mission machine.
+        let fit_on_open = device.is_some() || (ctrl.is_layered() && !ctrl.layer.nodes.is_empty());
         let reduce_motion = theme::reduce_motion();
         let pulse_new_wires = ctrl.bench_mode == BenchMode::Build;
-        let has_device = device.is_some();
         let contended = contended_sinks(graph);
 
         let mut current_wire_states: BTreeMap<WireId, (u32, bool)> = BTreeMap::new();
@@ -2621,7 +2630,7 @@ pub fn render(
                 s.prev_stable_keys = vhw_keys
                     .map(|m| m.values().copied().collect())
                     .unwrap_or_default();
-                s.autofit_pending = has_device;
+                s.autofit_pending = fit_on_open;
                 s.show_help = false;
                 s.ghost_hidden = false;
                 return false;
@@ -2752,6 +2761,7 @@ pub fn render(
     let has_focus = canvas_focus.is_focused(window);
     if ui_state.read(cx).had_focus && !has_focus {
         app.controller.release_bound_keys();
+        crate::system_board::release_held(app);
     }
     ui_state.update(cx, |s, _| s.had_focus = has_focus);
     let overlays = crate::board_overlays::render(app, &ui_state, window, cx);
@@ -2805,6 +2815,7 @@ pub fn render(
     let focus_right = canvas_focus.clone();
     let focus_keys = canvas_focus.clone();
     let focus_keys_up = canvas_focus.clone();
+    let focus_mods = canvas_focus.clone();
 
     let interactive_canvas = div()
         .id("schematic-canvas-surface")
@@ -2840,7 +2851,7 @@ pub fn render(
                 }
 
                 // 1. Pin hit has top priority (drag-to-wire AND click-to-wire)
-                let editable = app.controller.board_is_editable();
+                let editable = app.controller.board_takes_edits();
                 if let Some(pin_id) = hit_test_pin(
                     app.controller.board_graph(),
                     ev.position,
@@ -2848,7 +2859,7 @@ pub fn render(
                     bounds.origin,
                     PIN_HIT_RADIUS_PX,
                 )
-                .filter(|_| editable)
+                .filter(|p| app.controller.pin_takes_wires(*p))
                 {
                     if let Some(src_pin) = app.controller.wiring_from_pin {
                         if src_pin == pin_id {
@@ -2897,7 +2908,7 @@ pub fn render(
                 let world_pt = screen_to_world(ev.position, vp, bounds.origin);
                 if let Some(node_id) = hit_test_node(app.controller.board_graph(), world_pt) {
                     let node = app.controller.board_graph().node(node_id).cloned();
-                    if let Some(n) = node.as_ref().filter(|n| editable && in_resize_corner(n, world_pt, vp.zoom)) {
+                    if let Some(n) = node.as_ref().filter(|n| app.controller.node_is_editable(n.id) && in_resize_corner(n, world_pt, vp.zoom)) {
                         ui_down.update(cx, |s, _| {
                             s.drag_mode = DragMode::Resizing {
                                 node: node_id,
@@ -2933,8 +2944,10 @@ pub fn render(
                         Vec::new()
                     };
 
+                    // Only the player's parts move; a synthesized circuit follows its code.
                     let nodes_with_offsets: Vec<(NodeId, Vec2)> = dragged_ids
                         .into_iter()
+                        .filter(|id| app.controller.node_is_editable(*id))
                         .filter_map(|id| {
                             app.controller.board_graph().node(id).map(|n| {
                                 (
@@ -3041,7 +3054,7 @@ pub fn render(
                     cx.notify();
                     return;
                 }
-                if !app.controller.board_is_editable() {
+                if !app.controller.board_takes_edits() {
                     return;
                 }
 
@@ -3111,7 +3124,7 @@ pub fn render(
             };
 
             let mut needs_redraw = app.controller.wiring_from_pin.is_some();
-            let editable = app.controller.board_is_editable();
+            let editable = app.controller.board_takes_edits();
 
             match drag {
                 DragMode::DraggingNodes {
@@ -3125,7 +3138,7 @@ pub fn render(
                         let dist = ((ev.position.x.as_f32() - start_screen.x.as_f32()).powi(2)
                             + (ev.position.y.as_f32() - start_screen.y.as_f32()).powi(2))
                         .sqrt();
-                        if editable && (moved || dist > DRAG_THRESHOLD_PX) {
+                        if editable && !nodes.is_empty() && (moved || dist > DRAG_THRESHOLD_PX) {
                             if !moved {
                                 app.controller.begin_drag_snapshot();
                             }
@@ -3276,7 +3289,7 @@ pub fn render(
                                 bounds.origin,
                                 PIN_HIT_RADIUS_PX,
                             ) && target != from
-                                && app.controller.board_is_editable()
+                                && app.controller.board_takes_edits()
                             {
                                 app.controller.connect_pins(from, target);
                             }
@@ -3383,6 +3396,12 @@ pub fn render(
                 return;
             }
             let mods = ev.keystroke.modifiers;
+            // A machine's Keyboard selected on its own takes every key (⌘Esc lets go).
+            if crate::system_board::key(app, &ev.keystroke.key, mods, true) {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             // Key-bound inputs and a selected Keyboard node get the key before any shortcut.
             if !mods.platform && !mods.control && app.controller.key_event(&ev.keystroke.key, true) {
                 cx.stop_propagation();
@@ -3437,7 +3456,7 @@ pub fn render(
                         cx.notify();
                     }
                 }
-                "backspace" | "delete" if app.controller.board_is_editable() => {
+                "backspace" | "delete" if app.controller.board_takes_edits() => {
                     let sel_wire = ui_key_down.update(cx, |s, _| s.selected_wire.take());
                     if !app.controller.selected.is_empty() || app.controller.selected_node.is_some() {
                         app.controller.delete_selected();
@@ -3459,8 +3478,17 @@ pub fn render(
                 _ => {}
             }
         }))
+        .on_modifiers_changed(cx.listener(move |app, ev: &ModifiersChangedEvent, window, _| {
+            if focus_mods.is_focused(window) {
+                crate::system_board::modifiers(app, ev.modifiers);
+            }
+        }))
         .on_key_up(cx.listener(move |app, ev: &KeyUpEvent, window, cx| {
             if !focus_keys_up.is_focused(window) {
+                return;
+            }
+            if crate::system_board::key(app, &ev.keystroke.key, ev.keystroke.modifiers, false) {
+                cx.stop_propagation();
                 return;
             }
             if app.controller.key_event(&ev.keystroke.key, false) {
@@ -3521,7 +3549,7 @@ pub fn render(
                 let Some(drag) = app.dock_drag.take() else {
                     return;
                 };
-                if !app.controller.board_is_editable() {
+                if !app.controller.board_takes_edits() {
                     cx.notify();
                     return;
                 }

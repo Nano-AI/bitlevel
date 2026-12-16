@@ -232,6 +232,8 @@ pub struct GameController {
 
     /// Text each Terminal node has printed (last 4 KB), cleared on reset.
     pub terminal_text: BTreeMap<NodeId, String>,
+    /// The running machine's CPU output ports by name (`system_board`); lamps show these.
+    pub machine_outputs: BTreeMap<String, LogicVec>,
     /// Key a selected Keyboard node is holding down (released on key up or blur).
     held_key: Option<String>,
     /// Setting being edited (node, field): its keystrokes share one undo step.
@@ -239,6 +241,15 @@ pub struct GameController {
     /// Files loaded into Cartridge / RAM nodes, by [`Self::device_file_key`]. Remembered on
     /// this machine only; never saved in projects or share codes.
     pub device_files: BTreeMap<String, PathBuf>,
+
+    /// The player's parts on a synthesized board (spec 8d): Editor, Notes, devices and their
+    /// links to the circuit's ports. Edited instead of `schematic` while [`Self::is_layered`].
+    pub layer: SchematicGraph,
+    /// Keys bound to the synthesized circuit's 1-bit inputs, by port name.
+    pub port_keys: BTreeMap<String, String>,
+    /// What a layered board shows: the circuit beside the Editor plus the layer
+    /// ([`crate::board_layer::merge`]); rebuilt after every edit and synthesis.
+    board_cache: SchematicGraph,
 
     /// Title of the project file this bench was opened from or last saved as.
     pub project_title: Option<String>,
@@ -337,9 +348,13 @@ impl GameController {
             highlighted_verilog_line: None,
             highlighted_synth_nodes: Vec::new(),
             terminal_text: BTreeMap::new(),
+            machine_outputs: BTreeMap::new(),
             held_key: None,
             setting_edit: None,
             device_files: BTreeMap::new(),
+            layer: crate::board_layer::empty_layer("layer"),
+            port_keys: BTreeMap::new(),
+            board_cache: SchematicGraph::default(),
             project_title: None,
             project_baseline: String::new(),
         };
@@ -405,6 +420,7 @@ impl GameController {
         self.redo_stack.clear();
         self.clear_selection();
         self.terminal_text.clear();
+        self.machine_outputs.clear();
         self.wiring_from_pin = None;
         self.hardware_displays.clear();
         self.bench_mode = BenchMode::Build;
@@ -413,6 +429,8 @@ impl GameController {
         self.verilog_dirty_at = None;
         self.highlighted_verilog_line = None;
         self.highlighted_synth_nodes.clear();
+        self.layer = crate::board_layer::empty_layer(&self.active_level_id.0);
+        self.port_keys.clear();
         self.active_mission = mission_for(&self.active_level_id);
 
         if let Some(level) = self.active_level().cloned() {
@@ -447,6 +465,7 @@ impl GameController {
         self.redo_stack.clear();
         self.clear_selection();
         self.terminal_text.clear();
+        self.machine_outputs.clear();
         self.wiring_from_pin = None;
         self.hardware_displays.clear();
         self.bench_mode = BenchMode::Build;
@@ -463,10 +482,19 @@ impl GameController {
         if let Some(preset) = self.sandbox_presets.get(idx).cloned() {
             self.active_tab = default_tab_for_mode(preset.mode);
             self.bench_mode = default_bench_mode_for_mode(preset.mode);
-            self.schematic = preset
+            let starter = preset
                 .starters
                 .starter_schematic
                 .unwrap_or_else(|| SchematicGraph::new(&preset.id));
+            self.port_keys.clear();
+            // Run Doom has no Build board: its starter is the system around the CPU.
+            if preset.id == DOOM_PRESET_ID {
+                self.layer = starter;
+                self.schematic = SchematicGraph::new(&preset.id);
+            } else {
+                self.layer = crate::board_layer::empty_layer(&preset.id);
+                self.schematic = starter;
+            }
             self.verilog_source = preset.starters.starter_verilog.unwrap_or_default();
             self.asm_source = preset.starters.starter_asm.unwrap_or_default();
             self.pio_source = preset
@@ -516,6 +544,8 @@ impl GameController {
                 tiny_c: self.tiny_c_source.clone(),
             },
             inputs: self.input_port_states.clone(),
+            layer: (!self.layer.nodes.is_empty()).then(|| self.layer.clone()),
+            port_keys: self.port_keys.clone(),
         }
     }
 
@@ -533,6 +563,10 @@ impl GameController {
         self.tiny_c_source = project.code.tiny_c;
         self.input_port_states = project.inputs;
         self.init_input_port_states_from_schematic();
+        if let Some(layer) = project.layer {
+            self.layer = layer;
+        }
+        self.port_keys = project.port_keys;
 
         self.set_bench_mode(project.bench_mode);
         if project.bench_mode == BenchMode::Firmware
@@ -561,6 +595,7 @@ impl GameController {
     fn project_fingerprint(&self) -> String {
         serde_json::to_string(&(
             &self.schematic,
+            (&self.layer, &self.port_keys),
             &self.verilog_source,
             &self.asm_source,
             &self.pio_source,
@@ -651,7 +686,7 @@ impl GameController {
         board
     }
 
-    /// True on the **Run Doom** sandbox, where the board holds the Doom machine.
+    /// True on the **Run Doom** sandbox: the CPU circuit wired to the Doom machine's devices.
     pub fn is_doom_sandbox(&self) -> bool {
         self.screen == AppScreen::Sandbox
             && self
@@ -809,7 +844,8 @@ impl GameController {
 
     fn push_undo(&mut self) {
         self.setting_edit = None;
-        self.undo_stack.push(self.schematic.clone());
+        let snapshot = self.edit_graph().clone();
+        self.undo_stack.push(snapshot);
         if self.undo_stack.len() > 64 {
             self.undo_stack.remove(0);
         }
@@ -826,10 +862,12 @@ impl GameController {
         self.push_undo();
         let snapped = pos.snap(16.0);
         let (size, pins) = default_geometry_for_kind(&kind, &self.build_component_library());
-        let id = self.schematic.add_node(label, kind, snapped, size, pins);
+        let id = self.edit_graph_mut().add_node(label, kind, snapped, size, pins);
         self.selected_node = Some(id);
-        self.init_input_port_states_from_schematic();
-        self.sync_and_simulate();
+        if !self.is_layered() {
+            self.init_input_port_states_from_schematic();
+        }
+        self.after_edit();
         id
     }
 
@@ -837,15 +875,16 @@ impl GameController {
     pub fn move_node(&mut self, id: NodeId, pos: Vec2) {
         let snapped = pos.snap(16.0);
         if self
-            .schematic
+            .edit_graph()
             .nodes
             .iter()
             .any(|n| n.id == id && n.position != snapped)
         {
             self.push_undo();
-            if let Some(node_mut) = self.schematic.nodes.iter_mut().find(|n| n.id == id) {
+            if let Some(node_mut) = self.edit_graph_mut().nodes.iter_mut().find(|n| n.id == id) {
                 node_mut.position = snapped;
             }
+            self.rebuild_board();
         }
     }
 
@@ -858,8 +897,11 @@ impl GameController {
     /// Update a node's snapped position live during a drag without pushing extra undo frames.
     pub fn move_node_live(&mut self, id: NodeId, pos: Vec2) {
         let snapped = pos.snap(16.0);
-        if let Some(node_mut) = self.schematic.nodes.iter_mut().find(|n| n.id == id) {
+        if let Some(node_mut) = self.edit_graph_mut().nodes.iter_mut().find(|n| n.id == id)
+            && node_mut.position != snapped
+        {
             node_mut.position = snapped;
+            self.rebuild_board();
         }
     }
 
@@ -884,12 +926,12 @@ impl GameController {
                 DeviceKind::Terminal { .. } => "TERM",
                 DeviceKind::Keyboard { .. } => "KBD",
                 DeviceKind::Timer { .. } => "TMR",
-                DeviceKind::Control => "CTRL",
+                DeviceKind::Control { .. } => "CTRL",
             },
             SchematicNodeKind::Editor { .. } => "ED",
             SchematicNodeKind::Note { .. } => "NOTE",
         };
-        let label = next_unique_node_label(&self.schematic, prefix);
+        let label = next_unique_node_label(self.edit_graph(), prefix);
         let kind = match kind {
             SchematicNodeKind::InputPort { width, key, .. } => SchematicNodeKind::InputPort {
                 name: label.clone(),
@@ -911,9 +953,9 @@ impl GameController {
             other => other,
         };
         let id = self.place_component(kind, label, world_pos);
-        if self.schematic.node(id).and_then(|n| bus_adapter_is_split(&n.kind)).is_some() {
+        if self.edit_graph().node(id).and_then(|n| bus_adapter_is_split(&n.kind)).is_some() {
             self.resize_bus_adapter(id, self.default_bus_width());
-            self.sync_and_simulate();
+            self.after_edit();
         }
         id
     }
@@ -922,7 +964,7 @@ impl GameController {
     /// existing bit wires stay attached; callers make sure no wire sits on the bus pin or on a
     /// bit that would disappear.
     fn resize_bus_adapter(&mut self, id: NodeId, bits: usize) {
-        let Some(node) = self.schematic.nodes.iter_mut().find(|n| n.id == id) else {
+        let Some(node) = self.edit_graph_mut().nodes.iter_mut().find(|n| n.id == id) else {
             return;
         };
         let Some(split) = bus_adapter_is_split(&node.kind) else {
@@ -937,7 +979,7 @@ impl GameController {
     /// Can the bus pin `pin` of a splitter / joiner take a `bits`-wide bus by resizing the part?
     /// Only while its bus pin is free and every wired bit still exists afterwards.
     fn adapter_can_take(&self, pin: PinId, bits: usize) -> bool {
-        let Some(node) = self.schematic.node(pin.node) else {
+        let Some(node) = self.edit_graph().node(pin.node) else {
             return false;
         };
         let Some(split) = bus_adapter_is_split(&node.kind) else {
@@ -947,7 +989,7 @@ impl GameController {
         if adapter_bit_of(split, count, pin.index as usize).is_some() {
             return false;
         }
-        self.schematic
+        self.edit_graph()
             .wires
             .iter()
             .flat_map(|w| [w.from, w.to])
@@ -959,7 +1001,7 @@ impl GameController {
     /// when a splitter / joiner must first resize to fit, `Err` with the hover line for `b`.
     fn wire_width_fit(&self, a: PinId, b: PinId) -> Result<Option<(NodeId, usize)>, &'static str> {
         let width = |p: PinId| {
-            self.schematic
+            self.board_graph()
                 .node(p.node)
                 .and_then(|n| n.pins.get(p.index as usize))
                 .map(|l| l.width)
@@ -986,15 +1028,25 @@ impl GameController {
 
     /// Delete a single wire by its [`WireId`] with one undo snapshot and immediate re-simulation.
     pub fn delete_wire(&mut self, wire_id: WireId) -> bool {
-        let before = self.schematic.wires.len();
-        if !self.schematic.wires.iter().any(|w| w.id == wire_id) {
+        // A link to a circuit port is a tunnel in the layer.
+        if let Some(tunnel) = crate::board_layer::link_tunnel(wire_id).filter(|_| self.is_layered()) {
+            if !self.layer.tunnels.iter().any(|t| t.id == tunnel) {
+                return false;
+            }
+            self.push_undo();
+            self.layer.tunnels.retain(|t| t.id != tunnel);
+            self.after_edit();
+            return true;
+        }
+        let before = self.edit_graph().wires.len();
+        if !self.edit_graph().wires.iter().any(|w| w.id == wire_id) {
             return false;
         }
         self.push_undo();
-        self.schematic.wires.retain(|w| w.id != wire_id);
-        let removed = self.schematic.wires.len() < before;
+        self.edit_graph_mut().wires.retain(|w| w.id != wire_id);
+        let removed = self.edit_graph().wires.len() < before;
         if removed {
-            self.sync_and_simulate();
+            self.after_edit();
         }
         removed
     }
@@ -1009,7 +1061,7 @@ impl GameController {
             .iter()
             .copied()
             .filter(|id| {
-                self.schematic.node(*id).is_some_and(|n| {
+                self.edit_graph().node(*id).is_some_and(|n| {
                     !matches!(
                         n.kind,
                         SchematicNodeKind::InputPort { .. }
@@ -1023,11 +1075,16 @@ impl GameController {
             return 0;
         }
         self.push_undo();
-        let before = self.schematic.nodes.len();
-        self.schematic.nodes.retain(|n| !removable.contains(&n.id));
-        self.schematic
+        let graph = self.edit_graph_mut();
+        let before = graph.nodes.len();
+        graph.nodes.retain(|n| !removable.contains(&n.id));
+        graph
             .wires
             .retain(|w| !removable.contains(&w.from.node) && !removable.contains(&w.to.node));
+        graph
+            .tunnels
+            .retain(|t| t.attached_pin.is_none_or(|p| !removable.contains(&p.node)));
+        let after = graph.nodes.len();
         self.selected.retain(|id| !removable.contains(id));
         if self
             .selected_node
@@ -1041,9 +1098,9 @@ impl GameController {
         {
             self.wiring_from_pin = None;
         }
-        let removed = before.saturating_sub(self.schematic.nodes.len());
+        let removed = before.saturating_sub(after);
         if removed > 0 {
-            self.sync_and_simulate();
+            self.after_edit();
         }
         removed
     }
@@ -1447,9 +1504,17 @@ impl GameController {
         if from == to || from.node == to.node {
             return None;
         }
+        if self.is_layered() {
+            match (self.layer.node(from.node).is_some(), self.layer.node(to.node).is_some()) {
+                (true, true) => {}
+                (true, false) => return self.link_to_port(from, to),
+                (false, true) => return self.link_to_port(to, from),
+                (false, false) => return None, // the circuit follows the code
+            }
+        }
         // Prevent duplicate wire between same pair
         if self
-            .schematic
+            .edit_graph()
             .wires
             .iter()
             .any(|w| (w.from == from && w.to == to) || (w.from == to && w.to == from))
@@ -1457,16 +1522,16 @@ impl GameController {
             return None;
         }
 
-        self.schematic.node(from.node)?.pins.get(from.index as usize)?;
-        self.schematic.node(to.node)?.pins.get(to.index as usize)?;
+        self.edit_graph().node(from.node)?.pins.get(from.index as usize)?;
+        self.edit_graph().node(to.node)?.pins.get(to.index as usize)?;
         let resize = self.wire_width_fit(from, to).ok()?;
         self.push_undo();
         if let Some((node, bits)) = resize {
             self.resize_bus_adapter(node, bits);
         }
 
-        let from_pin = self.schematic.node(from.node)?.pins[from.index as usize].clone();
-        let to_pin = self.schematic.node(to.node)?.pins[to.index as usize].clone();
+        let from_pin = self.edit_graph().node(from.node)?.pins[from.index as usize].clone();
+        let to_pin = self.edit_graph().node(to.node)?.pins[to.index as usize].clone();
 
         // Normalize direction so output drives input when applicable
         let (src, dst, width) = if from_pin.dir == PortDir::Input && to_pin.dir == PortDir::Output {
@@ -1475,15 +1540,43 @@ impl GameController {
             (from, to, from_pin.width)
         };
 
-        let p0 = self.schematic.pin_world_pos(src)?;
-        let p1 = self.schematic.pin_world_pos(dst)?;
+        let p0 = self.edit_graph().pin_world_pos(src)?;
+        let p1 = self.edit_graph().pin_world_pos(dst)?;
         let mid_x = ((p0.x + p1.x) * 0.5 / 16.0).round() * 16.0;
         let waypoints = vec![Vec2::new(mid_x, p0.y), Vec2::new(mid_x, p1.y)];
 
-        let wid = self.schematic.add_wire(src, dst, width, waypoints);
+        let wid = self.edit_graph_mut().add_wire(src, dst, width, waypoints);
         self.wiring_from_pin = None;
-        self.sync_and_simulate();
+        self.after_edit();
         Some(wid)
+    }
+
+    /// Wire layer pin `pin` to the circuit port whose terminal `port_pin` is on (a tunnel by
+    /// port name). Widths must match.
+    fn link_to_port(&mut self, pin: PinId, port_pin: PinId) -> Option<WireId> {
+        let board = self.board_graph();
+        let (name, width) = match &board.node(port_pin.node)?.kind {
+            SchematicNodeKind::InputPort { name, width, .. }
+            | SchematicNodeKind::OutputPort { name, width }
+            | SchematicNodeKind::InOutPort { name, width, .. } => (name.clone(), *width),
+            _ => return None,
+        };
+        let layout = board.node(pin.node)?.pins.get(pin.index as usize)?;
+        if layout.width != width
+            || self
+                .layer
+                .tunnels
+                .iter()
+                .any(|t| t.attached_pin == Some(pin) && t.net_name == name)
+        {
+            return None;
+        }
+        let pos = self.layer.pin_world_pos(pin)?;
+        self.push_undo();
+        let tunnel = self.layer.add_tunnel(name, width, pos, Some(pin));
+        self.wiring_from_pin = None;
+        self.after_edit();
+        Some(crate::board_layer::link_wire_id(tunnel))
     }
 
     /// Delete every selected node (fixed level I/O ports stay) and their wires, as one undo step.
@@ -1549,11 +1642,17 @@ impl GameController {
 
     /// The node whose properties card is open: the one clicked node, when it has settings.
     pub fn properties_card(&self) -> Option<NodeId> {
-        if !self.board_is_editable() {
-            return None; // synthesized hardware: its nodes aren't the player's to configure
-        }
         let id = self.selected_node.filter(|_| self.selected.len() == 1)?;
-        let settings = match &self.board_graph().node(id)?.kind {
+        let kind = &self.board_graph().node(id)?.kind;
+        if self.is_layered() && self.layer.node(id).is_none() {
+            // Synthesized hardware isn't the player's to configure, except a key for a 1-bit
+            // input the code declares (kept by port name, not on the node).
+            return is_bindable_port(kind).then_some(id);
+        }
+        if !self.board_takes_edits() {
+            return None;
+        }
+        let settings = match kind {
             // A Keyboard / Terminal wired to gates has no address to set.
             SchematicNodeKind::Device(d) if !d.is_bus_only() => self.device_on_bus(id),
             kind => node_has_settings(kind),
@@ -1574,17 +1673,40 @@ impl GameController {
 
     /// Change a Cartridge node's size-register address.
     pub fn set_cartridge_size_reg(&mut self, id: NodeId, addr: u32) {
-        self.edit_setting(id, "size_reg", |k| match k {
-            SchematicNodeKind::Device(DeviceKind::Cartridge { size_reg, .. }) if *size_reg != addr => {
-                *size_reg = addr;
-                true
-            }
-            _ => false,
+        self.set_device_register(id, addr);
+    }
+
+    /// Change a device's one register besides its base: the Cartridge's size register, the
+    /// Screen's frame flip, the Control's halt.
+    pub fn set_device_register(&mut self, id: NodeId, addr: u32) {
+        self.edit_setting(id, "register", |k| {
+            let reg = match k {
+                SchematicNodeKind::Device(DeviceKind::Cartridge { size_reg: r, .. })
+                | SchematicNodeKind::Device(DeviceKind::Screen { flip: r, .. })
+                | SchematicNodeKind::Device(DeviceKind::Control { halt: r }) => r,
+                _ => return false,
+            };
+            let changed = *reg != addr;
+            *reg = addr;
+            changed
         });
     }
 
     /// Bind (or with `None` unbind) a key to a 1-bit input node.
     pub fn set_input_key(&mut self, id: NodeId, binding: Option<String>) {
+        if self.is_layered() && self.layer.node(id).is_none() {
+            let Some(SchematicNodeKind::InputPort { name, .. }) =
+                self.board_graph().node(id).map(|n| n.kind.clone())
+            else {
+                return;
+            };
+            match binding {
+                Some(key) => self.port_keys.insert(name, key),
+                None => self.port_keys.remove(&name),
+            };
+            self.rebuild_board();
+            return;
+        }
         self.end_setting_edit(); // each binding is its own undo step
         self.edit_setting(id, "key", |k| match k {
             SchematicNodeKind::InputPort { key, .. } if *key != binding => {
@@ -1619,13 +1741,14 @@ impl GameController {
         field: &'static str,
         change: impl FnOnce(&mut SchematicNodeKind) -> bool,
     ) {
-        let Some(index) = self.schematic.nodes.iter().position(|n| n.id == id) else {
+        let Some(index) = self.edit_graph().nodes.iter().position(|n| n.id == id) else {
             return;
         };
-        let before = self.schematic.clone();
-        if !change(&mut self.schematic.nodes[index].kind) {
+        let before = self.edit_graph().clone();
+        if !change(&mut self.edit_graph_mut().nodes[index].kind) {
             return;
         }
+        self.rebuild_board();
         if self.setting_edit != Some((id, field)) {
             self.undo_stack.push(before);
             if self.undo_stack.len() > 64 {
@@ -1639,12 +1762,13 @@ impl GameController {
     /// Resize a Note or Editor node live during a corner drag (snapped, never below its minimum;
     /// call [`Self::begin_drag_snapshot`] once first).
     pub fn resize_node_live(&mut self, id: NodeId, size: Vec2) {
-        if let Some(n) = self.schematic.nodes.iter_mut().find(|n| n.id == id)
+        if let Some(n) = self.edit_graph_mut().nodes.iter_mut().find(|n| n.id == id)
             && matches!(n.kind, SchematicNodeKind::Note { .. } | SchematicNodeKind::Editor { .. })
         {
             let min = min_node_size(&n.kind);
             let snapped = size.snap(16.0);
             n.size = Vec2::new(snapped.x.max(min.x), snapped.y.max(min.y));
+            self.rebuild_board();
         }
     }
 
@@ -1728,18 +1852,18 @@ impl GameController {
     /// Undo the most recent schematic mutation.
     pub fn undo(&mut self) {
         if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.schematic.clone());
-            self.schematic = prev;
-            self.sync_and_simulate();
+            let now = std::mem::replace(self.edit_graph_mut(), prev);
+            self.redo_stack.push(now);
+            self.after_edit();
         }
     }
 
     /// Redo the most recently undone schematic mutation.
     pub fn redo(&mut self) {
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.schematic.clone());
-            self.schematic = next;
-            self.sync_and_simulate();
+            let now = std::mem::replace(self.edit_graph_mut(), next);
+            self.undo_stack.push(now);
+            self.after_edit();
         }
     }
 
@@ -1779,7 +1903,8 @@ impl GameController {
             engine.set_inputs(&self.input_port_states);
             engine.eval_comb();
             self.waveform = engine.trace().clone();
-        } else {
+        } else if !self.is_doom_sandbox() {
+            // Run Doom has no teaching sim: its inputs go to the running CPU (`system_board`).
             self.sync_and_simulate();
         }
         self.refresh_hardware_displays();
@@ -1898,6 +2023,11 @@ impl GameController {
             return;
         }
 
+        if self.bench_mode != mode {
+            // Build edits the schematic and Verilog the layer: one undo history each.
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+        }
         self.bench_mode = mode;
         self.verilog_dirty_at = None;
         self.clear_selection();
@@ -2001,15 +2131,97 @@ impl GameController {
     /// The graph the board paints and hit-tests: synthesized hardware in `VerilogHw`, else the
     /// player's schematic.
     pub fn board_graph(&self) -> &SchematicGraph {
-        match (self.bench_mode, &self.synth_layout) {
-            (BenchMode::VerilogHw, Some(layout)) => &layout.graph,
-            _ => &self.schematic,
+        if self.is_layered() {
+            &self.board_cache
+        } else {
+            &self.schematic
         }
     }
 
-    /// Whether the player may drop, wire, move or delete parts. Inputs stay clickable regardless.
+    /// Whether the player may drop, wire, move or delete gates. Inputs stay clickable regardless.
     pub fn board_is_editable(&self) -> bool {
         self.bench_mode != BenchMode::VerilogHw
+    }
+
+    /// A synthesized board: the circuit follows the code, and the player edits the layer of
+    /// parts around it ([`Self::layer`]).
+    pub fn is_layered(&self) -> bool {
+        self.bench_mode == BenchMode::VerilogHw
+    }
+
+    /// Whether the board takes placing, moving, wiring and deleting at all (gates on a Build
+    /// board, the layer's parts on a synthesized one).
+    pub fn board_takes_edits(&self) -> bool {
+        self.board_is_editable() || self.is_layered()
+    }
+
+    /// Whether a board node is the player's to move or delete.
+    pub fn node_is_editable(&self, id: NodeId) -> bool {
+        self.edit_graph().node(id).is_some()
+    }
+
+    /// Whether a wire may start or end on `pin`: any pin of a part the player placed, and on a
+    /// synthesized board also the circuit's port terminals.
+    pub fn pin_takes_wires(&self, pin: PinId) -> bool {
+        self.node_is_editable(pin.node)
+            || (self.is_layered()
+                && self.board_graph().node(pin.node).is_some_and(|n| {
+                    matches!(
+                        n.kind,
+                        SchematicNodeKind::InputPort { .. }
+                            | SchematicNodeKind::OutputPort { .. }
+                            | SchematicNodeKind::InOutPort { .. }
+                    )
+                }))
+    }
+
+    /// The graph edits go to.
+    fn edit_graph(&self) -> &SchematicGraph {
+        if self.is_layered() { &self.layer } else { &self.schematic }
+    }
+
+    fn edit_graph_mut(&mut self) -> &mut SchematicGraph {
+        if self.is_layered() { &mut self.layer } else { &mut self.schematic }
+    }
+
+    /// After a board edit: a layered board redraws, a Build board re-simulates.
+    fn after_edit(&mut self) {
+        if self.is_layered() {
+            self.rebuild_board();
+        } else {
+            self.sync_and_simulate();
+        }
+    }
+
+    /// Rebuild the layered board from the last circuit layout and the layer.
+    fn rebuild_board(&mut self) {
+        if !self.is_layered() {
+            return;
+        }
+        let empty = SynthLayout::default();
+        let layout = self.synth_layout.as_ref().unwrap_or(&empty);
+        self.board_cache = crate::board_layer::merge(
+            &layout.graph,
+            &layout.port_to_node,
+            &self.layer,
+            &self.port_keys,
+        );
+    }
+
+    /// A new circuit layout: the parts it grew into step aside, then the board redraws.
+    fn after_synthesis(&mut self) {
+        if let Some(layout) = &self.synth_layout
+            && let Some(rect) = crate::board_layer::circuit_rect(&layout.graph, &self.layer)
+        {
+            crate::board_layer::make_room(&mut self.layer, rect);
+        }
+        self.rebuild_board();
+    }
+
+    /// Where the circuit sits on a layered board (top-left, bottom-right), if one is drawn.
+    pub fn circuit_rect(&self) -> Option<(Vec2, Vec2)> {
+        let layout = self.synth_layout.as_ref().filter(|_| self.is_layered())?;
+        crate::board_layer::circuit_rect(&layout.graph, &self.layer)
     }
 
     /// Run a pending debounced Verilog compile (~250ms idle). Returns `true` when the board updated.
@@ -2182,6 +2394,7 @@ impl GameController {
                 self.compile_tiny_c_buffer();
             }
         }
+        self.rebuild_board();
         self.refresh_hardware_displays();
     }
 
@@ -2264,6 +2477,7 @@ impl GameController {
                     self.pin_to_net = layout.pin_to_net.clone();
                     self.synth_layout = Some(layout);
                     self.set_highlighted_verilog_line(self.highlighted_verilog_line);
+                    self.after_synthesis();
                     disp_nl
                 }
                 Err(_) => verify_nl.clone(),
@@ -2295,11 +2509,12 @@ impl GameController {
             if self.synth_layout.is_none() {
                 self.sim_engine = None;
             }
+            self.rebuild_board();
         }
     }
 
     /// Run Doom: word-level synthesis only (turbo runs `*`, `/`, `%` as cells; gate lowering
-    /// can't). The board shows the Doom machine, so there is no layout or teaching sim.
+    /// can't). The CPU is drawn beside its Editor; it runs on the machine, so no teaching sim.
     fn compile_doom_cpu(&mut self, mod_name: &str) {
         let synth = synthesize_verilog_with_options(
             mod_name,
@@ -2336,6 +2551,7 @@ impl GameController {
                         self.synth_layout = None;
                     }
                 }
+                self.after_synthesis();
                 self.netlist = Some(nl);
             }
             // The last good CPU stays drawn under the hazard banner.
@@ -2343,6 +2559,7 @@ impl GameController {
                 self.synth_error = Some(synth_hazard(&self.diagnostics));
                 self.netlist = None;
                 self.netlist_hash = None;
+                self.rebuild_board();
             }
         }
     }
@@ -2358,6 +2575,29 @@ impl GameController {
                 .synth_error
                 .clone()
                 .unwrap_or_else(|| "Your CPU doesn't build yet.".into())),
+        }
+    }
+
+    /// The CPU a machine on this board runs: the Verilog buffer synthesized word-level (turbo
+    /// runs `*`, `/`, `%` as cells). On Run Doom this is also the board's circuit.
+    pub fn machine_cpu(&mut self) -> Result<(Netlist, Option<NetlistHash>), String> {
+        if self.is_doom_sandbox() {
+            return self.doom_cpu();
+        }
+        let synth = synthesize_verilog_with_options(
+            "",
+            &self.verilog_source,
+            SynthOptions {
+                lower_arithmetic_to_gates: false,
+                run_linter: true,
+            },
+        );
+        match synth.netlist {
+            Some(nl) => {
+                let hash = synth.hash.or_else(|| Some(nl.structural_hash()));
+                Ok((nl, hash))
+            }
+            None => Err(synth_hazard(&synth.diagnostics)),
         }
     }
 
@@ -3223,6 +3463,7 @@ fn full_dock_kit() -> Vec<SchematicNodeKind> {
         }),
         SchematicNodeKind::Device(DeviceKind::Screen {
             base: bitlevel_sim::doom_machine::FB_BASE,
+            flip: bitlevel_sim::doom_machine::FRAME_FLIP_ADDR,
         }),
         SchematicNodeKind::Device(DeviceKind::Terminal {
             base: bitlevel_sim::doom_machine::CONSOLE_ADDR,
@@ -3233,7 +3474,9 @@ fn full_dock_kit() -> Vec<SchematicNodeKind> {
         SchematicNodeKind::Device(DeviceKind::Timer {
             base: bitlevel_sim::doom_machine::TIMER_MS_ADDR,
         }),
-        SchematicNodeKind::Device(DeviceKind::Control),
+        SchematicNodeKind::Device(DeviceKind::Control {
+            halt: bitlevel_sim::doom_machine::HALT_ADDR,
+        }),
         SchematicNodeKind::Editor {
             language: EditorLanguage::Verilog,
         },
@@ -3260,9 +3503,25 @@ pub fn min_node_size(kind: &SchematicNodeKind) -> Vec2 {
 pub fn node_has_settings(kind: &SchematicNodeKind) -> bool {
     match kind {
         SchematicNodeKind::InputPort { width: 1, .. } => true,
-        SchematicNodeKind::Device(d) => d.base().is_some(),
+        SchematicNodeKind::Device(d) => device_register(d).is_some() || d.base().is_some(),
         _ => false,
     }
+}
+
+/// A device's register besides its base, with its card label: the Cartridge's size register,
+/// the Screen's frame flip ("present"), the Control's halt.
+pub fn device_register(d: &DeviceKind) -> Option<(&'static str, u32)> {
+    match *d {
+        DeviceKind::Cartridge { size_reg, .. } => Some(("Size register", size_reg)),
+        DeviceKind::Screen { flip, .. } => Some(("Frame flip", flip)),
+        DeviceKind::Control { halt } => Some(("Halt", halt)),
+        _ => None,
+    }
+}
+
+/// A synthesized 1-bit input a key can drive (the clock and reset belong to the machine).
+fn is_bindable_port(kind: &SchematicNodeKind) -> bool {
+    matches!(kind, SchematicNodeKind::InputPort { name, width: 1, .. } if name != "clk" && name != "rst")
 }
 
 /// Last bytes a Terminal node keeps.
@@ -3281,58 +3540,6 @@ fn terminal_put(text: &mut String, byte: u8) {
     }
     if text.len() > TERMINAL_KEEP {
         text.drain(..text.len() - TERMINAL_KEEP);
-    }
-}
-
-fn pin(name: &str, dir: PortDir, width: usize, x: f32, y: f32) -> PinLayout {
-    PinLayout {
-        name: name.into(),
-        dir,
-        width,
-        offset: Vec2::new(x, y),
-    }
-}
-
-/// Geometry of a device node. Bus devices carry one `bus` pin that wires to the Memory bus hub's
-/// `devices` pin; Keyboard and Terminal also have gate-level pins (and their `bus` pin on top).
-fn device_geometry(device: &DeviceKind) -> (Vec2, Vec<PinLayout>) {
-    use PortDir::{InOut, Input, Output};
-    let bus = |w: f32, h: f32| (Vec2::new(w, h), vec![pin("bus", InOut, 32, 0.0, 32.0)]);
-    match device {
-        DeviceKind::MemoryBus => {
-            let cpu_side = [
-                ("imem_addr", Input, 32),
-                ("imem_data", Output, 32),
-                ("dmem_addr", Input, 32),
-                ("dmem_rdata", Output, 32),
-                ("dmem_wdata", Input, 32),
-                ("dmem_wmask", Input, 4),
-                ("dmem_we", Input, 1),
-            ];
-            let mut pins: Vec<PinLayout> = cpu_side
-                .iter()
-                .enumerate()
-                .map(|(i, &(n, d, w))| pin(n, d, w, 0.0, 32.0 + 16.0 * i as f32))
-                .collect();
-            pins.push(pin("devices", InOut, 32, 160.0, 80.0));
-            (Vec2::new(160.0, 160.0), pins)
-        }
-        DeviceKind::Ram { .. } | DeviceKind::Cartridge { .. } => bus(208.0, 80.0),
-        DeviceKind::Screen { .. } => bus(224.0, 176.0),
-        DeviceKind::Timer { .. } => bus(160.0, 64.0),
-        DeviceKind::Control => bus(176.0, 64.0),
-        DeviceKind::Keyboard { .. } => (
-            Vec2::new(208.0, 80.0),
-            vec![pin("key", Output, 8, 208.0, 48.0), pin("bus", InOut, 32, 96.0, 0.0)],
-        ),
-        DeviceKind::Terminal { .. } => (
-            Vec2::new(256.0, 144.0),
-            vec![
-                pin("data", Input, 8, 0.0, 64.0),
-                pin("we", Input, 1, 0.0, 96.0),
-                pin("bus", InOut, 32, 128.0, 0.0),
-            ],
-        ),
     }
 }
 
@@ -3606,7 +3813,7 @@ pub fn default_geometry_for_kind(
             }],
         ),
         SchematicNodeKind::Primitive(cell_kind) => default_primitive_geometry(cell_kind),
-        SchematicNodeKind::Device(device) => device_geometry(device),
+        SchematicNodeKind::Device(device) => device.geometry(),
         SchematicNodeKind::Editor { .. } => (Vec2::new(480.0, 320.0), Vec::new()),
         SchematicNodeKind::Note { .. } => (Vec2::new(192.0, 96.0), Vec::new()),
         SchematicNodeKind::CustomComponent(comp_ref) => {
@@ -4266,7 +4473,7 @@ endmodule
         assert!(ctrl.netlist.is_some(), "starter: {:?}", ctrl.synth_error);
         // The starter module is not a CPU yet: the kit check says so once, in plain words.
         let (starter, _) = ctrl.doom_cpu().expect("starter builds");
-        let err = crate::doom_panel::run_kit(&starter).err().expect("starter rejected");
+        let err = crate::system_board::run_kit(&starter).err().expect("starter rejected");
         assert!(err.contains("never changes imem_addr"), "{err}");
 
         // `--sandbox 4 --solved`: the reference CPU reaches the board and passes the kit.
@@ -4373,7 +4580,7 @@ endmodule
         let (mut c, dir) = temp_controller("bus_devices");
         c.select_sandbox(0);
         let e40 = |c: &GameController| c.diagnostics.iter().filter(|d| d.code == "SCH-E40").count();
-        c.place_component_at(device(DeviceKind::Screen { base: 0x2000_0000 }), Vec2::new(320.0, 80.0));
+        c.place_component_at(device(DeviceKind::Screen { base: 0x2000_0000, flip: 0x3000_000C }), Vec2::new(320.0, 80.0));
         assert_eq!(e40(&c), 1);
         let msg = &c.diagnostics.iter().find(|d| d.code == "SCH-E40").unwrap().message;
         assert_eq!(msg, "Connect this part to a CPU's memory bus");
@@ -4501,7 +4708,7 @@ endmodule
     fn settings_edits_are_undoable_one_step_per_field() {
         let (mut c, dir) = temp_controller("settings_undo");
         c.select_sandbox(0);
-        let scr = c.place_component_at(device(DeviceKind::Screen { base: 0x2000_0000 }), Vec2::new(0.0, 0.0));
+        let scr = c.place_component_at(device(DeviceKind::Screen { base: 0x2000_0000, flip: 0x3000_000C }), Vec2::new(0.0, 0.0));
         let base_of = |c: &GameController| match &c.schematic.node(scr).unwrap().kind {
             SchematicNodeKind::Device(d) => d.base(),
             _ => None,

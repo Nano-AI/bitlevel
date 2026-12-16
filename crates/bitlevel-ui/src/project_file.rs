@@ -64,6 +64,12 @@ pub struct ProjectFile {
     /// Input switch states by port name.
     #[serde(default)]
     pub inputs: BTreeMap<String, LogicVec>,
+    /// The player's parts around a synthesized circuit (Verilog boards), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<SchematicGraph>,
+    /// Keys bound to the synthesized circuit's 1-bit inputs, by port name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_keys: BTreeMap<String, String>,
 }
 
 /// Every code buffer of the bench.
@@ -207,12 +213,15 @@ impl ProjectFile {
         if self.title.is_empty() {
             self.title = "Untitled board".into();
         }
-        self.board = sanitize_graph(&self.board)?;
+        self.board = sanitize_graph(&self.board, SchematicGraph::new(""))?;
+        if let Some(layer) = &self.layer {
+            self.layer = Some(sanitize_graph(layer, crate::board_layer::empty_layer(""))?);
+        }
         for def in &mut self.custom_ics {
             check_ic_id(&def.component_ref)?;
             check_netlist(&def.netlist)?;
             if let Some(graph) = &def.schematic {
-                def.schematic = Some(sanitize_graph(graph)?);
+                def.schematic = Some(sanitize_graph(graph, SchematicGraph::new(""))?);
             }
             def.is_reference_library = false;
         }
@@ -303,8 +312,12 @@ fn finite(v: bitlevel_core::Vec2) -> bool {
 
 /// Rebuild a graph through its own constructors: fresh sequential ids, every wire and tunnel
 /// pointing at a real pin, every width bounded.
-fn sanitize_graph(src: &SchematicGraph) -> Result<SchematicGraph, ProjectError> {
-    let mut out = SchematicGraph::new(clamp_chars(&src.name, MAX_TITLE_CHARS));
+/// `out` is the empty graph to fill (its ids start where the caller wants them).
+fn sanitize_graph(
+    src: &SchematicGraph,
+    mut out: SchematicGraph,
+) -> Result<SchematicGraph, ProjectError> {
+    out.name = clamp_chars(&src.name, MAX_TITLE_CHARS);
     if src.viewport.zoom.is_finite() && src.viewport.zoom > 0.0 && finite(src.viewport.pan) {
         out.viewport = src.viewport;
     }
@@ -513,6 +526,8 @@ mod tests {
                 tiny_c: "int main() { return 0; }\n".into(),
             },
             inputs: BTreeMap::from([("a".to_string(), LogicVec::from_u64(1, 1))]),
+            layer: None,
+            port_keys: BTreeMap::new(),
         }
     }
 

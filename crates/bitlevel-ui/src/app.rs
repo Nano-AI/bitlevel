@@ -240,8 +240,9 @@ pub struct BitLevelApp {
     pub selected_tier_filter: Option<TierId>,
     pub center_view_mode: CenterViewMode,
     pub focus_handle: FocusHandle,
-    /// The Doom machine (Run Doom sandbox only); dropping it stops its CPU thread.
-    pub doom: Option<crate::doom_panel::DoomPanel>,
+    /// The machine on a Verilog board built from nodes (`system_board`); dropping it stops its
+    /// CPU thread.
+    pub system: Option<crate::system_board::SystemBoard>,
     /// Focus handles of text fields drawn on the board (properties card, Note being edited),
     /// refreshed every frame by `board_overlays::render`.
     pub board_text_focus: Vec<FocusHandle>,
@@ -352,7 +353,7 @@ impl BitLevelApp {
             selected_tier_filter: None,
             center_view_mode: CenterViewMode::Schematic,
             focus_handle,
-            doom: None,
+            system: None,
             board_text_focus: Vec::new(),
         };
 
@@ -551,7 +552,7 @@ impl BitLevelApp {
     pub fn select_level(&mut self, id: LevelId, window: &mut Window, cx: &mut Context<Self>) {
         let is_tier6 = id.0.starts_with("6.") || id.0 == "T6-SKIP";
         self.controller.select_level(id);
-        self.doom = None;
+        self.system = None;
         self.active_popout = None;
         self.brief_open = false;
         self.dock_drag = None;
@@ -590,9 +591,7 @@ impl BitLevelApp {
         cx: &mut Context<Self>,
     ) {
         self.controller.select_sandbox(preset_idx);
-        if !self.controller.is_doom_sandbox() {
-            self.doom = None;
-        }
+        self.system = None;
         self.active_popout = None;
         self.brief_open = false;
         self.dock_drag = None;
@@ -706,7 +705,7 @@ impl BitLevelApp {
     pub fn run_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Run Doom has no level to verify: Test means the RV32IM kit (Check my CPU).
         if self.controller.is_doom_sandbox() {
-            crate::doom_panel::check_my_cpu(self, window, cx);
+            crate::system_board::check_my_cpu(self, window, cx);
             return;
         }
         self.pull_active_editor_into_controller(cx);
@@ -1013,7 +1012,7 @@ impl BitLevelApp {
 
         if (key == "backspace" || key == "delete")
             && self.active_popout.is_none()
-            && self.controller.board_is_editable()
+            && self.controller.board_takes_edits()
             && (self.controller.selected_node.is_some() || !self.controller.selected.is_empty())
         {
             self.controller.delete_selected();
@@ -1031,7 +1030,7 @@ impl BitLevelApp {
 
         if (mods.platform || mods.control)
             && key.eq_ignore_ascii_case("z")
-            && self.controller.board_is_editable()
+            && self.controller.board_takes_edits()
         {
             if mods.shift {
                 self.controller.redo();
@@ -1280,8 +1279,8 @@ impl Render for BitLevelApp {
             .key_context("BitLevelApp")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|app, _: &VerifyLevel, window, cx| {
-                // While Doom has the keyboard, Ctrl is fire: Ctrl+Enter belongs to the game.
-                if crate::doom_panel::screen_focused(app, window) {
+                // While the machine has the keyboard, Ctrl is fire: Ctrl+Enter belongs to it.
+                if crate::system_board::keys_live(app) {
                     cx.propagate();
                     return;
                 }

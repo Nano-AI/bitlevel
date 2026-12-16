@@ -85,7 +85,7 @@ const PIXEL_OFF: u32 = 0x111316;
 /// Every mission has a machine on the board (Generic missions get the readout bench).
 pub fn snapshot(controller: &GameController) -> Option<DeviceSnapshot> {
     if controller.is_doom_sandbox() {
-        return None; // the Doom machine sits beside the board (`doom_panel`)
+        return None; // Run Doom is a machine built from nodes (`system_board`)
     }
     let kind = contraptions::infer_contraption_kind(controller);
     let live = contraptions::live_inputs(controller);

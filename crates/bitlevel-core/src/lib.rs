@@ -43,6 +43,6 @@ pub use netlist::{Cell, CellId, CellKind, Net, NetId, Netlist, NetlistHash, PinB
 pub use protocol::{ProtocolFrame, ProtocolKind, SignalRadix, WaveformSignal, WaveformTrace, WaveformTransition};
 pub use schematic::{
     ComponentId, ComponentRef, CustomComponentDef, DeviceKind, EditorLanguage, NetTunnel, NodeId,
-    PinId, PinLayout, SchematicGraph, SchematicNode, SchematicNodeKind, TunnelId, Vec2, Viewport,
+    LAYER_ID_BASE, MEMORY_BUS_CPU_PINS, PinId, PinLayout, SchematicGraph, SchematicNode, SchematicNodeKind, TunnelId, Vec2, Viewport,
     Wire, WireId, keyboard_port_name,
 };

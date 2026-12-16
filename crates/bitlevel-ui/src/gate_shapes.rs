@@ -1699,7 +1699,7 @@ pub fn short_dock_glyph(kind: &SchematicNodeKind) -> &'static str {
             bitlevel_core::DeviceKind::Terminal { .. } => "TERM",
             bitlevel_core::DeviceKind::Keyboard { .. } => "KBD",
             bitlevel_core::DeviceKind::Timer { .. } => "TIMER",
-            bitlevel_core::DeviceKind::Control => "CTRL",
+            bitlevel_core::DeviceKind::Control { .. } => "CTRL",
         },
         SchematicNodeKind::Editor { .. } => "EDITOR",
         SchematicNodeKind::Note { .. } => "NOTE",

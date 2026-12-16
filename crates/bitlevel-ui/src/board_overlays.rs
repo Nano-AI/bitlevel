@@ -42,7 +42,8 @@ pub(crate) struct OverlayState {
 struct Card {
     node: NodeId,
     base: Option<Entity<InputState>>,
-    size_reg: Option<Entity<InputState>>,
+    /// The device's other register (size, frame flip, halt) and its label.
+    register: Option<(&'static str, Entity<InputState>)>,
     bind_focus: FocusHandle,
 }
 
@@ -177,6 +178,8 @@ pub(crate) fn render(
         }
     }
 
+    let canvas_focused = ui.read(cx).canvas_focus.is_focused(window);
+    out.extend(crate::system_board::overlays(app, canvas_focused, window, cx));
     out.extend(render_card(app, ui, window, cx));
 
     // Text fields on the board: app and board shortcuts stay quiet while one has focus.
@@ -187,7 +190,12 @@ pub(crate) fn render(
         .map(|(_, st)| st.read(cx).focus_handle(cx))
         .collect();
     if let Some(card) = &overlays.card {
-        focus.extend(card.base.iter().chain(&card.size_reg).map(|st| st.read(cx).focus_handle(cx)));
+        focus.extend(
+            card.base
+                .iter()
+                .chain(card.register.iter().map(|(_, st)| st))
+                .map(|st| st.read(cx).focus_handle(cx)),
+        );
         focus.push(card.bind_focus.clone());
     }
     app.board_text_focus = focus;
@@ -209,7 +217,7 @@ fn card_origin((x, y, w): (f32, f32, f32), (bw, bh): (f32, f32)) -> (f32, f32) {
 }
 
 /// Screen rect `(x, y, w, h)` of a node, relative to the board's top-left corner.
-fn node_rect(vp: Viewport, n: &SchematicNode) -> (f32, f32, f32, f32) {
+pub(crate) fn node_rect(vp: Viewport, n: &SchematicNode) -> (f32, f32, f32, f32) {
     (
         vp.pan.x + n.position.x * vp.zoom,
         vp.pan.y + n.position.y * vp.zoom,
@@ -262,9 +270,9 @@ fn render_card(
         let card = build_card(&node, window, cx);
         ui.update(cx, |s, _| s.overlays.card = Some(card));
     }
-    let (base, size_reg, bind_focus) = {
+    let (base, register, bind_focus) = {
         let c = ui.read(cx).overlays.card.as_ref()?;
-        (c.base.clone(), c.size_reg.clone(), c.bind_focus.clone())
+        (c.base.clone(), c.register.clone(), c.bind_focus.clone())
     };
 
     let vp = app.controller.viewport;
@@ -304,8 +312,8 @@ fn render_card(
     if let Some(state) = base {
         card = card.child(addr_row("Address", &state, cx));
     }
-    if let Some(state) = size_reg {
-        card = card.child(addr_row("Size register", &state, cx));
+    if let Some((label, state)) = register {
+        card = card.child(addr_row(label, &state, cx));
     }
     match &node.kind {
         SchematicNodeKind::Device(DeviceKind::Cartridge { .. }) => {
@@ -315,11 +323,13 @@ fn render_card(
             card = card.child(file_row(app, id, "card-load-program", "Load program…", "Load program", cx));
         }
         SchematicNodeKind::Device(DeviceKind::Keyboard { .. }) => {
-            card = card.child(
-                div()
-                    .text_color(rgb(theme::INK_3))
-                    .child("Select it alone and type. Delete still removes it."),
-            );
+            // On a machine every key goes to it; on gates Delete stays with the board.
+            let hint = if app.system.is_some() {
+                "Select it alone to play: keys go to the machine. ⌘Esc lets go."
+            } else {
+                "Select it alone and type. Delete still removes it."
+            };
+            card = card.child(div().text_color(rgb(theme::INK_3)).child(hint));
         }
         SchematicNodeKind::InputPort { key, .. } => {
             let board = ui.read(cx).canvas_focus.clone();
@@ -332,15 +342,15 @@ fn render_card(
 
 fn build_card(node: &SchematicNode, window: &mut Window, cx: &mut Context<BitLevelApp>) -> Card {
     let id = node.id;
-    let mut field = |value: u32, size_reg: bool| {
+    let mut field = |value: u32, register: bool| {
         let state = cx.new(|cx| InputState::new(window, cx).default_value(format_addr(value)));
         cx.subscribe(&state, move |app: &mut BitLevelApp, state, ev: &InputEvent, cx| {
             if !matches!(ev, InputEvent::Change) {
                 return;
             }
             if let Some(addr) = valid_addr(&state.read(cx).value()) {
-                if size_reg {
-                    app.controller.set_cartridge_size_reg(id, addr);
+                if register {
+                    app.controller.set_device_register(id, addr);
                 } else {
                     app.controller.set_device_base(id, addr);
                 }
@@ -350,17 +360,17 @@ fn build_card(node: &SchematicNode, window: &mut Window, cx: &mut Context<BitLev
         .detach();
         state
     };
-    let (base, size_reg) = match &node.kind {
-        SchematicNodeKind::Device(DeviceKind::Cartridge { base, size_reg }) => {
-            (Some(field(*base, false)), Some(field(*size_reg, true)))
-        }
-        SchematicNodeKind::Device(d) => (d.base().map(|b| field(b, false)), None),
+    let (base, register) = match &node.kind {
+        SchematicNodeKind::Device(d) => (
+            d.base().map(|b| field(b, false)),
+            crate::controller::device_register(d).map(|(label, r)| (label, field(r, true))),
+        ),
         _ => (None, None),
     };
     Card {
         node: id,
         base,
-        size_reg,
+        register,
         bind_focus: cx.focus_handle(),
     }
 }
@@ -511,7 +521,7 @@ fn save_device_files(files: &BTreeMap<String, PathBuf>) {
     }
 }
 
-fn prompt_device_file(id: NodeId, prompt: &'static str, window: &mut Window, cx: &mut Context<BitLevelApp>) {
+pub(crate) fn prompt_device_file(id: NodeId, prompt: &'static str, window: &mut Window, cx: &mut Context<BitLevelApp>) {
     let picked = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -531,7 +541,7 @@ fn prompt_device_file(id: NodeId, prompt: &'static str, window: &mut Window, cx:
 }
 
 /// Remember `path` for a Cartridge / RAM node (any readable file).
-fn set_device_file(app: &mut BitLevelApp, id: NodeId, path: &Path, cx: &mut Context<BitLevelApp>) {
+pub(crate) fn set_device_file(app: &mut BitLevelApp, id: NodeId, path: &Path, cx: &mut Context<BitLevelApp>) {
     let name = file_label(path);
     if std::fs::metadata(path).is_err() {
         app.set_status(format!("Couldn't read {name}."), true, cx);

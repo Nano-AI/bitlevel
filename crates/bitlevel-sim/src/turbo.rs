@@ -564,6 +564,25 @@ impl TurboSim {
         }
 
         let clk_port = netlist.port_nets.get("clk").copied();
+        // A submodule's `clk` is the top `clk` through plain copies (`Buf`): follow them back.
+        let copy_of: HashMap<NetId, NetId> = netlist
+            .cells
+            .iter()
+            .filter(|c| c.kind == CellKind::Buf)
+            .filter_map(|c| Some((*c.outputs.values().next()?, *c.inputs.get("a")?)))
+            .collect();
+        let is_top_clk = |mut net: NetId| {
+            for _ in 0..=copy_of.len() {
+                if Some(net) == clk_port {
+                    return true;
+                }
+                match copy_of.get(&net) {
+                    Some(&src) => net = src,
+                    None => return false,
+                }
+            }
+            false
+        };
         for cell in &netlist.cells {
             match &cell.kind {
                 CellKind::CustomInst { .. }
@@ -580,7 +599,7 @@ impl TurboSim {
                 CellKind::Dff { .. } | CellKind::Sram { .. } => {
                     let clk = cell.inputs.get("clk").or_else(|| cell.inputs.get("clock"));
                     if let Some(&clk) = clk
-                        && Some(clk) != clk_port
+                        && !is_top_clk(clk)
                         && drivers.get(clk.0 as usize).is_some_and(|&n| n > 0)
                     {
                         let name = nets.get(clk.0 as usize).map_or("?", |n| n.name.as_str());
@@ -1894,6 +1913,33 @@ pub(crate) mod tests {
                 nl.module_name
             );
         }
+    }
+
+    /// A register inside a submodule is clocked by the top `clk` through the instance's port.
+    #[test]
+    fn submodule_registers_run_on_the_top_clock() {
+        let src = "module counter(input clk, output [3:0] q);
+                     reg [3:0] r; always @(posedge clk) r <= r + 4'd1; assign q = r;
+                   endmodule
+                   module top(input clk, output [3:0] q);
+                     counter c(.clk(clk), .q(q));
+                   endmodule";
+        let nl = bitlevel_hdl::synthesize_verilog_with_options(
+            "top",
+            src,
+            bitlevel_hdl::SynthOptions {
+                lower_arithmetic_to_gates: false,
+                run_linter: true,
+            },
+        )
+        .netlist
+        .unwrap();
+        let mut sim = TurboSim::compile(&nl).unwrap_or_else(|e| panic!("{e:#?}"));
+        for _ in 0..3 {
+            sim.tick();
+        }
+        sim.eval();
+        assert_eq!(sim.get("q"), Some(3));
     }
 
     /// Hand-built netlist with cells the Verilog reference ICs don't produce (Sram, Rom, Dlatch,

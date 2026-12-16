@@ -4,7 +4,8 @@ use crate::catalog::{default_campaign_levels, level_by_id};
 use crate::model::{CurriculumError, StarterTemplates};
 use crate::reference_lib::reference_component_by_id;
 use bitlevel_core::{
-    CustomComponentDef, LevelId, LevelMode, LevelTrack, PlayMode, PlayerProgress, PortDef, TierId,
+    CustomComponentDef, DeviceKind, EditorLanguage, LAYER_ID_BASE, MEMORY_BUS_CPU_PINS, PinId,
+    SchematicGraph, SchematicNodeKind, Vec2, LevelId, LevelMode, LevelTrack, PlayMode, PlayerProgress, PortDef, TierId,
     TINY_TAPEOUT_CELL_BUDGET,
 };
 use serde::{Deserialize, Serialize};
@@ -346,12 +347,55 @@ endmodule
         cell_budget: None,
         ports: ports.clone(),
         starters: StarterTemplates {
-            starter_schematic: Some(crate::catalog::starter_schematic_from_ports("rv32_core", &ports)),
+            starter_schematic: Some(doom_system_layer()),
             starter_verilog: Some(starter_verilog.into()),
             ..Default::default()
         },
         included_reference_ics: Vec::new(),
     }
+}
+
+/// The Run Doom board around the synthesized CPU (which the bench draws right of the Editor):
+/// the Editor, the Memory bus hub with every CPU bus port linked in by name (tunnels), and the
+/// reference map's devices wired to the hub. Ids start at [`LAYER_ID_BASE`].
+pub fn doom_system_layer() -> SchematicGraph {
+    let mut g = SchematicGraph::with_id_base("sandbox_doom", LAYER_ID_BASE);
+    let place = |g: &mut SchematicGraph, label: &str, kind: SchematicNodeKind, x: f32, y: f32| {
+        let (size, pins) = match &kind {
+            SchematicNodeKind::Device(d) => d.geometry(),
+            _ => (Vec2::new(448.0, 432.0), Vec::new()),
+        };
+        g.add_node(label, kind, Vec2::new(x, y), size, pins)
+    };
+    use DeviceKind as D;
+    place(&mut g, "ED1", SchematicNodeKind::Editor { language: EditorLanguage::Verilog }, 0.0, 0.0);
+    // The starter CPU is drawn at x 544..1136, y 0..288 (a bigger CPU pushes the parts right).
+    let hub = place(&mut g, "BUS1", SchematicNodeKind::Device(D::MemoryBus), 1232.0, 64.0);
+    let devices = [
+        ("CTRL1", D::Control { halt: 0x3000_0014 }, 0.0, 480.0),
+        ("SCR1", D::Screen { base: 0x2000_0000, flip: 0x3000_000C }, 1488.0, 0.0),
+        ("TERM1", D::Terminal { base: 0x3000_0000 }, 1488.0, 288.0),
+        ("RAM1", D::Ram { base: 0 }, 544.0, 576.0),
+        ("CART1", D::Cartridge { base: 0x1000_0000, size_reg: 0x3000_0010 }, 784.0, 576.0),
+        ("TMR1", D::Timer { base: 0x3000_0008 }, 1024.0, 576.0),
+        ("KBD1", D::Keyboard { base: 0x3000_0004 }, 1216.0, 576.0),
+    ];
+    let pin = |g: &SchematicGraph, node, name: &str| {
+        let index = g.node(node)?.pins.iter().position(|p| p.name == name)? as u16;
+        Some(PinId { node, index })
+    };
+    let hub_devices = pin(&g, hub, "devices").expect("hub devices pin");
+    for (label, kind, x, y) in devices {
+        let id = place(&mut g, label, SchematicNodeKind::Device(kind), x, y);
+        let bus = pin(&g, id, "bus").expect("device bus pin");
+        g.add_wire(bus, hub_devices, 32, Vec::new());
+    }
+    for (name, _, width) in MEMORY_BUS_CPU_PINS {
+        let at = pin(&g, hub, name).expect("hub cpu pin");
+        let pos = g.pin_world_pos(at).unwrap_or_default();
+        g.add_tunnel(name, width, pos, Some(at));
+    }
+    g
 }
 
 /// All open-ended sandbox presets: [`verilog_studio_preset`] at index `3`, [`doom_preset`] at `4`.

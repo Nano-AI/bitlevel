@@ -299,13 +299,9 @@ pub fn render_stage(
     }
 }
 
-/// What sits on the board: the Doom machine on the Run Doom sandbox, else the schematic.
+/// The board (a machine built from nodes draws its live parts over it: `system_board`).
 fn board(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement {
-    if app.controller.is_doom_sandbox() {
-        crate::doom_panel::render(app, window, cx)
-    } else {
-        crate::schematic_canvas::render(app, window, cx)
-    }
+    crate::schematic_canvas::render(app, window, cx)
 }
 
 fn begin_float_drag(position: Point<Pixels>) {

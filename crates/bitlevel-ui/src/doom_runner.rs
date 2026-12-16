@@ -5,7 +5,9 @@
 
 use bitlevel_core::Netlist;
 use bitlevel_sim::rv32_kit::doom_cartridge;
-use bitlevel_sim::{DoomMachine, FB_PIXELS, MemoryBus, TurboSim};
+use bitlevel_core::PortDir;
+use bitlevel_sim::{DeviceMap, DoomMachine, FB_PIXELS, MemoryBus, TurboSim};
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -42,6 +44,13 @@ pub enum DoomCommand {
     },
     /// A valid WAD reboots the machine with it; anything else sets `error` and changes nothing.
     LoadWad(Vec<u8>),
+    /// Any file as the cartridge; reboots the machine with it.
+    LoadCartridge(Vec<u8>),
+    /// The machine the board describes: its memory map and the program RAM starts with.
+    /// Reboots it (the cartridge stays). Default: the reference map and the Doom program.
+    Configure { map: DeviceMap, program: Vec<u8> },
+    /// Drive one of the CPU's own input ports (spec 8c); kept across resets.
+    SetInput { port: String, value: u64 },
     /// Fast run (on by default): bigger chunks, status at most 4×/s, and the PC/registers
     /// read back only while stopped.
     SetFastRun(bool),
@@ -65,6 +74,8 @@ pub struct DoomStatus {
     pub fast_run: bool,
     /// Counts status updates: the panel repaints only when it moves.
     pub updates: u64,
+    /// The CPU's own output ports (everything but the bus), by name.
+    pub outputs: BTreeMap<String, u64>,
 }
 
 impl Default for DoomStatus {
@@ -82,6 +93,7 @@ impl Default for DoomStatus {
             paused_view: None,
             fast_run: true,
             updates: 0,
+            outputs: BTreeMap::new(),
         }
     }
 }
@@ -201,7 +213,13 @@ struct Worker {
     shared: Arc<Mutex<DoomStatus>>,
     sim: Option<TurboSim>,
     machine: DoomMachine,
+    map: DeviceMap,
+    program: Vec<u8>,
     wad: Vec<u8>,
+    /// Values for the CPU's own input ports, re-applied after every reset.
+    inputs: BTreeMap<String, u64>,
+    /// The CPU's own output ports.
+    extra_outputs: Vec<String>,
     running: bool,
     error: Option<String>,
     /// Frame count last seen and the machine cycle it was first seen at.
@@ -218,12 +236,13 @@ struct Worker {
     updates: u64,
 }
 
-fn boot_machine(wad: &[u8]) -> DoomMachine {
-    let mut m = DoomMachine::new(doom_cartridge());
+/// Bus ports every CPU has; any other port is the player's own I/O.
+const BUS_OUTPUTS: [&str; 5] = ["imem_addr", "dmem_addr", "dmem_wdata", "dmem_wmask", "dmem_we"];
+
+fn boot_machine(map: &DeviceMap, program: &[u8], cartridge: &[u8]) -> DoomMachine {
+    let mut m = DoomMachine::with_map(program, map.clone());
     m.set_nominal_hz(DOOM_NOMINAL_HZ);
-    if !wad.is_empty() {
-        let _ = m.load_wad(wad.to_vec());
-    }
+    m.load_cartridge(cartridge.to_vec());
     m
 }
 
@@ -232,8 +251,12 @@ impl Worker {
         Self {
             shared,
             sim: None,
-            machine: boot_machine(&[]),
+            machine: boot_machine(&DeviceMap::reference(), doom_cartridge(), &[]),
+            map: DeviceMap::reference(),
+            program: doom_cartridge().to_vec(),
             wad: Vec::new(),
+            inputs: BTreeMap::new(),
+            extra_outputs: Vec::new(),
             running: false,
             error: None,
             last_frame: (0, 0),
@@ -293,6 +316,12 @@ impl Worker {
     fn handle(&mut self, cmd: DoomCommand) {
         match cmd {
             DoomCommand::Start(netlist) => {
+                self.extra_outputs = netlist
+                    .ports
+                    .iter()
+                    .filter(|p| p.dir == PortDir::Output && !BUS_OUTPUTS.contains(&p.name.as_str()))
+                    .map(|p| p.name.clone())
+                    .collect();
                 let started = TurboSim::compile_cpu(&netlist)
                     .map_err(|diags| {
                         let msgs: Vec<_> = diags.iter().map(|d| d.message.as_str()).collect();
@@ -331,24 +360,49 @@ impl Worker {
             DoomCommand::Reset => self.reboot(),
             DoomCommand::Key { doom_key, pressed } => self.machine.push_key(doom_key, pressed),
             DoomCommand::LoadWad(bytes) => match self.machine.load_wad(bytes.clone()) {
-                Ok(()) => {
-                    self.wad = bytes;
-                    self.error = None;
-                    let running = self.running;
-                    self.reboot();
-                    self.running = running;
-                }
+                Ok(()) => self.swap_cartridge(bytes),
                 Err(e) => self.error = Some(e),
             },
+            DoomCommand::LoadCartridge(bytes) => self.swap_cartridge(bytes),
+            DoomCommand::Configure { map, program } => match map.validate() {
+                Ok(()) => {
+                    self.map = map;
+                    self.program = program;
+                    self.error = None;
+                    self.reboot();
+                }
+                Err(e) => {
+                    self.running = false;
+                    self.error = Some(e);
+                }
+            },
+            DoomCommand::SetInput { port, value } => {
+                if let Some(sim) = &mut self.sim {
+                    sim.set_input(&port, value);
+                }
+                self.inputs.insert(port, value);
+            }
             DoomCommand::SetFastRun(on) => self.fast_run = on,
         }
     }
 
-    /// Fresh machine (same WAD) and CPU reset; stops running.
+    /// New cartridge bytes: reboot with them, still running if it was.
+    fn swap_cartridge(&mut self, bytes: Vec<u8>) {
+        self.wad = bytes;
+        self.error = None;
+        let running = self.running;
+        self.reboot();
+        self.running = running;
+    }
+
+    /// Fresh machine (same map, program and cartridge) and CPU reset; stops running.
     fn reboot(&mut self) {
-        self.machine = boot_machine(&self.wad);
+        self.machine = boot_machine(&self.map, &self.program, &self.wad);
         if let Some(sim) = &mut self.sim {
             sim.reset_cpu();
+            for (port, &value) in &self.inputs {
+                sim.set_input(port, value);
+            }
         }
         self.running = false;
         self.last_frame = (0, 0);
@@ -393,6 +447,14 @@ impl Worker {
         }
         let live_view = !(self.fast_run && self.running);
         let paused_view = live_view.then(|| self.sim.as_ref().map(PausedView::read));
+        let outputs: BTreeMap<String, u64> = match &self.sim {
+            Some(sim) => self
+                .extra_outputs
+                .iter()
+                .filter_map(|name| Some((name.clone(), sim.get(name)?)))
+                .collect(),
+            None => BTreeMap::new(),
+        };
         self.updates += 1;
         self.published = (Instant::now(), self.running, self.fast_run);
         let Ok(mut s) = self.shared.lock() else {
@@ -414,6 +476,7 @@ impl Worker {
         }
         s.fast_run = self.fast_run;
         s.updates = self.updates;
+        s.outputs = outputs;
     }
 }
 
@@ -527,7 +590,7 @@ mod tests {
         assert!(s.cycles_since_frame > 1_000_000, "{s:#?}");
         assert_eq!(s.frames, 0);
         assert_eq!(
-            crate::doom_panel::stall_sentence(&s, runner.stall_threshold()).as_deref(),
+            crate::system_board::stall_sentence(&s, runner.stall_threshold()).as_deref(),
             Some("No new frame in 1 M cycles — try Check my CPU")
         );
         let paused = wait(&runner, Duration::from_secs(10), |s| !s.running);
@@ -575,6 +638,50 @@ mod tests {
             "only {slow} status updates in 1 s with Fast run off"
         );
         runner.send(DoomCommand::Pause);
+    }
+
+    /// Test-only wrapper: the reference CPU plus the player's own I/O (spec 8c). A store to
+    /// `0x4000_0000` latches `led`; a load there reads `sw`.
+    const IO_TOP: &str = "module io_top(input clk, input rst, input [31:0] imem_data,
+           input [31:0] dmem_rdata, output [31:0] imem_addr, output [31:0] dmem_addr,
+           output [31:0] dmem_wdata, output [3:0] dmem_wmask, output dmem_we,
+           input [7:0] sw, output [7:0] led);
+           wire io = dmem_addr == 32'h40000000;
+           wire [31:0] cpu_rdata = io ? {24'd0, sw} : dmem_rdata;
+           reg [7:0] led_r;
+           rv32_core cpu(.clk(clk), .rst(rst), .imem_data(imem_data), .dmem_rdata(cpu_rdata),
+             .imem_addr(imem_addr), .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata),
+             .dmem_wmask(dmem_wmask), .dmem_we(dmem_we));
+           always @(posedge clk) if (dmem_we && io) led_r <= dmem_wdata[7:0];
+           assign led = led_r;
+         endmodule";
+
+    #[test]
+    fn extra_ports_pass_through() {
+        let src = format!("{}\n{IO_TOP}", include_str!("../../../assets/doom/reference_cpu.v"));
+        // lui x1, 0x40000 · lw x2, 0(x1) · sw x2, 0(x1) · then j . (stay put)
+        let program: Vec<u8> = [0x4000_00B7u32, 0x0000_A103, 0x0020_A023, 0x0000_006F]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::Configure {
+            map: DeviceMap::reference(),
+            program,
+        });
+        runner.send(DoomCommand::SetInput {
+            port: "sw".into(),
+            value: 0x5A,
+        });
+        runner.send(DoomCommand::Start(synth("io_top", &src)));
+        runner.send(DoomCommand::Run);
+        let s = wait(&runner, Duration::from_secs(20), |s| {
+            s.outputs.get("led") == Some(&0x5A)
+        });
+        runner.send(DoomCommand::Pause);
+        assert_eq!(s.outputs.get("led"), Some(&0x5A), "{s:#?}");
+        assert!(s.error.is_none(), "{:?}", s.error);
+        assert!(!s.outputs.contains_key("dmem_addr"), "bus ports aren't the player's I/O");
     }
 
     #[test]
