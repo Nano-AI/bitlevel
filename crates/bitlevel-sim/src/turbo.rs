@@ -1,0 +1,1435 @@
+//! `TurboSim`: a 2-state compiled simulator for word-level netlists.
+//!
+//! The netlist is compiled once into a flat `Vec<u64>` of value slots (one per net, every net
+//! ≤ 64 bits), a levelized list of [`Op`]s with pre-resolved slot indices, a Dff commit list and
+//! SRAM word arrays. [`TurboSim::eval`] is a single pass over the ops; [`TurboSim::tick`] settles
+//! and then clocks every Dff and SRAM. X and Z read as 0 (a net with only a pull-up reads as 1).
+//!
+//! Cell semantics mirror [`SimEngine`](crate::SimEngine) (the same pin-name fallbacks and output
+//! naming), with two deliberate differences: every `tick` is a rising edge (only the top-level
+//! `clk` port or an undriven net may clock a Dff/SRAM), and anything the 2-state model can't
+//! express (shared/tri-state nets, loops, wide nets, embedded cores) is rejected at compile time.
+
+use bitlevel_core::{
+    Cell, CellKind, Diagnostic, LogicBit, LogicVec, NetId, Netlist, PortDir, SourceKind,
+};
+use std::collections::{HashMap, VecDeque};
+
+/// Slot that always reads 0: absent input pins (X/Z in 2-state).
+const ZERO: u32 = 0;
+/// Slot that always reads 1: absent active-high enables and active-low resets.
+const ONE: u32 = 1;
+/// Write-only slot for outputs that aren't connected.
+const SINK: u32 = 2;
+/// Net `n` lives in slot `n + FIRST_NET`.
+const FIRST_NET: u32 = 3;
+
+fn mask(width: usize) -> u64 {
+    if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+/// Sign-extend the low `w` bits of `v` (1 ≤ w ≤ 64).
+fn sx(v: u64, w: u32) -> i64 {
+    let sh = 64 - w;
+    ((v << sh) as i64) >> sh
+}
+
+fn two_state(v: &LogicVec) -> u64 {
+    v.bits_lsb()
+        .iter()
+        .take(64)
+        .enumerate()
+        .fold(0, |acc, (i, &b)| acc | (u64::from(b == LogicBit::One) << i))
+}
+
+/// RISC-V divide/remainder on `w`-bit operands (same rules as the teaching simulator).
+fn div_rem(a: u64, b: u64, w: u32, signed: bool, div: bool) -> u64 {
+    let m = mask(w as usize);
+    let (a, b) = (a & m, b & m);
+    if signed {
+        let (x, y) = (sx(a, w) as i128, sx(b, w) as i128);
+        (match (y, div) {
+            (0, true) => -1,
+            (0, false) => x,
+            (_, true) => x / y,
+            (_, false) => x % y,
+        }) as u64
+    } else {
+        match (b, div) {
+            (0, true) => m,
+            (0, false) => a,
+            (_, true) => a / b,
+            (_, false) => a % b,
+        }
+    }
+}
+
+/// One levelized combinational step. Slot fields are indices into `TurboSim::slots`; `om` masks
+/// the result to the narrower of the cell's result width and the output net's width.
+#[derive(Debug, Clone)]
+enum Op {
+    Buf {
+        a: u32,
+        out: u32,
+        om: u64,
+    },
+    Not {
+        a: u32,
+        out: u32,
+        om: u64,
+    },
+    And {
+        a: u32,
+        b: u32,
+        out: u32,
+        om: u64,
+    },
+    Or {
+        a: u32,
+        b: u32,
+        out: u32,
+        om: u64,
+    },
+    Xor {
+        a: u32,
+        b: u32,
+        out: u32,
+        om: u64,
+    },
+    Nand {
+        a: u32,
+        b: u32,
+        out: u32,
+        om: u64,
+    },
+    Nor {
+        a: u32,
+        b: u32,
+        out: u32,
+        om: u64,
+    },
+    Xnor {
+        a: u32,
+        b: u32,
+        out: u32,
+        om: u64,
+    },
+    /// `off` is what the output net resolves to when the buffer is disabled (pull-up or 0).
+    TriBuf {
+        a: u32,
+        en: u32,
+        out: u32,
+        om: u64,
+        off: u64,
+    },
+    /// `table[sel]` is the slot for that select value; out-of-table selects read 0.
+    Mux {
+        sel: u32,
+        table: Box<[u32]>,
+        out: u32,
+        om: u64,
+    },
+    Add {
+        a: u32,
+        b: u32,
+        cin: u32,
+        w: u32,
+        out: u32,
+        om: u64,
+        cout: u32,
+    },
+    Sub {
+        a: u32,
+        b: u32,
+        out: u32,
+        om: u64,
+    },
+    Mul {
+        a: u32,
+        b: u32,
+        out: u32,
+        om: u64,
+    },
+    DivRem {
+        a: u32,
+        b: u32,
+        w: u32,
+        signed: bool,
+        div: bool,
+        out: u32,
+        om: u64,
+    },
+    Shl {
+        a: u32,
+        b: u32,
+        w: u32,
+        out: u32,
+        om: u64,
+    },
+    Shr {
+        a: u32,
+        b: u32,
+        w: u32,
+        out: u32,
+        om: u64,
+    },
+    Sar {
+        a: u32,
+        b: u32,
+        w: u32,
+        out: u32,
+        om: u64,
+    },
+    Eq {
+        a: u32,
+        b: u32,
+        m: u64,
+        out: u32,
+    },
+    Lt {
+        a: u32,
+        b: u32,
+        w: u32,
+        out: u32,
+    },
+    Ltu {
+        a: u32,
+        b: u32,
+        m: u64,
+        out: u32,
+    },
+    Slice {
+        a: u32,
+        lo: u32,
+        out: u32,
+        om: u64,
+    },
+    /// `(slot, shift)` pairs OR-ed together.
+    Concat {
+        parts: Box<[(u32, u32)]>,
+        out: u32,
+        om: u64,
+    },
+    Rom {
+        addr: u32,
+        data: Box<[u64]>,
+        out: u32,
+        om: u64,
+    },
+    SramRead {
+        addr: u32,
+        mem: u32,
+        out: u32,
+        om: u64,
+    },
+    Latch {
+        en: u32,
+        d: u32,
+        out: u32,
+        om: u64,
+    },
+    /// Async-reset Dff: force `q` to its reset value while reset is asserted.
+    AsyncReset {
+        rst: u32,
+        rst_n: u32,
+        q: u32,
+        value: u64,
+    },
+    Qn {
+        q: u32,
+        out: u32,
+        om: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DffCommit {
+    d: u32,
+    en: u32,
+    rst: u32,
+    rst_n: u32,
+    q: u32,
+    om: u64,
+    reset: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SramWrite {
+    we: u32,
+    addr: u32,
+    din: u32,
+    mem: u32,
+    wm: u64,
+}
+
+/// 2-state compiled simulator. See the module docs.
+#[derive(Debug, Clone)]
+pub struct TurboSim {
+    slots: Vec<u64>,
+    ops: Vec<Op>,
+    dffs: Vec<DffCommit>,
+    dff_next: Vec<u64>,
+    sram_writes: Vec<SramWrite>,
+    mems: Vec<Vec<u64>>,
+    /// Input/inout port name -> (slot, width mask).
+    inputs: HashMap<String, (u32, u64)>,
+    /// Port and net names -> slot (ports win over nets of the same name).
+    names: HashMap<String, u32>,
+    cycle: u64,
+}
+
+fn reset_asserted(s: &[u64], rst: u32, rst_n: u32) -> bool {
+    s[rst as usize] & 1 == 1 || s[rst_n as usize] & 1 == 0
+}
+
+fn err(code: &str, msg: String) -> Diagnostic {
+    Diagnostic::error(SourceKind::Simulation, code, msg)
+}
+
+impl TurboSim {
+    /// Compile `netlist`, or explain (codes `TURBO-E1`..`TURBO-E5`) why turbo can't run it.
+    pub fn compile(netlist: &Netlist) -> Result<TurboSim, Vec<Diagnostic>> {
+        let nets = &netlist.nets;
+        let mut errs = Vec::new();
+
+        for net in nets.iter().filter(|n| n.width > 64) {
+            errs.push(err(
+                "TURBO-E2",
+                format!(
+                    "net `{}` is {} bits wide; turbo supports up to 64",
+                    net.name, net.width
+                ),
+            ));
+        }
+        for cell in netlist.cells.iter().filter(|c| c.width > 64) {
+            errs.push(err(
+                "TURBO-E2",
+                format!(
+                    "cell `{}` is {} bits wide; turbo supports up to 64",
+                    cell.name, cell.width
+                ),
+            ));
+        }
+
+        let mut drivers = vec![0usize; nets.len()];
+        for port in &netlist.ports {
+            if matches!(port.dir, PortDir::Input | PortDir::InOut)
+                && let Some(&id) = netlist.port_nets.get(&port.name)
+                && let Some(d) = drivers.get_mut(id.0 as usize)
+            {
+                *d += 1;
+            }
+        }
+        for cell in netlist
+            .cells
+            .iter()
+            .filter(|c| !matches!(c.kind, CellKind::PullUp | CellKind::PullDown))
+        {
+            for id in cell.outputs.values() {
+                if let Some(d) = drivers.get_mut(id.0 as usize) {
+                    *d += 1;
+                }
+            }
+        }
+        for (net, &n) in nets.iter().zip(&drivers).filter(|&(_, &n)| n > 1) {
+            errs.push(
+                err("TURBO-E4", format!("net `{}` has {n} drivers; turbo is 2-state and can't resolve shared or tri-state nets", net.name))
+                    .with_hint("Use a mux instead of several drivers on one wire."),
+            );
+        }
+
+        let clk_port = netlist.port_nets.get("clk").copied();
+        for cell in &netlist.cells {
+            match &cell.kind {
+                CellKind::CustomInst { .. }
+                | CellKind::Bl16Core { .. }
+                | CellKind::BitPioCore { .. } => {
+                    errs.push(err(
+                        "TURBO-E3",
+                        format!(
+                            "cell `{}` ({:?}) isn't supported by turbo",
+                            cell.name, cell.kind
+                        ),
+                    ));
+                }
+                CellKind::Dff { .. } | CellKind::Sram { .. } => {
+                    let clk = cell.inputs.get("clk").or_else(|| cell.inputs.get("clock"));
+                    if let Some(&clk) = clk
+                        && Some(clk) != clk_port
+                        && drivers.get(clk.0 as usize).is_some_and(|&n| n > 0)
+                    {
+                        let name = nets.get(clk.0 as usize).map_or("?", |n| n.name.as_str());
+                        errs.push(
+                            err("TURBO-E5", format!("`{}` is clocked by `{name}`; turbo only runs logic clocked by the top-level `clk` port", cell.name))
+                                .with_hint("Clock every register from `clk` (use an enable instead of a gated or inverted clock)."),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+
+        let mut b = Builder::new(netlist);
+        for cell in &netlist.cells {
+            b.cell(cell);
+        }
+        let ops = b.levelize()?;
+        let mut sim = TurboSim {
+            dff_next: vec![0; b.dffs.len()],
+            slots: b.slots,
+            ops,
+            dffs: b.dffs,
+            sram_writes: b.sram_writes,
+            mems: b.mems,
+            inputs: HashMap::new(),
+            names: HashMap::new(),
+            cycle: 0,
+        };
+        for (i, net) in nets.iter().enumerate() {
+            sim.names
+                .entry(net.name.clone())
+                .or_insert(i as u32 + FIRST_NET);
+        }
+        for port in &netlist.ports {
+            if let Some(&id) = netlist.port_nets.get(&port.name)
+                && let Some(net) = nets.get(id.0 as usize)
+            {
+                let slot = id.0 + FIRST_NET;
+                sim.names.insert(port.name.clone(), slot);
+                if matches!(port.dir, PortDir::Input | PortDir::InOut) {
+                    sim.inputs
+                        .insert(port.name.clone(), (slot, mask(net.width)));
+                }
+            }
+        }
+        sim.eval();
+        Ok(sim)
+    }
+
+    /// Drive an input (or inout) port; the value is truncated to the port width. Returns `false`
+    /// if there is no such input port.
+    pub fn set_input(&mut self, port: &str, value: u64) -> bool {
+        match self.inputs.get(port) {
+            Some(&(slot, m)) => {
+                self.slots[slot as usize] = value & m;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Current value of a port or net by name (e.g. `pc`, `x[5]`).
+    pub fn get(&self, net_or_port: &str) -> Option<u64> {
+        self.names.get(net_or_port).map(|&s| self.slots[s as usize])
+    }
+
+    pub fn cycle(&self) -> u64 {
+        self.cycle
+    }
+
+    /// Settle combinational logic: one pass over the levelized ops.
+    pub fn eval(&mut self) {
+        let s = &mut self.slots;
+        macro_rules! v {
+            ($i:expr) => {
+                s[*$i as usize]
+            };
+        }
+        for op in &self.ops {
+            match op {
+                Op::Buf { a, out, om } => v!(out) = v!(a) & om,
+                Op::Not { a, out, om } => v!(out) = !v!(a) & om,
+                Op::And { a, b, out, om } => v!(out) = v!(a) & v!(b) & om,
+                Op::Or { a, b, out, om } => v!(out) = (v!(a) | v!(b)) & om,
+                Op::Xor { a, b, out, om } => v!(out) = (v!(a) ^ v!(b)) & om,
+                Op::Nand { a, b, out, om } => v!(out) = !(v!(a) & v!(b)) & om,
+                Op::Nor { a, b, out, om } => v!(out) = !(v!(a) | v!(b)) & om,
+                Op::Xnor { a, b, out, om } => v!(out) = !(v!(a) ^ v!(b)) & om,
+                Op::TriBuf {
+                    a,
+                    en,
+                    out,
+                    om,
+                    off,
+                } => {
+                    v!(out) = if v!(en) & 1 == 1 { v!(a) & om } else { *off };
+                }
+                Op::Mux {
+                    sel,
+                    table,
+                    out,
+                    om,
+                } => {
+                    let i = v!(sel);
+                    v!(out) = if i < table.len() as u64 {
+                        s[table[i as usize] as usize] & om
+                    } else {
+                        0
+                    };
+                }
+                Op::Add {
+                    a,
+                    b,
+                    cin,
+                    w,
+                    out,
+                    om,
+                    cout,
+                } => {
+                    let m = mask(*w as usize) as u128;
+                    let sum = (v!(a) as u128 & m) + (v!(b) as u128 & m) + (v!(cin) & 1) as u128;
+                    v!(out) = sum as u64 & om;
+                    v!(cout) = (sum >> *w) as u64 & 1;
+                }
+                Op::Sub { a, b, out, om } => v!(out) = v!(a).wrapping_sub(v!(b)) & om,
+                Op::Mul { a, b, out, om } => v!(out) = v!(a).wrapping_mul(v!(b)) & om,
+                Op::DivRem {
+                    a,
+                    b,
+                    w,
+                    signed,
+                    div,
+                    out,
+                    om,
+                } => {
+                    v!(out) = div_rem(v!(a), v!(b), *w, *signed, *div) & om;
+                }
+                Op::Shl { a, b, w, out, om } => {
+                    let sh = v!(b);
+                    v!(out) = if sh < *w as u64 {
+                        (v!(a) << sh) & om
+                    } else {
+                        0
+                    };
+                }
+                Op::Shr { a, b, w, out, om } => {
+                    let sh = v!(b);
+                    v!(out) = if sh < *w as u64 {
+                        ((v!(a) & mask(*w as usize)) >> sh) & om
+                    } else {
+                        0
+                    };
+                }
+                Op::Sar { a, b, w, out, om } => {
+                    let sh = v!(b).min(63);
+                    v!(out) = (sx(v!(a), *w) >> sh) as u64 & om;
+                }
+                Op::Eq { a, b, m, out } => v!(out) = u64::from((v!(a) & m) == (v!(b) & m)),
+                Op::Lt { a, b, w, out } => v!(out) = u64::from(sx(v!(a), *w) < sx(v!(b), *w)),
+                Op::Ltu { a, b, m, out } => v!(out) = u64::from((v!(a) & m) < (v!(b) & m)),
+                Op::Slice { a, lo, out, om } => v!(out) = v!(a).checked_shr(*lo).unwrap_or(0) & om,
+                Op::Concat { parts, out, om } => {
+                    let mut acc = 0;
+                    for &(p, sh) in parts.iter() {
+                        acc |= s[p as usize] << sh;
+                    }
+                    v!(out) = acc & om;
+                }
+                Op::Rom {
+                    addr,
+                    data,
+                    out,
+                    om,
+                } => {
+                    v!(out) = usize::try_from(v!(addr))
+                        .ok()
+                        .and_then(|i| data.get(i))
+                        .map_or(0, |&d| d & om);
+                }
+                Op::SramRead { addr, mem, out, om } => {
+                    let mem = &self.mems[*mem as usize];
+                    v!(out) = mem[(v!(addr) % mem.len() as u64) as usize] & om;
+                }
+                Op::Latch { en, d, out, om } => {
+                    if v!(en) & 1 == 1 {
+                        v!(out) = v!(d) & om;
+                    }
+                }
+                Op::AsyncReset {
+                    rst,
+                    rst_n,
+                    q,
+                    value,
+                } => {
+                    if reset_asserted(s, *rst, *rst_n) {
+                        v!(q) = *value;
+                    }
+                }
+                Op::Qn { q, out, om } => v!(out) = !v!(q) & om,
+            }
+        }
+    }
+
+    /// Settle, then clock every Dff and SRAM once (all sample before any commits). Register
+    /// outputs change immediately; logic fed by them updates on the next [`eval`](Self::eval).
+    pub fn tick(&mut self) {
+        self.eval();
+        let s = &self.slots;
+        for w in &self.sram_writes {
+            if s[w.we as usize] & 1 == 1 {
+                let mem = &mut self.mems[w.mem as usize];
+                let i = (s[w.addr as usize] % mem.len() as u64) as usize;
+                mem[i] = s[w.din as usize] & w.wm;
+            }
+        }
+        for (d, next) in self.dffs.iter().zip(&mut self.dff_next) {
+            *next = if reset_asserted(s, d.rst, d.rst_n) {
+                d.reset
+            } else if s[d.en as usize] & 1 == 1 {
+                s[d.d as usize] & d.om
+            } else {
+                s[d.q as usize]
+            };
+        }
+        for (d, &next) in self.dffs.iter().zip(&self.dff_next) {
+            self.slots[d.q as usize] = next;
+        }
+        self.cycle += 1;
+    }
+}
+
+/// An op plus the slots it reads and writes, before levelization.
+struct Pending {
+    op: Op,
+    ins: Vec<u32>,
+    outs: Vec<u32>,
+}
+
+struct Builder<'a> {
+    netlist: &'a Netlist,
+    slots: Vec<u64>,
+    pending: Vec<Pending>,
+    dffs: Vec<DffCommit>,
+    sram_writes: Vec<SramWrite>,
+    mems: Vec<Vec<u64>>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(netlist: &'a Netlist) -> Self {
+        let mut slots = vec![0, 1, 0];
+        // Undriven nets resolve to their pull (Z without a lone pull-up reads 0).
+        slots.extend(netlist.nets.iter().map(|n| {
+            if n.pullup && !n.pulldown {
+                mask(n.width)
+            } else {
+                0
+            }
+        }));
+        Self {
+            netlist,
+            slots,
+            pending: Vec::new(),
+            dffs: Vec::new(),
+            sram_writes: Vec::new(),
+            mems: Vec::new(),
+        }
+    }
+
+    /// Slot and width of a net (out-of-range ids have neither).
+    fn net(&self, id: NetId) -> Option<(u32, usize)> {
+        self.netlist
+            .nets
+            .get(id.0 as usize)
+            .map(|n| (id.0 + FIRST_NET, n.width.max(1)))
+    }
+
+    /// First input pin present among `names` (the engine's `read_pin_val` fallback order).
+    fn pin(&self, cell: &Cell, names: &[&str]) -> Option<u32> {
+        let id = names.iter().find_map(|n| cell.inputs.get(*n))?;
+        self.net(*id).map(|(s, _)| s)
+    }
+
+    fn nth_input(&self, cell: &Cell, n: usize) -> Option<u32> {
+        cell.inputs
+            .values()
+            .nth(n)
+            .and_then(|&id| self.net(id))
+            .map(|(s, _)| s)
+    }
+
+    fn get_a(&self, cell: &Cell) -> u32 {
+        self.pin(cell, &["a", "in", "in0", "d0", "x"])
+            .or_else(|| self.nth_input(cell, 0))
+            .unwrap_or(ZERO)
+    }
+
+    fn get_b(&self, cell: &Cell) -> u32 {
+        self.pin(cell, &["b", "in1", "d1", "y"])
+            .or_else(|| self.nth_input(cell, 1))
+            .unwrap_or(ZERO)
+    }
+
+    /// First output pin present among `names`, else the first output; with its net width.
+    fn out(&self, cell: &Cell, names: &[&str]) -> Option<(u32, usize)> {
+        let id = names
+            .iter()
+            .find_map(|n| cell.outputs.get(*n))
+            .or_else(|| cell.outputs.values().next())?;
+        self.net(*id)
+    }
+
+    fn push(&mut self, op: Op, ins: &[u32], outs: &[u32]) {
+        self.pending.push(Pending {
+            op,
+            ins: ins.to_vec(),
+            outs: outs.to_vec(),
+        });
+    }
+
+    fn cell(&mut self, cell: &Cell) {
+        let w = cell.width.max(1);
+        let single = self.out(cell, &["y", "out", "q"]);
+        // Output slot and mask for a single-output cell whose result is `vw` bits wide.
+        let so = |vw: usize| single.map(|(o, nw)| (o, mask(vw.min(nw))));
+        let (a, b) = (self.get_a(cell), self.get_b(cell));
+        let bin = |f: fn(u32, u32, u32, u64) -> Op| so(w).map(|(out, om)| (f(a, b, out, om), out));
+        let bitwise = match cell.kind {
+            CellKind::And => bin(|a, b, out, om| Op::And { a, b, out, om }),
+            CellKind::Or => bin(|a, b, out, om| Op::Or { a, b, out, om }),
+            CellKind::Xor => bin(|a, b, out, om| Op::Xor { a, b, out, om }),
+            CellKind::Nand => bin(|a, b, out, om| Op::Nand { a, b, out, om }),
+            CellKind::Nor => bin(|a, b, out, om| Op::Nor { a, b, out, om }),
+            CellKind::Xnor => bin(|a, b, out, om| Op::Xnor { a, b, out, om }),
+            CellKind::Sub => bin(|a, b, out, om| Op::Sub { a, b, out, om }),
+            CellKind::Mul => bin(|a, b, out, om| Op::Mul { a, b, out, om }),
+            _ => None,
+        };
+        if let Some((op, out)) = bitwise {
+            return self.push(op, &[a, b], &[out]);
+        }
+        let w32 = w as u32;
+        match &cell.kind {
+            CellKind::Const(v) => {
+                if let Some((out, om)) = so(w) {
+                    self.slots[out as usize] = two_state(v) & om;
+                }
+            }
+            CellKind::Not | CellKind::Buf => {
+                if let Some((out, om)) = so(w) {
+                    let op = if cell.kind == CellKind::Not {
+                        Op::Not { a, out, om }
+                    } else {
+                        Op::Buf { a, out, om }
+                    };
+                    self.push(op, &[a], &[out]);
+                }
+            }
+            CellKind::TriBuf => {
+                if let Some((out, om)) = so(w) {
+                    let en = self.pin(cell, &["en", "oe", "e"]).unwrap_or(ZERO);
+                    let net = &self.netlist.nets[(out - FIRST_NET) as usize];
+                    let off = if net.pullup && !net.pulldown { om } else { 0 };
+                    self.push(
+                        Op::TriBuf {
+                            a,
+                            en,
+                            out,
+                            om,
+                            off,
+                        },
+                        &[a, en],
+                        &[out],
+                    );
+                }
+            }
+            CellKind::Mux { .. } => {
+                if let Some((out, om)) = so(w) {
+                    let sel = self.pin(cell, &["sel", "s"]).unwrap_or(ZERO);
+                    // ponytail: select values above 65535 read 0 even if a `d{n}` pin exists.
+                    let max = cell
+                        .inputs
+                        .keys()
+                        .filter_map(|k| {
+                            k.strip_prefix('d')
+                                .or_else(|| k.strip_prefix("in"))?
+                                .parse::<usize>()
+                                .ok()
+                        })
+                        .filter(|&n| n < 1 << 16)
+                        .max()
+                        .unwrap_or(0);
+                    let table: Box<[u32]> = (0..=max.max(1))
+                        .map(|i| {
+                            self.pin(cell, &[format!("d{i}").as_str(), format!("in{i}").as_str()])
+                                .unwrap_or(match i {
+                                    0 => a,
+                                    1 => b,
+                                    _ => ZERO,
+                                })
+                        })
+                        .collect();
+                    let mut ins = table.to_vec();
+                    ins.push(sel);
+                    self.push(
+                        Op::Mux {
+                            sel,
+                            table,
+                            out,
+                            om,
+                        },
+                        &ins,
+                        &[out],
+                    );
+                }
+            }
+            CellKind::Add => {
+                if let Some((out, nw)) = self.out(cell, &["sum", "y", "out"]) {
+                    let cin = self.pin(cell, &["cin", "ci", "c_in"]).unwrap_or(ZERO);
+                    let cout = ["cout", "co", "c_out"]
+                        .iter()
+                        .find_map(|n| cell.outputs.get(*n))
+                        .and_then(|&id| self.net(id))
+                        .map_or(SINK, |(s, _)| s);
+                    let op = Op::Add {
+                        a,
+                        b,
+                        cin,
+                        w: w32,
+                        out,
+                        om: mask(w.min(nw)),
+                        cout,
+                    };
+                    self.push(op, &[a, b, cin], &[out, cout]);
+                }
+            }
+            CellKind::Div | CellKind::DivU | CellKind::Rem | CellKind::RemU => {
+                if let Some((out, om)) = so(w) {
+                    let signed = matches!(cell.kind, CellKind::Div | CellKind::Rem);
+                    let div = matches!(cell.kind, CellKind::Div | CellKind::DivU);
+                    self.push(
+                        Op::DivRem {
+                            a,
+                            b,
+                            w: w32,
+                            signed,
+                            div,
+                            out,
+                            om,
+                        },
+                        &[a, b],
+                        &[out],
+                    );
+                }
+            }
+            CellKind::Shl | CellKind::Shr | CellKind::Sar => {
+                if let Some((out, om)) = so(w) {
+                    let op = match cell.kind {
+                        CellKind::Shl => Op::Shl {
+                            a,
+                            b,
+                            w: w32,
+                            out,
+                            om,
+                        },
+                        CellKind::Shr => Op::Shr {
+                            a,
+                            b,
+                            w: w32,
+                            out,
+                            om,
+                        },
+                        _ => Op::Sar {
+                            a,
+                            b,
+                            w: w32,
+                            out,
+                            om,
+                        },
+                    };
+                    self.push(op, &[a, b], &[out]);
+                }
+            }
+            CellKind::Eq | CellKind::Lt | CellKind::Ltu => {
+                if let Some((out, _)) = single {
+                    let op = match cell.kind {
+                        CellKind::Eq => Op::Eq {
+                            a,
+                            b,
+                            m: mask(w),
+                            out,
+                        },
+                        CellKind::Lt => Op::Lt { a, b, w: w32, out },
+                        _ => Op::Ltu {
+                            a,
+                            b,
+                            m: mask(w),
+                            out,
+                        },
+                    };
+                    self.push(op, &[a, b], &[out]);
+                }
+            }
+            CellKind::Split { ranges } => {
+                for (i, &(msb, lsb)) in ranges.iter().enumerate() {
+                    let id = cell
+                        .outputs
+                        .get(&format!("out{i}"))
+                        .or_else(|| cell.outputs.get(&format!("y{i}")))
+                        .or_else(|| cell.outputs.values().nth(i));
+                    if let Some((out, nw)) = id.and_then(|&id| self.net(id)) {
+                        let (hi, lo) = (msb.max(lsb), msb.min(lsb));
+                        let lo32 = u32::try_from(lo).unwrap_or(u32::MAX);
+                        self.push(
+                            Op::Slice {
+                                a,
+                                lo: lo32,
+                                out,
+                                om: mask((hi - lo + 1).min(nw)),
+                            },
+                            &[a],
+                            &[out],
+                        );
+                    }
+                }
+            }
+            CellKind::Concat => {
+                let ids: Vec<NetId> = match (cell.inputs.get("hi"), cell.inputs.get("lo")) {
+                    (Some(&hi), Some(&lo)) => vec![hi, lo],
+                    _ => cell.inputs.values().copied().collect(),
+                };
+                let mut parts = Vec::new();
+                let mut shift = 0;
+                for (slot, nw) in ids.iter().rev().filter_map(|&id| self.net(id)) {
+                    if shift < 64 {
+                        parts.push((slot, shift as u32));
+                    }
+                    shift += nw;
+                }
+                if let Some((out, om)) = so(shift) {
+                    let ins: Vec<u32> = parts.iter().map(|p| p.0).collect();
+                    self.push(
+                        Op::Concat {
+                            parts: parts.into(),
+                            out,
+                            om,
+                        },
+                        &ins,
+                        &[out],
+                    );
+                }
+            }
+            CellKind::Rom { width, data } => {
+                if let Some((out, om)) = so((*width).max(1)) {
+                    let addr = self.pin(cell, &["addr", "a"]).unwrap_or(ZERO);
+                    self.push(
+                        Op::Rom {
+                            addr,
+                            data: data.clone().into(),
+                            out,
+                            om,
+                        },
+                        &[addr],
+                        &[out],
+                    );
+                }
+            }
+            CellKind::Dlatch => {
+                if let Some((out, om)) = self.out(cell, &["q"]).map(|(o, nw)| (o, mask(w.min(nw))))
+                {
+                    let en = self.pin(cell, &["en", "e", "g", "clk"]).unwrap_or(ZERO);
+                    let d = self.pin(cell, &["d", "in", "a"]).unwrap_or(ZERO);
+                    self.slots[out as usize] = 0;
+                    self.push(Op::Latch { en, d, out, om }, &[en, d], &[out]);
+                }
+            }
+            CellKind::Dff {
+                async_reset,
+                reset_value,
+            } => {
+                let Some((q, nw)) = self.out(cell, &["q"]) else {
+                    return;
+                };
+                let om = mask(w.min(nw));
+                let reset = two_state(reset_value) & om;
+                let rst = self.pin(cell, &["rst", "reset"]).unwrap_or(ZERO);
+                let rst_n = self.pin(cell, &["rst_n", "reset_n"]).unwrap_or(ONE);
+                self.slots[q as usize] = reset;
+                if *async_reset {
+                    self.push(
+                        Op::AsyncReset {
+                            rst,
+                            rst_n,
+                            q,
+                            value: reset,
+                        },
+                        &[rst, rst_n],
+                        &[q],
+                    );
+                }
+                let qn = ["q_n", "qn"]
+                    .iter()
+                    .find_map(|n| cell.outputs.get(*n))
+                    .and_then(|&id| self.net(id));
+                if let Some((out, qnw)) = qn.filter(|&(o, _)| o != q) {
+                    self.push(
+                        Op::Qn {
+                            q,
+                            out,
+                            om: mask(w.min(qnw)),
+                        },
+                        &[q],
+                        &[out],
+                    );
+                }
+                let d = self.pin(cell, &["d", "in", "a"]).unwrap_or(ZERO);
+                let en = self.pin(cell, &["en", "ce"]).unwrap_or(ONE);
+                self.dffs.push(DffCommit {
+                    d,
+                    en,
+                    rst,
+                    rst_n,
+                    q,
+                    om,
+                    reset,
+                });
+            }
+            CellKind::Sram { depth, width } => {
+                let mem = self.mems.len() as u32;
+                self.mems.push(vec![0; (*depth).max(1)]);
+                let wm = mask((*width).max(1));
+                if let Some((out, nw)) = self.out(cell, &["dout", "q", "rdata"]) {
+                    let addr = self.pin(cell, &["addr", "raddr", "a"]).unwrap_or(ZERO);
+                    self.push(
+                        Op::SramRead {
+                            addr,
+                            mem,
+                            out,
+                            om: wm & mask(nw),
+                        },
+                        &[addr],
+                        &[out],
+                    );
+                }
+                if let (Some(we), Some(addr)) = (
+                    self.pin(cell, &["we", "wen", "wr_en"]),
+                    self.pin(cell, &["addr", "waddr", "a"]),
+                ) {
+                    let din = self.pin(cell, &["din", "d", "wdata"]).unwrap_or(ZERO);
+                    self.sram_writes.push(SramWrite {
+                        we,
+                        addr,
+                        din,
+                        mem,
+                        wm,
+                    });
+                }
+            }
+            // Pulls are already folded into the nets' initial values; unsupported kinds were
+            // rejected before building.
+            _ => {}
+        }
+    }
+
+    /// Order ops so every op runs after the producers of its inputs (Kahn's algorithm).
+    fn levelize(&mut self) -> Result<Vec<Op>, Vec<Diagnostic>> {
+        let n = self.pending.len();
+        let mut producer = vec![usize::MAX; self.slots.len()];
+        for (i, p) in self.pending.iter().enumerate() {
+            for &o in p.outs.iter().filter(|&&o| o >= FIRST_NET) {
+                producer[o as usize] = i;
+            }
+        }
+        let mut indeg = vec![0usize; n];
+        let mut users = vec![Vec::new(); n];
+        for (i, p) in self.pending.iter().enumerate() {
+            for &x in &p.ins {
+                let src = producer[x as usize];
+                if src != usize::MAX {
+                    users[src].push(i);
+                    indeg[i] += 1;
+                }
+            }
+        }
+        let mut queue: VecDeque<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+        let mut order = Vec::with_capacity(n);
+        while let Some(i) = queue.pop_front() {
+            order.push(i);
+            for &u in &users[i] {
+                indeg[u] -= 1;
+                if indeg[u] == 0 {
+                    queue.push_back(u);
+                }
+            }
+        }
+        if order.len() < n {
+            let mut names: Vec<&str> = (0..n)
+                .filter(|&i| indeg[i] > 0)
+                .flat_map(|i| self.pending[i].outs.iter().filter(|&&o| o >= FIRST_NET))
+                .map(|&o| self.netlist.nets[(o - FIRST_NET) as usize].name.as_str())
+                .collect();
+            names.dedup();
+            names.truncate(5);
+            return Err(vec![
+                err(
+                    "TURBO-E1",
+                    format!(
+                        "combinational loop through {}",
+                        names
+                            .iter()
+                            .map(|n| format!("`{n}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+                .with_hint("Break the loop with a register (Dff)."),
+            ]);
+        }
+        let mut pending: Vec<Option<Op>> = std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|p| Some(p.op))
+            .collect();
+        Ok(order
+            .into_iter()
+            .filter_map(|i| pending[i].take())
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SimEngine;
+    use bitlevel_core::{CellKind, LogicVec, NetId, PortDef, PortDir};
+
+    fn cell(
+        nl: &mut Netlist,
+        kind: CellKind,
+        w: usize,
+        ins: &[(&str, NetId)],
+        outs: &[(&str, NetId)],
+    ) {
+        let map = |v: &[(&str, NetId)]| v.iter().map(|&(k, n)| (k.to_string(), n)).collect();
+        nl.add_cell(format!("c{}", nl.cells.len()), kind, w, map(ins), map(outs));
+    }
+
+    fn codes(nl: &Netlist) -> Vec<String> {
+        match TurboSim::compile(nl) {
+            Ok(_) => Vec::new(),
+            Err(d) => d.into_iter().map(|d| d.code).collect(),
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_netlists() {
+        let ring = {
+            let mut nl = Netlist::new("ring");
+            let (a, b) = (nl.add_net("a", 1), nl.add_net("b", 1));
+            cell(&mut nl, CellKind::Not, 1, &[("a", a)], &[("y", b)]);
+            cell(&mut nl, CellKind::Not, 1, &[("a", b)], &[("y", a)]);
+            nl
+        };
+        let wide = {
+            let mut nl = Netlist::new("wide");
+            let a = nl.add_port(PortDef::input("a", 65));
+            let y = nl.add_port(PortDef::output("y", 65));
+            cell(&mut nl, CellKind::Buf, 65, &[("a", a)], &[("y", y)]);
+            nl
+        };
+        let cpu = {
+            let mut nl = Netlist::new("cpu");
+            let clk = nl.add_port(PortDef::input("clk", 1));
+            let pc = nl.add_port(PortDef::output("pc", 16));
+            cell(
+                &mut nl,
+                CellKind::Bl16Core { pipelined: false },
+                16,
+                &[("clk", clk)],
+                &[("pc", pc)],
+            );
+            nl
+        };
+        let custom = {
+            let mut nl = Netlist::new("custom");
+            let a = nl.add_port(PortDef::input("a", 1));
+            let y = nl.add_port(PortDef::output("y", 1));
+            let kind = CellKind::CustomInst {
+                component_id: "x".into(),
+                version: 1,
+            };
+            cell(&mut nl, kind, 1, &[("a", a)], &[("y", y)]);
+            nl
+        };
+        let pio = {
+            let mut nl = Netlist::new("pio");
+            let uo = nl.add_port(PortDef::output("uo_out", 8));
+            let kind = CellKind::BitPioCore {
+                core_index: 0,
+                sm_count: 1,
+                fifo_depth: 4,
+            };
+            cell(&mut nl, kind, 8, &[], &[("uo_out", uo)]);
+            nl
+        };
+        let shared_bus = {
+            let mut nl = Netlist::new("bus");
+            let (a, b, e) = (
+                nl.add_port(PortDef::input("a", 1)),
+                nl.add_port(PortDef::input("b", 1)),
+                nl.add_port(PortDef::input("e", 1)),
+            );
+            let y = nl.add_port(PortDef::output("y", 1));
+            cell(
+                &mut nl,
+                CellKind::TriBuf,
+                1,
+                &[("a", a), ("en", e)],
+                &[("y", y)],
+            );
+            cell(
+                &mut nl,
+                CellKind::TriBuf,
+                1,
+                &[("a", b), ("en", e)],
+                &[("y", y)],
+            );
+            nl
+        };
+        let derived_clock = {
+            let mut nl = Netlist::new("gated");
+            let clk = nl.add_port(PortDef::input("clk", 1));
+            let nclk = nl.add_net("nclk", 1);
+            let q = nl.add_port(PortDef::output("q", 1));
+            cell(&mut nl, CellKind::Not, 1, &[("a", clk)], &[("y", nclk)]);
+            let dff = CellKind::Dff {
+                async_reset: false,
+                reset_value: LogicVec::zeros(1),
+            };
+            cell(&mut nl, dff, 1, &[("clk", nclk), ("d", q)], &[("q", q)]);
+            nl
+        };
+        for (nl, code) in [
+            (ring, "TURBO-E1"),
+            (wide, "TURBO-E2"),
+            (cpu, "TURBO-E3"),
+            (custom, "TURBO-E3"),
+            (pio, "TURBO-E3"),
+            (shared_bus, "TURBO-E4"),
+            (derived_clock, "TURBO-E5"),
+        ] {
+            let got = codes(&nl);
+            assert!(
+                got.iter().any(|c| c == code),
+                "{}: expected {code}, got {got:?}",
+                nl.module_name
+            );
+            assert!(
+                got.iter().all(|c| c.starts_with("TURBO-E")),
+                "{}: {got:?}",
+                nl.module_name
+            );
+        }
+    }
+
+    /// Hand-built netlist with cells the Verilog reference ICs don't produce (Sram, Rom, Dlatch,
+    /// Dff `q_n`/`en`/async `rst_n`, Split, 4-way Mux, Add `cout`, signed Div/Rem/Sar/Lt).
+    #[test]
+    fn matches_engine_on_hand_built_cells() {
+        let mut nl = Netlist::new("mix");
+        let clk = nl.add_port(PortDef::input("clk", 1));
+        let a = nl.add_port(PortDef::input("a", 8));
+        let b = nl.add_port(PortDef::input("b", 8));
+        let sel = nl.add_port(PortDef::input("sel", 2));
+        let en = nl.add_port(PortDef::input("en", 1));
+        let we = nl.add_port(PortDef::input("we", 1));
+        let rst_n = nl.add_port(PortDef::input("rst_n", 1));
+        let out = |nl: &mut Netlist, name: &str, w| nl.add_port(PortDef::output(name, w));
+        let (sum, c, m, swap) = (
+            out(&mut nl, "sum", 8),
+            out(&mut nl, "c", 1),
+            out(&mut nl, "m", 8),
+            out(&mut nl, "swap", 8),
+        );
+        let (q, r, sar, lt) = (
+            out(&mut nl, "q", 8),
+            out(&mut nl, "r", 8),
+            out(&mut nl, "sar", 8),
+            out(&mut nl, "lt", 1),
+        );
+        let (rom, mem, lat) = (
+            out(&mut nl, "rom", 8),
+            out(&mut nl, "mem", 8),
+            out(&mut nl, "lat", 8),
+        );
+        let (reg, regn) = (out(&mut nl, "reg", 8), out(&mut nl, "regn", 8));
+        let (hi, lo) = (nl.add_net("hi", 4), nl.add_net("lo", 4));
+
+        cell(
+            &mut nl,
+            CellKind::Add,
+            8,
+            &[("a", a), ("b", b)],
+            &[("sum", sum), ("cout", c)],
+        );
+        cell(
+            &mut nl,
+            CellKind::Mux { select_bits: 2 },
+            8,
+            &[("sel", sel), ("d0", a), ("d1", b), ("d2", sum)],
+            &[("y", m)],
+        );
+        cell(
+            &mut nl,
+            CellKind::Split {
+                ranges: vec![(7, 4), (3, 0)],
+            },
+            8,
+            &[("a", sum)],
+            &[("out0", hi), ("out1", lo)],
+        );
+        cell(
+            &mut nl,
+            CellKind::Concat,
+            8,
+            &[("in000", lo), ("in001", hi)],
+            &[("y", swap)],
+        );
+        cell(
+            &mut nl,
+            CellKind::DivU,
+            8,
+            &[("a", a), ("b", b)],
+            &[("y", q)],
+        );
+        cell(
+            &mut nl,
+            CellKind::Rem,
+            8,
+            &[("a", a), ("b", b)],
+            &[("y", r)],
+        );
+        cell(
+            &mut nl,
+            CellKind::Sar,
+            8,
+            &[("a", a), ("b", b)],
+            &[("y", sar)],
+        );
+        cell(
+            &mut nl,
+            CellKind::Lt,
+            8,
+            &[("a", a), ("b", b)],
+            &[("y", lt)],
+        );
+        let data = (0..16u64).map(|i| i * 37 + 5).collect();
+        cell(
+            &mut nl,
+            CellKind::Rom { width: 8, data },
+            8,
+            &[("addr", lo)],
+            &[("y", rom)],
+        );
+        cell(
+            &mut nl,
+            CellKind::Sram { depth: 4, width: 8 },
+            8,
+            &[("clk", clk), ("addr", sel), ("we", we), ("din", a)],
+            &[("dout", mem)],
+        );
+        cell(
+            &mut nl,
+            CellKind::Dlatch,
+            8,
+            &[("en", en), ("d", b)],
+            &[("q", lat)],
+        );
+        let dff = CellKind::Dff {
+            async_reset: true,
+            reset_value: LogicVec::from_u64(0x5A, 8),
+        };
+        cell(
+            &mut nl,
+            dff,
+            8,
+            &[("clk", clk), ("d", sum), ("en", en), ("rst_n", rst_n)],
+            &[("q", reg), ("q_n", regn)],
+        );
+        // Sync reset on a plain Dff, a 2-way mux falling back to its `a`/`b` pins, a TriBuf.
+        let (sreg, m2, tb) = (
+            out(&mut nl, "sreg", 8),
+            out(&mut nl, "m2", 8),
+            out(&mut nl, "tb", 8),
+        );
+        cell(
+            &mut nl,
+            CellKind::TriBuf,
+            8,
+            &[("a", a), ("en", we)],
+            &[("y", tb)],
+        );
+        let dff = CellKind::Dff {
+            async_reset: false,
+            reset_value: LogicVec::from_u64(0x33, 8),
+        };
+        cell(
+            &mut nl,
+            dff,
+            8,
+            &[("clk", clk), ("d", b), ("rst", we)],
+            &[("q", sreg)],
+        );
+        cell(
+            &mut nl,
+            CellKind::Mux { select_bits: 1 },
+            8,
+            &[("sel", en), ("a", a), ("b", b)],
+            &[("y", m2)],
+        );
+
+        let compared = assert_matches_engine(&nl, 300, 0xC0FFEE);
+        assert!(compared > 1000, "only {compared} known values compared");
+    }
+
+    /// Drive both simulators with the same seeded 2-state inputs (never `clk`: the engine then
+    /// ticks every cycle, like turbo) and compare every output the engine knows fully.
+    /// Returns how many values were compared.
+    fn assert_matches_engine(nl: &Netlist, cycles: usize, mut seed: u64) -> usize {
+        let mut turbo = TurboSim::compile(nl).unwrap_or_else(|d| panic!("{d:?}"));
+        let mut engine = SimEngine::new(nl.clone());
+        let mut compared = 0;
+        for cyc in 0..cycles {
+            for p in nl
+                .ports
+                .iter()
+                .filter(|p| p.dir == PortDir::Input && p.name != "clk")
+            {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = seed & (u64::MAX >> (64 - p.width));
+                engine.set_input(&p.name, LogicVec::from_u64(v, p.width));
+                assert!(turbo.set_input(&p.name, v));
+            }
+            for phase in ["settle", "tick"] {
+                if phase == "settle" {
+                    engine.eval_comb();
+                    turbo.eval();
+                } else {
+                    engine.tick();
+                    turbo.tick();
+                    turbo.eval();
+                }
+                for (name, ev) in engine.outputs_map() {
+                    if let Some(ev) = ev.to_u64() {
+                        assert_eq!(
+                            turbo.get(&name),
+                            Some(ev),
+                            "{}: `{name}` at cycle {cyc} ({phase})",
+                            nl.module_name
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(turbo.cycle(), cycles as u64);
+        compared
+    }
+}

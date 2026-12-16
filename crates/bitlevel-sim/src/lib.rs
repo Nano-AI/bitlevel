@@ -7,6 +7,7 @@ pub mod pio;
 pub mod protocols;
 pub mod schematic_compile;
 pub mod timing;
+pub mod turbo;
 pub mod verify;
 
 pub use cpu::{
@@ -30,6 +31,7 @@ pub use timing::{
     analyze_timing, cell_delay_model, CdcFinding, CdcStatus, TimingConfig, TimingPathNode,
     TimingReport, TimingViolation, TimingViolationKind,
 };
+pub use turbo::TurboSim;
 pub use verify::{
     verify_bl16_program, verify_pio_protocol, verify_sequential,
     verify_single_netlist_multi_protocol, verify_truth_table, Bl16Expectation, MedalThresholds,
