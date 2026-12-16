@@ -19,6 +19,8 @@ bitlevel-sim.workspace = true
 dirs.workspace = true
 flate2.workspace = true
 gpui-kit.workspace = true
+# Same version gpui already builds; only for `image::Frame` inside `gpui::RenderImage`.
+image = { version = "=0.25.10", default-features = false }
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -95,7 +95,8 @@ pub struct LaunchConfig {
 }
 
 impl LaunchConfig {
-    /// Parse `--level <id>`, `--view <campaign|workbench|asic>`, and `--sandbox <0|1|2>`.
+    /// Parse `--level <id>`, `--view <campaign|workbench|asic>`, `--sandbox <0..4>` (4 = Run
+    /// Doom) and `--solved`.
     pub fn from_args<I, S>(args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -239,6 +240,8 @@ pub struct BitLevelApp {
     pub selected_tier_filter: Option<TierId>,
     pub center_view_mode: CenterViewMode,
     pub focus_handle: FocusHandle,
+    /// The Doom machine (Run Doom sandbox only); dropping it stops its CPU thread.
+    pub doom: Option<crate::doom_panel::DoomPanel>,
 }
 
 impl BitLevelApp {
@@ -345,11 +348,15 @@ impl BitLevelApp {
             selected_tier_filter: None,
             center_view_mode: CenterViewMode::Schematic,
             focus_handle,
+            doom: None,
         };
 
         // Apply optional CLI launch flags (--sandbox, --level, --view)
         if let Some(sandbox_idx) = launch.sandbox_idx {
             app.select_sandbox(sandbox_idx, window, cx);
+            if launch.solved && app.controller.is_doom_sandbox() {
+                app.apply_reference_solution(window, cx);
+            }
         } else if let Some(level_id) = launch.level_id {
             if app.controller.catalog.iter().any(|l| l.id == level_id) {
                 app.select_level(level_id, window, cx);
@@ -533,6 +540,7 @@ impl BitLevelApp {
     pub fn select_level(&mut self, id: LevelId, window: &mut Window, cx: &mut Context<Self>) {
         let is_tier6 = id.0.starts_with("6.") || id.0 == "T6-SKIP";
         self.controller.select_level(id);
+        self.doom = None;
         self.active_popout = None;
         self.brief_open = false;
         self.dock_drag = None;
@@ -571,6 +579,9 @@ impl BitLevelApp {
         cx: &mut Context<Self>,
     ) {
         self.controller.select_sandbox(preset_idx);
+        if !self.controller.is_doom_sandbox() {
+            self.doom = None;
+        }
         self.active_popout = None;
         self.brief_open = false;
         self.dock_drag = None;
@@ -672,11 +683,12 @@ impl BitLevelApp {
             self.center_view_mode = CenterViewMode::SplitSchematicCode;
         }
         self.sync_editors_from_controller(window, cx);
-        self.set_status(
-            "Reference solution loaded. Press Test Circuit (⌘⏎).",
-            false,
-            cx,
-        );
+        let msg = if self.controller.is_doom_sandbox() {
+            "Reference CPU loaded. Press Run."
+        } else {
+            "Reference solution loaded. Press Test Circuit (⌘⏎)."
+        };
+        self.set_status(msg, false, cx);
     }
 
     /// Pull code edits, execute full verification on the active level, and run payoff or status toast.
@@ -1019,7 +1031,9 @@ impl BitLevelApp {
 
         let mission_bar = mission_bar::render(self, window, cx);
         let parts_bay = parts_bay::render(self, window, cx);
-        let test_panel = if self.code_layout != CodeSplitMode::Full {
+        let test_panel = if self.code_layout != CodeSplitMode::Full
+            && !self.controller.is_doom_sandbox()
+        {
             truth_table_strip::render(self, window, cx)
         } else {
             None
@@ -1330,7 +1344,7 @@ impl Render for BitLevelApp {
 }
 
 /// File name only: status messages never show the folder (it may contain the user's name).
-fn file_label(path: &Path) -> String {
+pub(crate) fn file_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "the file".into())

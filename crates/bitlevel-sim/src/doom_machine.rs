@@ -30,6 +30,11 @@ pub const FB_PIXELS: usize = 320 * 200;
 const KEY_QUEUE_CAP: usize = 64;
 const CONSOLE_KEEP: usize = 64 * 1024;
 
+/// True when `bytes` starts with a Doom WAD header (`IWAD` or `PWAD`).
+pub fn is_wad(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..4), Some(b"IWAD" | b"PWAD"))
+}
+
 pub struct DoomMachine {
     ram: Vec<u8>,
     wad: Vec<u8>,
@@ -40,6 +45,7 @@ pub struct DoomMachine {
     frames: u64,
     unmapped: u64,
     halt: Option<u32>,
+    nominal_hz: u64,
 }
 
 impl DoomMachine {
@@ -57,18 +63,22 @@ impl DoomMachine {
             frames: 0,
             unmapped: 0,
             halt: None,
+            nominal_hz: NOMINAL_HZ,
         }
+    }
+
+    /// Virtual clock for the timer (default [`NOMINAL_HZ`]); clamped to at least 1 kHz.
+    pub fn set_nominal_hz(&mut self, hz: u64) {
+        self.nominal_hz = hz.max(1000);
     }
 
     /// On error the previous WAD is kept.
     pub fn load_wad(&mut self, wad: Vec<u8>) -> Result<(), String> {
-        match wad.get(..4) {
-            Some(b"IWAD") | Some(b"PWAD") => {
-                self.wad = wad;
-                Ok(())
-            }
-            _ => Err("not a WAD file (header must be IWAD or PWAD)".into()),
+        if !is_wad(&wad) {
+            return Err("not a WAD file (header must be IWAD or PWAD)".into());
         }
+        self.wad = wad;
+        Ok(())
     }
 
     pub fn push_key(&mut self, doom_key: u8, pressed: bool) {
@@ -129,7 +139,7 @@ impl MemoryBus for DoomMachine {
             }
             FB_BASE..=FB_LAST => self.fb[(a - FB_BASE as usize) / 4],
             KEYBOARD_ADDR => self.keys.front().copied().unwrap_or(0),
-            TIMER_MS_ADDR => (self.cycles / (NOMINAL_HZ / 1000)) as u32,
+            TIMER_MS_ADDR => (self.cycles / (self.nominal_hz / 1000)) as u32,
             WAD_SIZE_ADDR => self.wad.len() as u32,
             _ => 0,
         }
@@ -265,6 +275,18 @@ mod tests {
         m.tick();
         assert_eq!(m.read32(TIMER_MS_ADDR), 1);
         assert_eq!(m.cycles(), 1000);
+    }
+
+    #[test]
+    fn nominal_hz_sets_the_timer_rate() {
+        let mut m = m();
+        m.set_nominal_hz(2_000_000);
+        for _ in 0..3999 {
+            m.tick();
+        }
+        assert_eq!(m.read32(TIMER_MS_ADDR), 1);
+        m.tick();
+        assert_eq!(m.read32(TIMER_MS_ADDR), 2);
     }
 
     #[test]

@@ -206,13 +206,13 @@ pub fn render_stage(
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
     match app.code_layout {
-        CodeSplitMode::Hidden => crate::schematic_canvas::render(app, window, cx),
+        CodeSplitMode::Hidden => board(app, window, cx),
         CodeSplitMode::Full => render(app, false, window, cx),
         CodeSplitMode::Split => {
             // Verilog -> hardware reads left to right: the code drives the board.
             let code_first = app.controller.bench_mode == BenchMode::VerilogHw;
             let code = render(app, false, window, cx);
-            let board = crate::schematic_canvas::render(app, window, cx);
+            let board = board(app, window, cx);
             let (id, first, second) = if code_first {
                 ("vhw-code-board", code, board)
             } else {
@@ -226,7 +226,7 @@ pub fn render_stage(
         }
         CodeSplitMode::Float => {
             let rect = mutate_ui_state(|s| s.float_rect);
-            let board = crate::schematic_canvas::render(app, window, cx);
+            let board = board(app, window, cx);
             let code = render(app, true, window, cx);
             let panel = div()
                 .id("floating-code-editor")
@@ -291,6 +291,15 @@ pub fn render_stage(
                 .child(panel)
                 .into_any_element()
         }
+    }
+}
+
+/// What sits on the board: the Doom machine on the Run Doom sandbox, else the schematic.
+fn board(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement {
+    if app.controller.is_doom_sandbox() {
+        crate::doom_panel::render(app, window, cx)
+    } else {
+        crate::schematic_canvas::render(app, window, cx)
     }
 }
 

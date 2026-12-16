@@ -651,6 +651,7 @@ dependencies = [
  "dirs 6.0.0",
  "flate2",
  "gpui-kit",
+ "image",
  "notify",
  "serde",
  "serde_json",

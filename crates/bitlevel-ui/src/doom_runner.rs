@@ -1,0 +1,437 @@
+//! Runs the player's CPU against the Doom machine on a background thread. The UI sends
+//! [`DoomCommand`]s and polls a [`DoomStatus`] snapshot; the thread owns the `TurboSim` and the
+//! `DoomMachine` and runs in 100k-cycle chunks while running.
+
+use bitlevel_core::Netlist;
+use bitlevel_sim::rv32_kit::doom_cartridge;
+use bitlevel_sim::{DoomMachine, FB_PIXELS, MemoryBus, TurboSim};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Virtual clock Doom's timer runs on in the app ("slow motion"). A gameplay frame costs about
+/// 3.8M cycles on the reference CPU, so at 100 MHz each drawn frame advances about one game tic
+/// (1/35 s) and Doom never spirals into catch-up tics. Tests keep the 1 MHz default.
+pub const DOOM_NOMINAL_HZ: u64 = 100_000_000;
+/// Cycles between command checks and status updates (~60 ms on the reference CPU).
+const CHUNK: u64 = 100_000;
+/// No frame flip for this many cycles: the panel suggests "Check my CPU".
+pub const STALL_THRESHOLD: u64 = 50_000_000;
+/// MHz and frames/s are averaged over this window.
+const RATE_WINDOW: Duration = Duration::from_millis(500);
+const CONSOLE_TAIL_BYTES: usize = 4096;
+
+pub enum DoomCommand {
+    /// Compile `Netlist` as the CPU (bus ports required) and power the machine on, paused.
+    Start(Netlist),
+    Run,
+    Pause,
+    /// Power-cycle CPU and machine (the WAD stays), paused.
+    Reset,
+    Key {
+        doom_key: u8,
+        pressed: bool,
+    },
+    /// A valid WAD reboots the machine with it; anything else sets `error` and changes nothing.
+    LoadWad(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct DoomStatus {
+    /// 320×200 XRGB; replaced (not mutated) when a new frame arrives.
+    pub framebuffer: Arc<Vec<u32>>,
+    pub frames: u64,
+    pub cycles: u64,
+    pub mhz: f64,
+    pub fps: f64,
+    pub console_tail: String,
+    pub running: bool,
+    pub error: Option<String>,
+    pub cycles_since_frame: u64,
+    /// CPU readback while stopped (`None` while running or before `Start`).
+    pub paused_view: Option<PausedView>,
+}
+
+impl Default for DoomStatus {
+    fn default() -> Self {
+        Self {
+            framebuffer: Arc::new(vec![0; FB_PIXELS]),
+            frames: 0,
+            cycles: 0,
+            mhz: 0.0,
+            fps: 0.0,
+            console_tail: String::new(),
+            running: false,
+            error: None,
+            cycles_since_frame: 0,
+            paused_view: None,
+        }
+    }
+}
+
+/// PC and registers, when the CPU names them like the bus spec (net `pc`, nets `x[0]`..`x[31]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PausedView {
+    pub pc: Option<u32>,
+    pub regs: Option<[u32; 32]>,
+}
+
+impl PausedView {
+    pub fn read(sim: &TurboSim) -> Self {
+        let mut regs = [0u32; 32];
+        // x0 is hard-wired zero, so a CPU without an `x[0]` net still has a full register view.
+        let all = (0..32).all(|k| match sim.get(&format!("x[{k}]")) {
+            Some(v) => {
+                regs[k] = v as u32;
+                true
+            }
+            None => k == 0,
+        });
+        Self {
+            pc: sim.get("pc").map(|v| v as u32),
+            regs: all.then_some(regs),
+        }
+    }
+}
+
+pub struct DoomRunner {
+    tx: Option<Sender<DoomCommand>>,
+    status: Arc<Mutex<DoomStatus>>,
+    thread: Option<JoinHandle<()>>,
+    stall_threshold: u64,
+}
+
+impl Default for DoomRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DoomRunner {
+    pub fn new() -> Self {
+        Self::with_stall_threshold(STALL_THRESHOLD)
+    }
+
+    /// `stall_threshold`: cycles without a frame before the panel flags the CPU (tests lower it).
+    pub fn with_stall_threshold(stall_threshold: u64) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(DoomStatus::default()));
+        let shared = status.clone();
+        let thread = std::thread::Builder::new()
+            .name("doom-runner".into())
+            .spawn(move || Worker::new(shared).run(rx))
+            .expect("spawn doom runner thread");
+        Self {
+            tx: Some(tx),
+            status,
+            thread: Some(thread),
+            stall_threshold,
+        }
+    }
+
+    pub fn send(&self, cmd: DoomCommand) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    pub fn status(&self) -> DoomStatus {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn stall_threshold(&self) -> u64 {
+        self.stall_threshold
+    }
+}
+
+impl Drop for DoomRunner {
+    fn drop(&mut self) {
+        drop(self.tx.take()); // the thread sees the channel close after its current chunk
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Worker {
+    shared: Arc<Mutex<DoomStatus>>,
+    sim: Option<TurboSim>,
+    machine: DoomMachine,
+    wad: Vec<u8>,
+    running: bool,
+    error: Option<String>,
+    /// Frame count last seen and the machine cycle it was first seen at.
+    last_frame: (u64, u64),
+    /// Start of the current rate window: (time, cycles, frames).
+    rate_mark: (Instant, u64, u64),
+    mhz: f64,
+    fps: f64,
+    /// Frame count whose framebuffer was last published.
+    published_frames: Option<u64>,
+}
+
+fn boot_machine(wad: &[u8]) -> DoomMachine {
+    let mut m = DoomMachine::new(doom_cartridge());
+    m.set_nominal_hz(DOOM_NOMINAL_HZ);
+    if !wad.is_empty() {
+        let _ = m.load_wad(wad.to_vec());
+    }
+    m
+}
+
+impl Worker {
+    fn new(shared: Arc<Mutex<DoomStatus>>) -> Self {
+        Self {
+            shared,
+            sim: None,
+            machine: boot_machine(&[]),
+            wad: Vec::new(),
+            running: false,
+            error: None,
+            last_frame: (0, 0),
+            rate_mark: (Instant::now(), 0, 0),
+            mhz: 0.0,
+            fps: 0.0,
+            published_frames: None,
+        }
+    }
+
+    fn run(mut self, rx: Receiver<DoomCommand>) {
+        loop {
+            let cmd = if self.running {
+                match rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => return,
+                }
+            };
+            match cmd {
+                Some(c) => self.handle(c),
+                None => self.run_chunk(),
+            }
+            self.publish();
+        }
+    }
+
+    fn handle(&mut self, cmd: DoomCommand) {
+        match cmd {
+            DoomCommand::Start(netlist) => match TurboSim::compile_cpu(&netlist) {
+                Ok(sim) => {
+                    self.sim = Some(sim);
+                    self.error = None;
+                    self.reboot();
+                }
+                Err(diags) => {
+                    self.sim = None;
+                    self.running = false;
+                    let msgs: Vec<_> = diags.iter().map(|d| d.message.as_str()).collect();
+                    self.error = Some(msgs.join("\n"));
+                }
+            },
+            DoomCommand::Run => {
+                if self.sim.is_none() {
+                    self.error
+                        .get_or_insert_with(|| "No CPU to run yet.".into());
+                    return;
+                }
+                if self.machine.halted().is_some() {
+                    self.reboot(); // Run after Doom quit (e.g. no WAD) boots it again
+                }
+                self.running = true;
+                self.rate_mark = (Instant::now(), self.machine.cycles(), self.machine.frames());
+            }
+            DoomCommand::Pause => self.running = false,
+            DoomCommand::Reset => self.reboot(),
+            DoomCommand::Key { doom_key, pressed } => self.machine.push_key(doom_key, pressed),
+            DoomCommand::LoadWad(bytes) => match self.machine.load_wad(bytes.clone()) {
+                Ok(()) => {
+                    self.wad = bytes;
+                    self.error = None;
+                    let running = self.running;
+                    self.reboot();
+                    self.running = running;
+                }
+                Err(e) => self.error = Some(e),
+            },
+        }
+    }
+
+    /// Fresh machine (same WAD) and CPU reset; stops running.
+    fn reboot(&mut self) {
+        self.machine = boot_machine(&self.wad);
+        if let Some(sim) = &mut self.sim {
+            sim.reset_cpu();
+        }
+        self.running = false;
+        self.last_frame = (0, 0);
+        self.mhz = 0.0;
+        self.fps = 0.0;
+        self.published_frames = None;
+    }
+
+    fn run_chunk(&mut self) {
+        let Some(sim) = &mut self.sim else {
+            self.running = false;
+            return;
+        };
+        sim.run_cpu(&mut self.machine, CHUNK);
+        if self.machine.halted().is_some() {
+            self.running = false;
+        }
+        let (cycles, frames) = (self.machine.cycles(), self.machine.frames());
+        if frames != self.last_frame.0 {
+            self.last_frame = (frames, cycles);
+        }
+        let (t0, c0, f0) = self.rate_mark;
+        let secs = t0.elapsed().as_secs_f64();
+        if t0.elapsed() >= RATE_WINDOW {
+            self.mhz = (cycles - c0) as f64 / secs / 1e6;
+            self.fps = (frames - f0) as f64 / secs;
+            self.rate_mark = (Instant::now(), cycles, frames);
+        }
+    }
+
+    fn publish(&mut self) {
+        let frames = self.machine.frames();
+        let fresh_frame = self.published_frames != Some(frames);
+        let framebuffer = fresh_frame.then(|| Arc::new(self.machine.framebuffer().to_vec()));
+        self.published_frames = Some(frames);
+        let console = self.machine.console();
+        let mut cut = console.len().saturating_sub(CONSOLE_TAIL_BYTES);
+        while !console.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let paused_view = match (&self.sim, self.running) {
+            (Some(sim), false) => Some(PausedView::read(sim)),
+            _ => None,
+        };
+        let Ok(mut s) = self.shared.lock() else {
+            return;
+        };
+        if let Some(fb) = framebuffer {
+            s.framebuffer = fb;
+        }
+        s.frames = frames;
+        s.cycles = self.machine.cycles();
+        s.mhz = self.mhz;
+        s.fps = self.fps;
+        s.console_tail = console[cut..].to_string();
+        s.running = self.running;
+        s.error = self.error.clone();
+        s.cycles_since_frame = self.machine.cycles() - self.last_frame.1;
+        s.paused_view = paused_view;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitlevel_hdl::{SynthOptions, synthesize_verilog_with_options};
+    use std::time::{Duration, Instant};
+
+    fn synth(top: &str, src: &str) -> Netlist {
+        let opts = SynthOptions {
+            lower_arithmetic_to_gates: false,
+            run_linter: true,
+        };
+        let res = synthesize_verilog_with_options(top, src, opts);
+        res.netlist
+            .unwrap_or_else(|| panic!("{:#?}", res.diagnostics))
+    }
+
+    fn reference_cpu() -> Netlist {
+        synth(
+            "rv32_core",
+            include_str!("../../../assets/doom/reference_cpu.v"),
+        )
+    }
+
+    /// Poll until `done` or `limit`; returns the last status.
+    fn wait(
+        runner: &DoomRunner,
+        limit: Duration,
+        done: impl Fn(&DoomStatus) -> bool,
+    ) -> DoomStatus {
+        let start = Instant::now();
+        loop {
+            let s = runner.status();
+            if done(&s) || start.elapsed() > limit {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn doom_runner_boots_reference_cpu() {
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::Start(reference_cpu()));
+        runner.send(DoomCommand::Run);
+        let s = wait(&runner, Duration::from_secs(60), |s| {
+            s.console_tail.contains("Z_Init")
+        });
+        assert!(s.console_tail.contains("Z_Init"), "{s:#?}");
+        assert!(s.error.is_none(), "{:?}", s.error);
+    }
+
+    #[test]
+    fn doom_runner_reports_bad_wad() {
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::LoadWad(b"ZZZZ not a wad".to_vec()));
+        let s = wait(&runner, Duration::from_secs(10), |s| s.error.is_some());
+        assert!(
+            s.error.as_deref().is_some_and(|e| e.contains("WAD")),
+            "{s:#?}"
+        );
+        assert!(!s.running);
+    }
+
+    #[test]
+    fn doom_runner_flags_stuck_cpu() {
+        // Fetches address 0 forever and never stores: no frame ever arrives.
+        let stuck = synth(
+            "rv32_core",
+            "module rv32_core(input clk, input rst, input [31:0] imem_data, input [31:0] dmem_rdata,
+               output [31:0] imem_addr, output [31:0] dmem_addr, output [31:0] dmem_wdata,
+               output [3:0] dmem_wmask, output dmem_we);
+               assign imem_addr = 32'd0; assign dmem_addr = 32'd0; assign dmem_wdata = 32'd0;
+               assign dmem_wmask = 4'd0; assign dmem_we = 1'b0;
+             endmodule",
+        );
+        let runner = DoomRunner::with_stall_threshold(1_000_000);
+        runner.send(DoomCommand::Start(stuck));
+        runner.send(DoomCommand::Run);
+        let s = wait(&runner, Duration::from_secs(60), |s| {
+            s.cycles_since_frame > 1_000_000
+        });
+        runner.send(DoomCommand::Pause);
+        assert!(s.cycles_since_frame > 1_000_000, "{s:#?}");
+        assert_eq!(s.frames, 0);
+        assert_eq!(
+            crate::doom_panel::stall_sentence(&s, runner.stall_threshold()).as_deref(),
+            Some("No new frame in 1 M cycles — try Check my CPU")
+        );
+        let paused = wait(&runner, Duration::from_secs(10), |s| !s.running);
+        assert!(!paused.running);
+    }
+
+    #[test]
+    fn paused_view_reads_pc_and_registers() {
+        let mut sim = TurboSim::compile_cpu(&reference_cpu()).unwrap();
+        sim.reset_cpu();
+        let (_, kit_alu) = bitlevel_sim::rv32_kit::test_kit()[0];
+        let mut m = bitlevel_sim::DoomMachine::new(kit_alu);
+        sim.run_cpu(&mut m, 50);
+        let view = PausedView::read(&sim);
+        assert!(view.pc.is_some_and(|pc| pc > 0), "{view:?}");
+        let regs = view.regs.expect("x[0]..x[31] nets");
+        assert_eq!(regs[0], 0);
+        assert!(regs[1..].iter().any(|&r| r != 0), "{regs:?}");
+    }
+}

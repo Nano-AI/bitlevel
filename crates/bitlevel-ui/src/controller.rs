@@ -145,6 +145,10 @@ pub struct TruthTableRowEval {
     pub matched: bool,
 }
 
+const DOOM_PRESET_ID: &str = "sandbox_doom";
+/// The worked RV32IM CPU that `--solved` loads on the Run Doom sandbox.
+const REFERENCE_RV32_CPU: &str = include_str!("../../../assets/doom/reference_cpu.v");
+
 /// Complete game state & orchestration controller shared by all GPUI views.
 pub struct GameController {
     // Campaign, reference library & persistence
@@ -627,6 +631,15 @@ impl GameController {
         board
     }
 
+    /// True on the **Run Doom** sandbox, where the board holds the Doom machine.
+    pub fn is_doom_sandbox(&self) -> bool {
+        self.screen == AppScreen::Sandbox
+            && self
+                .active_sandbox_idx
+                .and_then(|i| self.sandbox_presets.get(i))
+                .is_some_and(|p| p.id == DOOM_PRESET_ID)
+    }
+
     /// Open the dedicated **Verilog Studio** sandbox directly in `BenchMode::VerilogHw`.
     pub fn select_verilog_studio(&mut self) {
         if let Some(idx) = self
@@ -729,6 +742,12 @@ impl GameController {
 
     /// Populate the active workspace with the level's worked reference skeleton/solution (when available).
     pub fn load_reference_solution(&mut self) {
+        if self.is_doom_sandbox() {
+            self.verilog_source = REFERENCE_RV32_CPU.into();
+            self.active_tab = EditorTab::Verilog;
+            self.sync_and_simulate();
+            return;
+        }
         let Some(spec) = self.active_level().cloned() else {
             return;
         };
@@ -1846,6 +1865,11 @@ impl GameController {
                 .unwrap_or_default()
         };
 
+        if self.is_doom_sandbox() {
+            self.compile_doom_cpu(&mod_name);
+            return;
+        }
+
         // 1. Full gate-lowered + linted synthesis for metrics, hash, diagnostics & verification
         let synth = synthesize_verilog(&mod_name, &self.verilog_source);
         self.diagnostics = synth.diagnostics;
@@ -1923,20 +1947,44 @@ impl GameController {
         } else {
             // Keep the last good `synth_layout`, `pin_to_net`, and `sim_engine` visible underneath
             // the hazard banner while invalidating `netlist` so Verify reports the error cleanly.
-            let hazard = self
-                .diagnostics
-                .iter()
-                .find(|d| d.is_error())
-                .map(|d| match d.span {
-                    Some(sp) => format!("SYNTH HALTED · line {} · {}", sp.line, d.message),
-                    None => format!("SYNTH HALTED · {}", d.message),
-                })
-                .unwrap_or_else(|| "SYNTH HALTED · syntax error".into());
+            let hazard = synth_hazard(&self.diagnostics);
             self.synth_error = Some(hazard);
             self.netlist = None;
             self.netlist_hash = None;
             if self.synth_layout.is_none() {
                 self.sim_engine = None;
+            }
+        }
+    }
+
+    /// Run Doom: word-level synthesis only (turbo runs `*`, `/`, `%` as cells; gate lowering
+    /// can't). The board shows the Doom machine, so there is no layout or teaching sim.
+    fn compile_doom_cpu(&mut self, mod_name: &str) {
+        let synth = synthesize_verilog_with_options(
+            mod_name,
+            &self.verilog_source,
+            SynthOptions {
+                lower_arithmetic_to_gates: false,
+                run_linter: true,
+            },
+        );
+        self.diagnostics = synth.diagnostics;
+        self.synth_layout = None;
+        self.sim_engine = None;
+        self.pin_to_net.clear();
+        match synth.netlist {
+            Some(nl) => {
+                self.synth_error = None;
+                self.cell_metrics = synth
+                    .metrics
+                    .unwrap_or_else(|| CellMetrics::estimate_from_netlist(&nl));
+                self.netlist_hash = synth.hash.or_else(|| Some(nl.structural_hash()));
+                self.netlist = Some(nl);
+            }
+            None => {
+                self.synth_error = Some(synth_hazard(&self.diagnostics));
+                self.netlist = None;
+                self.netlist_hash = None;
             }
         }
     }
@@ -2645,6 +2693,18 @@ impl Default for GameController {
 // ---------------------------------------------------------------------------
 // Internal Helpers
 // ---------------------------------------------------------------------------
+
+/// Banner for a failed synthesis: the first error, with its line when known.
+fn synth_hazard(diagnostics: &[Diagnostic]) -> String {
+    diagnostics
+        .iter()
+        .find(|d| d.is_error())
+        .map(|d| match d.span {
+            Some(sp) => format!("SYNTH HALTED · line {} · {}", sp.line, d.message),
+            None => format!("SYNTH HALTED · {}", d.message),
+        })
+        .unwrap_or_else(|| "SYNTH HALTED · syntax error".into())
+}
 
 fn default_tab_for_mode(mode: LevelMode) -> EditorTab {
     match mode {
@@ -3687,6 +3747,20 @@ endmodule
         assert_eq!(ctrl.hardware_displays.seven_seg_value, Some(0x28));
         assert!(ctrl.hardware_displays.pixel_fb_dirty);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doom_sandbox_synthesizes_the_reference_cpu_word_level() {
+        let (mut ctrl, dir) = temp_controller("doom");
+        ctrl.select_sandbox(4);
+        assert!(ctrl.is_doom_sandbox());
+        assert!(ctrl.netlist.is_some(), "starter: {:?}", ctrl.synth_error);
+        ctrl.load_reference_solution();
+        assert!(ctrl.verilog_source.contains("module rv32_core"));
+        assert!(ctrl.synth_error.is_none(), "{:?}", ctrl.synth_error);
+        let nl = ctrl.netlist.clone().expect("reference CPU netlist");
+        assert!(bitlevel_sim::TurboSim::compile_cpu(&nl).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

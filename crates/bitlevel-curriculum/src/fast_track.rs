@@ -300,10 +300,65 @@ endmodule
     }
 }
 
-/// All open-ended sandbox presets, including [`verilog_studio_preset`] at index `3`.
+/// **Run Doom** sandbox: the player's RV32IM CPU drives the Doom machine over the bus ports.
+pub fn doom_preset() -> SandboxPreset {
+    let ports = vec![
+        PortDef::input("clk", 1),
+        PortDef::input("rst", 1),
+        PortDef::input("imem_data", 32),
+        PortDef::input("dmem_rdata", 32),
+        PortDef::output("imem_addr", 32),
+        PortDef::output("dmem_addr", 32),
+        PortDef::output("dmem_wdata", 32),
+        PortDef::output("dmem_wmask", 4),
+        PortDef::output("dmem_we", 1),
+    ];
+    let starter_verilog = "\
+// RUN DOOM · build an RV32IM CPU and plug it into the Doom machine.
+// Bus and memory map: docs/superpowers/specs/2026-12-15-doom-on-your-cpu-design.md, sections 2-3.
+// Reads are combinational (imem_data / dmem_rdata answer in the same cycle); stores happen on
+// the rising clock edge. dmem_addr is word aligned; dmem_wmask bit i stores byte i.
+// RAM 0x0000_0000 (16 MB, program at 0) · framebuffer 0x2000_0000 · console 0x3000_0000.
+module rv32_core(
+  input         clk,
+  input         rst,
+  input  [31:0] imem_data,
+  input  [31:0] dmem_rdata,
+  output [31:0] imem_addr,
+  output [31:0] dmem_addr,
+  output [31:0] dmem_wdata,
+  output [3:0]  dmem_wmask,
+  output        dmem_we
+);
+  assign imem_addr = 32'd0;
+  assign dmem_addr = 32'd0;
+  assign dmem_wdata = 32'd0;
+  assign dmem_wmask = 4'd0;
+  assign dmem_we = 1'b0;
+endmodule
+";
+    SandboxPreset {
+        id: "sandbox_doom".into(),
+        title: "Run Doom".into(),
+        subtitle: "Your RISC-V CPU vs. the 1993 classic".into(),
+        description: "Design a 32-bit RV32IM CPU, check it against the RISC-V test kit, then plug it into the Doom machine and play.".into(),
+        mode: LevelMode::Verilog,
+        cell_budget: None,
+        ports: ports.clone(),
+        starters: StarterTemplates {
+            starter_schematic: Some(crate::catalog::starter_schematic_from_ports("rv32_core", &ports)),
+            starter_verilog: Some(starter_verilog.into()),
+            ..Default::default()
+        },
+        included_reference_ics: Vec::new(),
+    }
+}
+
+/// All open-ended sandbox presets: [`verilog_studio_preset`] at index `3`, [`doom_preset`] at `4`.
 pub fn all_sandbox_presets() -> Vec<SandboxPreset> {
     let mut presets = sandbox_presets();
     presets.push(verilog_studio_preset());
+    presets.push(doom_preset());
     presets
 }
 
@@ -329,6 +384,34 @@ mod tests {
             .as_deref()
             .expect("starter_verilog");
         assert!(verilog.contains("module verilog_studio"));
-        assert_eq!(all_sandbox_presets().len(), 4);
+        assert_eq!(all_sandbox_presets().len(), 5);
+    }
+
+    #[test]
+    fn doom_preset_has_the_bus_ports_and_starter() {
+        let doom = &all_sandbox_presets()[4];
+        assert_eq!(doom.id, "sandbox_doom");
+        assert_eq!(doom.title, "Run Doom");
+        assert_eq!(doom.subtitle, "Your RISC-V CPU vs. the 1993 classic");
+        assert_eq!(doom.mode, LevelMode::Verilog);
+        for (name, width) in [
+            ("clk", 1),
+            ("rst", 1),
+            ("imem_data", 32),
+            ("dmem_rdata", 32),
+            ("imem_addr", 32),
+            ("dmem_addr", 32),
+            ("dmem_wdata", 32),
+            ("dmem_wmask", 4),
+            ("dmem_we", 1),
+        ] {
+            assert!(
+                doom.ports.iter().any(|p| p.name == name && p.width == width),
+                "port {name}[{width}]"
+            );
+        }
+        let v = doom.starters.starter_verilog.as_deref().unwrap();
+        assert!(v.contains("module rv32_core"));
+        assert!(v.contains("docs/superpowers/specs/2026-12-15-doom-on-your-cpu-design.md"));
     }
 }
