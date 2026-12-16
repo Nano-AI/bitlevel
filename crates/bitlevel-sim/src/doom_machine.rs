@@ -18,6 +18,7 @@ pub trait MemoryBus {
 pub const RAM_BYTES: usize = 16 << 20;
 pub const ROM_BASE: u32 = 0x1000_0000;
 pub const FB_BASE: u32 = 0x2000_0000;
+const FB_LAST: u32 = FB_BASE + (FB_PIXELS as u32 - 1) * 4;
 pub const CONSOLE_ADDR: u32 = 0x3000_0000;
 pub const KEYBOARD_ADDR: u32 = 0x3000_0004;
 pub const TIMER_MS_ADDR: u32 = 0x3000_0008;
@@ -126,7 +127,7 @@ impl MemoryBus for DoomMachine {
                 }
                 u32::from_le_bytes(b)
             }
-            FB_BASE..=0x2000_FA00 => self.fb.get((a - FB_BASE as usize) / 4).copied().unwrap_or(0),
+            FB_BASE..=FB_LAST => self.fb[(a - FB_BASE as usize) / 4],
             KEYBOARD_ADDR => self.keys.front().copied().unwrap_or(0),
             TIMER_MS_ADDR => (self.cycles / (NOMINAL_HZ / 1000)) as u32,
             WAD_SIZE_ADDR => self.wad.len() as u32,
@@ -145,7 +146,7 @@ impl MemoryBus for DoomMachine {
                     }
                 }
             }
-            x @ FB_BASE..=0x2000_FA00 if ((x - FB_BASE) / 4) < FB_PIXELS as u32 => {
+            x @ FB_BASE..=FB_LAST => {
                 let px = &mut self.fb[((x - FB_BASE) / 4) as usize];
                 let mut b = px.to_le_bytes();
                 for i in 0..4 {
@@ -194,6 +195,20 @@ mod tests {
     }
 
     #[test]
+    fn framebuffer_last_pixel_is_mapped() {
+        let mut m = m();
+        let last = FB_BASE + 4 * (FB_PIXELS as u32 - 1);
+        assert_eq!(last, 0x2003_E7FC);
+        m.write32(last, 0xDEAD_BEEF, 0xF);
+        assert_eq!(m.read32(last), 0xDEAD_BEEF);
+        assert_eq!(m.framebuffer()[FB_PIXELS - 1], 0xDEAD_BEEF);
+        assert_eq!(m.unmapped_writes(), 0);
+        m.write32(last + 4, 1, 0xF);
+        assert_eq!(m.unmapped_writes(), 1);
+        assert_eq!(m.read32(last + 4), 0);
+    }
+
+    #[test]
     fn console_collects_bytes() {
         let mut m = m();
         for b in b"hi" {
@@ -203,6 +218,10 @@ mod tests {
         for _ in 0..300_000 {
             m.write32(CONSOLE_ADDR, b'x' as u32, 1);
         }
+        for b in b"END-MARKER" {
+            m.write32(CONSOLE_ADDR, *b as u32, 1);
+        }
+        assert!(m.console().ends_with("xEND-MARKER"));
         assert!(m.console().len() <= CONSOLE_KEEP);
         assert!(m.console().len() >= CONSOLE_KEEP - 3);
     }
