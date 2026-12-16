@@ -200,6 +200,16 @@ a small keyboard device; while the board has focus, real key presses drive it (i
 call: last-pressed key wins, release → 0, modifiers ignored). Shares the key-capture code with
 the Doom machine.
 
+### 8c. Your own I/O on the CPU (added 2026-12-15 at the user's request)
+
+"You should be able to bind your own stuff to the CPU, like input/output." Besides the fixed bus
+ports, any extra top-level port on the player's CPU module becomes a live board device, also
+while turbo runs: `led*` → lamps, `sw*` → switches, `btn*` → buttons, `hex*` → 7-segment
+digits, `kbd` (8-bit) → the real keyboard (§8b), anything else → a numeric readout (outputs) or a
+settable value (inputs). The player maps them into the address space with their own decoder in
+Verilog (e.g. a store to `0x4000_0000` drives `led`). The Doom machine's own devices keep the
+fixed map (the cartridge is compiled against it), shown on the board as the "Doom layout".
+
 ### 9. Tier 7 — "The 32-bit Machine" (campaign finale, after 6.10)
 
 Guided like Tier 1: debrief, plain objective, steps, concept card, checks via turbo + test kit.
