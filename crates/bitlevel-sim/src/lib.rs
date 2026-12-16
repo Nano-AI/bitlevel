@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod doom_machine;
 pub mod engine;
 pub mod pio;
+pub mod rv32;
 pub mod protocols;
 pub mod schematic_compile;
 pub mod timing;
@@ -32,6 +33,7 @@ pub use protocols::{
     UartParity, Ws2812bConfig,
 };
 pub use schematic_compile::{compile_schematic, ComponentLibrary, SchematicCompileResult};
+pub use rv32::{disassemble, Rv32, Rv32Stop};
 pub use timing::{
     analyze_timing, cell_delay_model, CdcFinding, CdcStatus, TimingConfig, TimingPathNode,
     TimingReport, TimingViolation, TimingViolationKind,
