@@ -210,6 +210,28 @@ settable value (inputs). The player maps them into the address space with their 
 Verilog (e.g. a store to `0x4000_0000` drives `led`). The Doom machine's own devices keep the
 fixed map (the cartridge is compiled against it), shown on the board as the "Doom layout".
 
+### 8d. Everything on the grid (added 2026-12-15 at the user's request — supersedes the side panel)
+
+"Add a terminal display on the grid directly and a screen display on the grid directly so it
+doesn't occupy a whole panel, and the code could just be another node in the graph — that should
+help containerize it." The Doom sandbox board becomes a system board of nodes:
+
+- **CPU node** (`CodeBlock`): the player's Verilog module as one block; its pins are the module's
+  ports. Double-click opens the code in a drawer over the board (Esc closes); "Look inside" shows
+  the synthesized circuit with the live PC/x0..x31 strip, breadcrumb back to the board.
+- **Doom machine node**: memory + cartridge + timer, bus pins facing the CPU, device pins
+  `video`, `tty`, `keys`; its toolbar holds Run/Pause, Reset, Load WAD…, Check my CPU and the
+  MHz/frames readout.
+- **Screen node** (wired to `video`) paints the framebuffer inside the node; **Terminal node**
+  (wired to `tty`) shows the console; **Keyboard node** (wired to `keys`) captures the real
+  keyboard while selected/focused. Unwired device = not shown/no input.
+- Extra CPU ports (§8c) are pins on the CPU node, wired to ordinary port nodes (lamps, switches,
+  7-segment) placed on the grid.
+- Keyboard and Terminal nodes are also parts in the other sandboxes: Keyboard = 8-bit source
+  (held key ASCII, §8b); Terminal = sink with `data[7:0]` + `we` that appends a character on each
+  clock with `we = 1`.
+- The preset starts pre-wired (CPU ↔ machine ↔ screen/terminal/keyboard); the player writes code.
+
 ### 9. Tier 7 — "The 32-bit Machine" (campaign finale, after 6.10)
 
 Guided like Tier 1: debrief, plain objective, steps, concept card, checks via turbo + test kit.
