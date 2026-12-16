@@ -693,6 +693,11 @@ impl BitLevelApp {
 
     /// Pull code edits, execute full verification on the active level, and run payoff or status toast.
     pub fn run_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Run Doom has no level to verify: Test means the RV32IM kit (Check my CPU).
+        if self.controller.is_doom_sandbox() {
+            crate::doom_panel::check_my_cpu(self, window, cx);
+            return;
+        }
         self.pull_active_editor_into_controller(cx);
         let report = self.controller.verify_current_level();
         self.checks_cache = None;
@@ -1264,6 +1269,11 @@ impl Render for BitLevelApp {
             .key_context("BitLevelApp")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|app, _: &VerifyLevel, window, cx| {
+                // While Doom has the keyboard, Ctrl is fire: Ctrl+Enter belongs to the game.
+                if crate::doom_panel::screen_focused(app, window) {
+                    cx.propagate();
+                    return;
+                }
                 app.run_verify(window, cx);
             }))
             .on_action(cx.listener(|app, _: &ViewCampaignTree, _, cx| {

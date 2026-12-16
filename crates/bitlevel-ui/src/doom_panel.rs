@@ -3,17 +3,19 @@
 //! CPU runs on [`DoomRunner`]'s thread; this view only polls its status while it runs.
 
 use crate::app::{BitLevelApp, file_label};
-use crate::doom_runner::{DoomCommand, DoomRunner, DoomStatus, PausedView};
+use crate::controller::EditorTab;
+use crate::doom_runner::{DoomCommand, DoomRunner, DoomStatus, PausedView, fetch_problem};
 use crate::keys;
 use crate::materials::{self, Elevation, PlateKind};
 use crate::theme;
 use bitlevel_core::{Netlist, NetlistHash};
 use bitlevel_sim::rv32_kit::test_kit;
-use bitlevel_sim::{Divergence, StoreEvent, check_cpu, is_wad};
+use bitlevel_sim::{Divergence, StoreEvent, TurboSim, check_cpu, is_wad};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +29,10 @@ const COMMAND_GRACE: Duration = Duration::from_millis(500);
 /// Cycle budget per kit program (the reference CPU needs well under 1M).
 const KIT_MAX_CYCLES: u64 = 2_000_000;
 const CONSOLE_LINES: usize = 40;
+/// Machine width: a 1× screen beside the bus pads.
+const MACHINE_W: f32 = 470.0;
+/// One `x10 00000104` register cell in the CPU strip.
+const REG_CELL_W: f32 = 92.0;
 const BUS_PORTS: [&str; 9] = [
     "clk",
     "rst",
@@ -52,6 +58,9 @@ pub struct DoomPanel {
     /// Framebuffer the image was built from, and the image.
     image: Option<(Arc<Vec<u32>>, Arc<RenderImage>)>,
     mods: Modifiers,
+    /// Doom keys pressed and not yet released; all released when the screen loses focus.
+    held: BTreeSet<u8>,
+    _blur: Subscription,
 }
 
 enum KitCheck {
@@ -67,27 +76,43 @@ pub struct KitLine {
 }
 
 impl DoomPanel {
-    fn new(cx: &mut Context<BitLevelApp>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<BitLevelApp>) -> Self {
         let runner = DoomRunner::new();
-        let mut wad_name = None;
-        if let Some(path) = remembered_wad()
-            && let Ok(bytes) = std::fs::read(&path)
-            && is_wad(&bytes)
-        {
-            wad_name = Some(file_label(&path));
-            runner.send(DoomCommand::LoadWad(bytes));
-        }
+        let focus = cx.focus_handle();
+        // ⌘Esc, a click elsewhere or switching away: Doom must not keep holding keys.
+        let blur = cx.on_blur(&focus, window, |app, _, _| release_held(app));
+        // The remembered WAD (often 12 MB) is read off the UI thread.
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async { read_remembered_wad() });
+            let Some((name, bytes)) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if let Some(p) = app.doom.as_mut()
+                    && p.wad_name.is_none()
+                {
+                    p.wad_name = Some(name);
+                    p.runner.send(DoomCommand::LoadWad(bytes));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         Self {
             status: runner.status(),
             runner,
-            focus: cx.focus_handle(),
+            focus,
             polling: false,
             last_command: Instant::now(),
             started: None,
-            wad_name,
+            wad_name: None,
             check: KitCheck::Idle,
             image: None,
             mods: Modifiers::default(),
+            held: BTreeSet::new(),
+            _blur: blur,
         }
     }
 }
@@ -142,6 +167,17 @@ pub fn divergence_sentence(d: &Divergence) -> String {
 /// Every kit program against `netlist` in lockstep with the RISC-V model. `Err` when the CPU
 /// can't run at all (e.g. a missing bus port).
 pub fn run_kit(netlist: &Netlist) -> Result<Vec<KitLine>, String> {
+    let mut sim = TurboSim::compile_cpu(netlist).map_err(|diags| {
+        diags
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+    // A CPU that never fetches would fail every group the same way; say why once instead.
+    if let Some(why) = fetch_problem(&mut sim) {
+        return Err(why);
+    }
     test_kit()
         .iter()
         .map(|&(group, bin)| {
@@ -188,6 +224,13 @@ fn prefs_path() -> Option<PathBuf> {
 fn remembered_wad() -> Option<PathBuf> {
     let json = std::fs::read_to_string(prefs_path()?).ok()?;
     Some(serde_json::from_str::<DoomPrefs>(&json).ok()?.wad_path)
+}
+
+/// The remembered WAD's file name and bytes, if it is still there and still a WAD.
+fn read_remembered_wad() -> Option<(String, Vec<u8>)> {
+    let path = remembered_wad()?;
+    let bytes = std::fs::read(&path).ok()?;
+    is_wad(&bytes).then(|| (file_label(&path), bytes))
 }
 
 fn remember_wad(path: &Path) {
@@ -243,23 +286,17 @@ fn send(
     .detach();
 }
 
-/// The CPU as synthesized from the editor right now, or `None` (with a toast) if it doesn't build.
+/// The CPU in the Verilog editor right now, synthesized for turbo, or `None` (with a toast)
+/// if it doesn't build. Always the Verilog buffer, whichever tab compiled last.
 fn current_cpu(
     app: &mut BitLevelApp,
     cx: &mut Context<BitLevelApp>,
 ) -> Option<(Netlist, Option<NetlistHash>)> {
-    app.pull_active_editor_into_controller(cx);
-    if app.controller.verilog_dirty_at.take().is_some() {
-        app.controller.compile_code();
-    }
-    match app.controller.netlist.clone() {
-        Some(nl) => Some((nl, app.controller.netlist_hash)),
-        None => {
-            let why = app
-                .controller
-                .synth_error
-                .clone()
-                .unwrap_or_else(|| "Your CPU doesn't build yet.".into());
+    let text = app.verilog_editor.read(cx).value().to_string();
+    app.controller.set_code_for_tab(EditorTab::Verilog, text);
+    match app.controller.doom_cpu() {
+        Ok(cpu) => Some(cpu),
+        Err(why) => {
             app.set_status(why, true, cx);
             None
         }
@@ -279,7 +316,19 @@ fn run(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>
     send(app, DoomCommand::Run, window, cx);
 }
 
-fn check_my_cpu(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) {
+/// Run the RV32IM kit against the player's CPU on a background task (also ⌘⏎ here).
+pub(crate) fn check_my_cpu(
+    app: &mut BitLevelApp,
+    window: &mut Window,
+    cx: &mut Context<BitLevelApp>,
+) {
+    if app
+        .doom
+        .as_ref()
+        .is_none_or(|p| matches!(p.check, KitCheck::Running))
+    {
+        return;
+    }
     let Some((netlist, _)) = current_cpu(app, cx) else {
         return;
     };
@@ -351,9 +400,40 @@ fn load_wad_path(
 }
 
 fn send_key(app: &mut BitLevelApp, key: &str, pressed: bool) {
-    if let (Some(p), Some(doom_key)) = (app.doom.as_ref(), keys::doom_key_for(key)) {
+    let (Some(p), Some(doom_key)) = (app.doom.as_mut(), keys::doom_key_for(key)) else {
+        return;
+    };
+    let changed = if pressed {
+        p.held.insert(doom_key)
+    } else {
+        p.held.remove(&doom_key)
+    };
+    if changed {
         p.runner.send(DoomCommand::Key { doom_key, pressed });
     }
+}
+
+/// Empty `held`, returning the keys that need a release event.
+fn release_all(held: &mut BTreeSet<u8>) -> Vec<u8> {
+    std::mem::take(held).into_iter().collect()
+}
+
+fn release_held(app: &mut BitLevelApp) {
+    let Some(p) = app.doom.as_mut() else { return };
+    for doom_key in release_all(&mut p.held) {
+        p.runner.send(DoomCommand::Key {
+            doom_key,
+            pressed: false,
+        });
+    }
+    p.mods = Modifiers::default();
+}
+
+/// True while the Doom screen has keyboard focus (keys belong to Doom).
+pub(crate) fn screen_focused(app: &BitLevelApp, window: &Window) -> bool {
+    app.doom
+        .as_ref()
+        .is_some_and(|p| p.focus.is_focused(window))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -376,7 +456,13 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
-    let p = app.doom.get_or_insert_with(|| DoomPanel::new(cx));
+    if app.doom.is_none() {
+        app.doom = Some(DoomPanel::new(window, cx));
+    }
+    let cpu_board = crate::schematic_canvas::render(app, window, cx);
+    let Some(p) = app.doom.as_mut() else {
+        return cpu_board;
+    };
     if p.image
         .as_ref()
         .is_none_or(|(src, _)| !Arc::ptr_eq(src, &p.status.framebuffer))
@@ -402,9 +488,9 @@ pub fn render(
         .id("doom-screen")
         .track_focus(&focus)
         .key_context("DoomScreen")
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
+        .w_full()
+        .h(px(SCREEN_H + 8.0))
+        .flex_shrink_0()
         .p(px(4.0))
         .rounded(px(4.0))
         .bg(rgb(0x000000))
@@ -475,31 +561,6 @@ pub fn render(
         "Click the screen to play"
     };
 
-    let screen_col = div()
-        .v_flex()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .gap_1p5()
-        .child(screen)
-        .child(
-            div()
-                .text_size(px(theme::T13))
-                .text_color(rgb(if focused { theme::AMBER } else { theme::INK_3 }))
-                .child(hint),
-        );
-
-    let top = div()
-        .h_flex()
-        .items_stretch()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .gap_3()
-        .child(render_bus_pads())
-        .child(screen_col)
-        .child(render_console(&status));
-
     let running = status.running;
     let controls = div()
         .h_flex()
@@ -568,31 +629,72 @@ pub fn render(
         })
         .children(check_view);
 
+    let hint = div()
+        .text_size(px(theme::T13))
+        .text_color(rgb(if focused { theme::AMBER } else { theme::INK_3 }))
+        .child(hint);
+
+    // The Doom machine: bus pads on its left edge facing the CPU, then screen, controls,
+    // messages and console.
+    let machine = materials::panel(Elevation::Flush)
+        .h_flex()
+        .items_stretch()
+        .w(px(MACHINE_W))
+        .flex_shrink_0()
+        .min_h_0()
+        .p_3()
+        .gap_3()
+        .child(render_bus_pads())
+        .child(
+            div()
+                .v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .gap_2()
+                .child(materials::engraved("DOOM MACHINE", theme::T11))
+                .child(screen)
+                .child(hint)
+                .child(controls)
+                .child(notes)
+                .child(render_console(&status)),
+        );
+
+    // The player's CPU drawn on the board (synthesized layout), its live registers under it.
+    let cpu = div()
+        .v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .gap_2()
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(cpu_board),
+        )
+        .child(render_cpu_strip(status.paused_view.as_ref()));
+
     div()
-        .id("doom-machine-board")
+        .id("doom-board")
+        .h_flex()
+        .items_stretch() // h_flex centers by default, which would collapse both columns
         .size_full()
         .min_w_0()
         .min_h_0()
-        .p_4()
+        .gap_3()
+        .p_3()
         .bg(rgb(theme::MASK_DEEP))
         .on_drop(cx.listener(|app, paths: &ExternalPaths, window, cx| {
             if let Some(path) = paths.paths().first() {
                 load_wad_path(app, path, window, cx);
             }
         }))
-        .child(
-            materials::panel(Elevation::Flush)
-                .v_flex()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .p_3()
-                .gap_3()
-                .child(materials::engraved("DOOM MACHINE", theme::T11))
-                .child(top)
-                .child(controls)
-                .child(notes),
-        )
+        .child(cpu)
+        .child(machine)
         .into_any_element()
 }
 
@@ -632,54 +734,52 @@ fn mono_line(text: String, color: u32) -> Div {
         .child(text)
 }
 
-/// Console output (last lines), plus the PC and registers while stopped.
+/// Console output (last lines that fit).
 fn render_console(status: &DoomStatus) -> Div {
     let lines: Vec<&str> = status.console_tail.lines().collect();
     let tail = &lines[lines.len().saturating_sub(CONSOLE_LINES)..];
-    let regs = match &status.paused_view {
-        Some(view) if status.cycles > 0 => Some(render_registers(view)),
-        _ => None,
-    };
     materials::well()
         .v_flex()
-        .w(px(300.0))
-        .flex_shrink_0()
-        .min_h_0()
+        .flex_1()
+        .min_h(px(60.0))
         .p_2()
-        .gap_2()
+        .justify_end()
         .overflow_hidden()
-        .child(
-            div()
-                .v_flex()
-                .flex_1()
-                .min_h_0()
-                .justify_end()
-                .overflow_hidden()
-                .children(tail.iter().map(|l| mono_line(l.to_string(), theme::INK_2))),
-        )
-        .children(regs)
+        .children(tail.iter().map(|l| mono_line(l.to_string(), theme::INK_2)))
 }
 
-fn render_registers(view: &PausedView) -> Div {
-    let mut col = div().v_flex().flex_shrink_0().gap_0p5();
-    if let Some(pc) = view.pc {
-        col = col.child(mono_line(format!("pc  {}", hex32(pc)), theme::INK));
-    }
-    if let Some(regs) = view.regs {
-        for row in 0..16 {
-            col = col.child(mono_line(
-                format!(
-                    "x{:<2} {}  x{:<2} {}",
-                    row,
-                    hex32(regs[row]),
-                    row + 16,
-                    hex32(regs[row + 16])
-                ),
-                theme::INK_3,
-            ));
+/// `pc` and `x0`..`x31` of the running (or stopped) CPU, wrapping to the board's width.
+fn render_cpu_strip(view: Option<&PausedView>) -> Div {
+    let strip = materials::well()
+        .h_flex()
+        .flex_wrap()
+        .flex_shrink_0()
+        .gap_x_3()
+        .gap_y_0p5()
+        .p_2();
+    let Some(view) = view else {
+        return strip.child(
+            div()
+                .text_size(px(theme::T13))
+                .text_color(rgb(theme::INK_3))
+                .child("The PC and registers show here once the CPU runs."),
+        );
+    };
+    let pc = view.pc.map_or("–".to_string(), |pc| format!("{pc:08x}"));
+    let strip = strip.child(mono_line(format!("pc {pc}"), theme::INK));
+    match view.regs {
+        Some(regs) => {
+            strip.children(regs.iter().enumerate().map(|(k, r)| {
+                mono_line(format!("x{k:<2} {r:08x}"), theme::INK_2).w(px(REG_CELL_W))
+            }))
         }
+        None => strip.child(
+            div()
+                .text_size(px(theme::T13))
+                .text_color(rgb(theme::INK_3))
+                .child("Name the register file x (reg [31:0] x [0:31]) to see the registers."),
+        ),
     }
-    col
 }
 
 fn render_check(check: &KitCheck) -> Option<Div> {
@@ -687,7 +787,14 @@ fn render_check(check: &KitCheck) -> Option<Div> {
         return None;
     };
     let lines = match result {
-        Err(e) => return Some(div().child(mono_line(e.clone(), theme::SIG_X))),
+        Err(e) => {
+            return Some(
+                div()
+                    .text_size(px(theme::T13))
+                    .text_color(rgb(theme::SIG_X))
+                    .child(e.clone()),
+            );
+        }
         Ok(lines) => lines,
     };
     Some(div().v_flex().gap_0p5().children(lines.iter().map(|l| {
@@ -739,6 +846,16 @@ mod tests {
         assert_eq!(screen_scale(960.0, 600.0), 3.0);
         assert_eq!(screen_scale(959.0, 1000.0), 2.0);
         assert_eq!(screen_scale(160.0, 200.0), 0.5);
+    }
+
+    #[::core::prelude::v1::test]
+    fn release_all_lets_go_of_every_held_key() {
+        let mut held = BTreeSet::from([0xa3, 0xac, b'1']);
+        let mut released = release_all(&mut held);
+        released.sort();
+        assert_eq!(released, vec![b'1', 0xa3, 0xac]);
+        assert!(held.is_empty());
+        assert!(release_all(&mut held).is_empty());
     }
 
     #[::core::prelude::v1::test]

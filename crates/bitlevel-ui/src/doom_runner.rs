@@ -49,7 +49,8 @@ pub struct DoomStatus {
     pub running: bool,
     pub error: Option<String>,
     pub cycles_since_frame: u64,
-    /// CPU readback while stopped (`None` while running or before `Start`).
+    /// CPU readback, refreshed with every status update (running or stopped); `None` before a
+    /// CPU is started.
     pub paused_view: Option<PausedView>,
 }
 
@@ -93,6 +94,33 @@ impl PausedView {
             regs: all.then_some(regs),
         }
     }
+}
+
+/// Every read is `addi x0, x0, 0`: a working CPU walks its PC forward on it.
+struct NopBus;
+
+impl MemoryBus for NopBus {
+    fn read32(&mut self, _addr: u32) -> u32 {
+        0x0000_0013
+    }
+    fn write32(&mut self, _addr: u32, _data: u32, _mask: u8) {}
+}
+
+/// Plain-language reason `sim` can't run a program, if its `imem_addr` never moves after reset
+/// (e.g. the starter module, which has no CPU logic yet). Leaves the CPU freshly reset.
+pub fn fetch_problem(sim: &mut TurboSim) -> Option<String> {
+    sim.reset_cpu();
+    let first = sim.get("imem_addr");
+    let moved = (0..16).any(|_| {
+        sim.run_cpu(&mut NopBus, 1);
+        sim.get("imem_addr") != first
+    });
+    sim.reset_cpu();
+    (!moved).then(|| {
+        "Your rv32_core never changes imem_addr, so it can't fetch a program yet. Write the CPU \
+         in the module (the spec is linked at the top of the file)."
+            .into()
+    })
 }
 
 pub struct DoomRunner {
@@ -221,19 +249,29 @@ impl Worker {
 
     fn handle(&mut self, cmd: DoomCommand) {
         match cmd {
-            DoomCommand::Start(netlist) => match TurboSim::compile_cpu(&netlist) {
-                Ok(sim) => {
-                    self.sim = Some(sim);
-                    self.error = None;
-                    self.reboot();
+            DoomCommand::Start(netlist) => {
+                let started = TurboSim::compile_cpu(&netlist)
+                    .map_err(|diags| {
+                        let msgs: Vec<_> = diags.iter().map(|d| d.message.as_str()).collect();
+                        msgs.join("\n")
+                    })
+                    .and_then(|mut sim| match fetch_problem(&mut sim) {
+                        Some(why) => Err(why),
+                        None => Ok(sim),
+                    });
+                match started {
+                    Ok(sim) => {
+                        self.sim = Some(sim);
+                        self.error = None;
+                        self.reboot();
+                    }
+                    Err(why) => {
+                        self.sim = None;
+                        self.running = false;
+                        self.error = Some(why);
+                    }
                 }
-                Err(diags) => {
-                    self.sim = None;
-                    self.running = false;
-                    let msgs: Vec<_> = diags.iter().map(|d| d.message.as_str()).collect();
-                    self.error = Some(msgs.join("\n"));
-                }
-            },
+            }
             DoomCommand::Run => {
                 if self.sim.is_none() {
                     self.error
@@ -272,6 +310,7 @@ impl Worker {
         self.last_frame = (0, 0);
         self.mhz = 0.0;
         self.fps = 0.0;
+        self.rate_mark = (Instant::now(), 0, 0);
         self.published_frames = None;
     }
 
@@ -291,8 +330,8 @@ impl Worker {
         let (t0, c0, f0) = self.rate_mark;
         let secs = t0.elapsed().as_secs_f64();
         if t0.elapsed() >= RATE_WINDOW {
-            self.mhz = (cycles - c0) as f64 / secs / 1e6;
-            self.fps = (frames - f0) as f64 / secs;
+            self.mhz = cycles.saturating_sub(c0) as f64 / secs / 1e6;
+            self.fps = frames.saturating_sub(f0) as f64 / secs;
             self.rate_mark = (Instant::now(), cycles, frames);
         }
     }
@@ -307,10 +346,7 @@ impl Worker {
         while !console.is_char_boundary(cut) {
             cut += 1;
         }
-        let paused_view = match (&self.sim, self.running) {
-            (Some(sim), false) => Some(PausedView::read(sim)),
-            _ => None,
-        };
+        let paused_view = self.sim.as_ref().map(PausedView::read);
         let Ok(mut s) = self.shared.lock() else {
             return;
         };
@@ -368,6 +404,39 @@ mod tests {
         }
     }
 
+    const LOOPING_CPU: &str = "module rv32_core(input clk, input rst, input [31:0] imem_data,
+           input [31:0] dmem_rdata, output [31:0] imem_addr, output [31:0] dmem_addr,
+           output [31:0] dmem_wdata, output [3:0] dmem_wmask, output dmem_we);
+           reg [31:0] pc;
+           always @(posedge clk) pc <= rst ? 32'd0 : (pc ^ 32'd4);
+           assign imem_addr = pc; assign dmem_addr = 32'd0; assign dmem_wdata = 32'd0;
+           assign dmem_wmask = 4'd0; assign dmem_we = 1'b0;
+         endmodule";
+
+    #[test]
+    fn starter_cpu_is_rejected_in_plain_words() {
+        let starter = bitlevel_curriculum::fast_track::doom_preset()
+            .starters
+            .starter_verilog
+            .unwrap();
+        let mut sim = TurboSim::compile_cpu(&synth("rv32_core", &starter)).unwrap();
+        assert!(fetch_problem(&mut sim).is_some_and(|w| w.contains("never changes imem_addr")));
+        let mut sim = TurboSim::compile_cpu(&synth("rv32_core", LOOPING_CPU)).unwrap();
+        assert_eq!(fetch_problem(&mut sim), None);
+        let mut sim = TurboSim::compile_cpu(&reference_cpu()).unwrap();
+        assert_eq!(fetch_problem(&mut sim), None);
+
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::Start(synth("rv32_core", &starter)));
+        runner.send(DoomCommand::Run);
+        let s = wait(&runner, Duration::from_secs(10), |s| s.error.is_some());
+        assert!(
+            s.error
+                .is_some_and(|e| e.contains("never changes imem_addr"))
+        );
+        assert!(!s.running);
+    }
+
     #[test]
     fn doom_runner_boots_reference_cpu() {
         let runner = DoomRunner::new();
@@ -394,16 +463,8 @@ mod tests {
 
     #[test]
     fn doom_runner_flags_stuck_cpu() {
-        // Fetches address 0 forever and never stores: no frame ever arrives.
-        let stuck = synth(
-            "rv32_core",
-            "module rv32_core(input clk, input rst, input [31:0] imem_data, input [31:0] dmem_rdata,
-               output [31:0] imem_addr, output [31:0] dmem_addr, output [31:0] dmem_wdata,
-               output [3:0] dmem_wmask, output dmem_we);
-               assign imem_addr = 32'd0; assign dmem_addr = 32'd0; assign dmem_wdata = 32'd0;
-               assign dmem_wmask = 4'd0; assign dmem_we = 1'b0;
-             endmodule",
-        );
+        // Loops between addresses 0 and 4 forever and never stores: no frame ever arrives.
+        let stuck = synth("rv32_core", LOOPING_CPU);
         let runner = DoomRunner::with_stall_threshold(1_000_000);
         runner.send(DoomCommand::Start(stuck));
         runner.send(DoomCommand::Run);
@@ -419,6 +480,24 @@ mod tests {
         );
         let paused = wait(&runner, Duration::from_secs(10), |s| !s.running);
         assert!(!paused.running);
+    }
+
+    #[test]
+    fn loading_a_wad_while_running_keeps_the_runner_alive() {
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::Start(reference_cpu()));
+        runner.send(DoomCommand::LoadWad(b"IWAD".to_vec())); // no halt: Doom finds a (tiny) WAD
+        runner.send(DoomCommand::Run);
+        let s = wait(&runner, Duration::from_secs(30), |s| s.mhz > 0.0);
+        assert!(s.mhz > 0.0, "{s:#?}");
+        let mut wad = b"IWAD".to_vec();
+        wad.extend_from_slice(&[0; 8]);
+        runner.send(DoomCommand::LoadWad(wad)); // reboots: cycles and frames restart at 0
+        std::thread::sleep(Duration::from_millis(700)); // past the next 0.5 s rate window
+        runner.send(DoomCommand::Pause);
+        let s = wait(&runner, Duration::from_secs(10), |s| !s.running);
+        assert!(!s.running, "runner stopped answering: {s:#?}");
+        assert!(s.mhz < 1000.0, "mhz {}", s.mhz);
     }
 
     #[test]

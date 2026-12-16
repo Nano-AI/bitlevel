@@ -1200,6 +1200,9 @@ impl GameController {
 
     /// Return the active level's combinational / short sequential test vectors (if any).
     pub fn active_truth_table_vectors(&self) -> &[bitlevel_core::TestVector] {
+        if self.is_doom_sandbox() {
+            return &[]; // no level here; the CPU is checked by the RV32IM kit instead
+        }
         let Some(spec) = self.active_level() else {
             return &[];
         };
@@ -1609,6 +1612,14 @@ impl GameController {
     ///   can write Verilog immediately and watch it render as live hardware.
     /// - Firmware: opens in Tier 4+ (or any firmware-mode mission / sandbox).
     pub fn allowed_bench_modes(&self) -> Vec<(BenchMode, Option<&'static str>)> {
+        if self.is_doom_sandbox() {
+            const WHY: Option<&str> = Some("Run Doom is Verilog only");
+            return vec![
+                (BenchMode::Build, WHY),
+                (BenchMode::VerilogHw, None),
+                (BenchMode::Firmware, WHY),
+            ];
+        }
         if self.screen == AppScreen::Sandbox
             || self.save_bundle.progress.play_mode == PlayMode::Sandbox
         {
@@ -1969,9 +1980,7 @@ impl GameController {
             },
         );
         self.diagnostics = synth.diagnostics;
-        self.synth_layout = None;
         self.sim_engine = None;
-        self.pin_to_net.clear();
         match synth.netlist {
             Some(nl) => {
                 self.synth_error = None;
@@ -1979,13 +1988,46 @@ impl GameController {
                     .metrics
                     .unwrap_or_else(|| CellMetrics::estimate_from_netlist(&nl));
                 self.netlist_hash = synth.hash.or_else(|| Some(nl.structural_hash()));
+                // The CPU drawn on the board (~10 ms for the reference core, once per compile).
+                let lib = self.build_component_library();
+                match netlist_to_schematic_with_spans(
+                    &nl,
+                    &synth.cell_spans,
+                    &lib,
+                    self.synth_layout.as_ref(),
+                    &LayoutOptions::default(),
+                ) {
+                    Ok(layout) => {
+                        self.pin_to_net = layout.pin_to_net.clone();
+                        self.synth_layout = Some(layout);
+                    }
+                    Err(_) => {
+                        self.pin_to_net.clear();
+                        self.synth_layout = None;
+                    }
+                }
                 self.netlist = Some(nl);
             }
+            // The last good CPU stays drawn under the hazard banner.
             None => {
                 self.synth_error = Some(synth_hazard(&self.diagnostics));
                 self.netlist = None;
                 self.netlist_hash = None;
             }
+        }
+    }
+
+    /// Run Doom: the CPU in the Verilog buffer, synthesized now, whatever tab or layout is
+    /// showing. `Err` is the synthesis error to show the player.
+    pub fn doom_cpu(&mut self) -> Result<(Netlist, Option<NetlistHash>), String> {
+        self.verilog_dirty_at = None;
+        self.compile_doom_cpu("");
+        match &self.netlist {
+            Some(nl) => Ok((nl.clone(), self.netlist_hash)),
+            None => Err(self
+                .synth_error
+                .clone()
+                .unwrap_or_else(|| "Your CPU doesn't build yet.".into())),
         }
     }
 
@@ -3756,11 +3798,25 @@ endmodule
         ctrl.select_sandbox(4);
         assert!(ctrl.is_doom_sandbox());
         assert!(ctrl.netlist.is_some(), "starter: {:?}", ctrl.synth_error);
+        // The starter module is not a CPU yet: the kit check says so once, in plain words.
+        let (starter, _) = ctrl.doom_cpu().expect("starter builds");
+        let err = crate::doom_panel::run_kit(&starter).err().expect("starter rejected");
+        assert!(err.contains("never changes imem_addr"), "{err}");
+
+        // `--sandbox 4 --solved`: the reference CPU reaches the board and passes the kit.
         ctrl.load_reference_solution();
         assert!(ctrl.verilog_source.contains("module rv32_core"));
         assert!(ctrl.synth_error.is_none(), "{:?}", ctrl.synth_error);
-        let nl = ctrl.netlist.clone().expect("reference CPU netlist");
-        assert!(bitlevel_sim::TurboSim::compile_cpu(&nl).is_ok());
+        assert!(ctrl.synth_layout.is_some(), "the CPU is drawn on the board");
+        assert_eq!(ctrl.bench_mode, BenchMode::VerilogHw);
+        ctrl.set_bench_mode(BenchMode::Build); // locked here: stays Verilog
+        assert_eq!(ctrl.bench_mode, BenchMode::VerilogHw);
+        ctrl.active_tab = EditorTab::Schematic; // e.g. after ⌘B; the Doom CPU still comes from Verilog
+        ctrl.sync_and_simulate();
+        let (nl, _) = ctrl.doom_cpu().expect("reference CPU netlist");
+        let (_, alu) = bitlevel_sim::rv32_kit::test_kit()[0];
+        let check = bitlevel_sim::check_cpu(&nl, alu, 2_000_000).unwrap();
+        assert!(check.passed, "{:?}", check.divergence);
         let _ = fs::remove_dir_all(&dir);
     }
 
