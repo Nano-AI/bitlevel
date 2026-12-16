@@ -1336,4 +1336,45 @@ endmodule
         let dff_span = res.cell_spans[&dff_cell.id];
         assert!((21..=26).contains(&dff_span.line), "dff_span={dff_span:?}");
     }
+
+    fn regfile_sim() -> bitlevel_sim::SimEngine {
+        let src = "module rf(input clk, input we, input [4:0] rd, input [31:0] wd, input [4:0] rs1, input [4:0] rs2, output [31:0] r1, output [31:0] r2);
+            reg [31:0] x [0:31];
+            always @(posedge clk) begin if (we && rd != 0) x[rd] <= wd; end
+            assign r1 = x[rs1];
+            assign r2 = x[rs2];
+        endmodule";
+        let opts = SynthOptions { lower_arithmetic_to_gates: false, run_linter: true };
+        let res = synthesize_verilog_with_options("rf", src, opts);
+        assert!(res.diagnostics.iter().all(|d| !d.is_error()), "{:?}", res.diagnostics);
+        bitlevel_sim::SimEngine::new(res.netlist.unwrap())
+    }
+
+    #[test]
+    fn register_file_reads_and_writes() {
+        let mut sim = regfile_sim();
+        let step = |sim: &mut bitlevel_sim::SimEngine, we, rd, wd, rs1, rs2| {
+            let mut m = BTreeMap::new();
+            for (k, w, v) in [("we", 1, we), ("rd", 5, rd), ("wd", 32, wd), ("rs1", 5, rs1), ("rs2", 5, rs2)] {
+                m.insert(k.to_string(), LogicVec::from_u64(v, w));
+            }
+            sim.step(&m);
+        };
+        step(&mut sim, 1, 3, 5, 3, 0);
+        step(&mut sim, 1, 0, 7, 3, 0);
+        step(&mut sim, 1, 9, 11, 3, 9);
+        step(&mut sim, 0, 0, 0, 3, 0);
+        assert_eq!(sim.get_output("r1").unwrap().to_u64(), Some(5));
+        assert_eq!(sim.get_output("r2").unwrap().to_u64(), Some(0));
+        step(&mut sim, 0, 0, 0, 9, 3);
+        assert_eq!(sim.get_output("r1").unwrap().to_u64(), Some(11));
+        assert_eq!(sim.get_output("r2").unwrap().to_u64(), Some(5));
+    }
+
+    #[test]
+    fn array_comb_write_is_rejected() {
+        let src = "module a(input [1:0] i, input [7:0] d, output [7:0] q); reg [7:0] m [0:3]; always @(*) m[i] = d; assign q = m[i]; endmodule";
+        let res = synthesize_verilog("a", src);
+        assert!(res.diagnostics.iter().any(|d| d.code == "HDL-E230"));
+    }
 }

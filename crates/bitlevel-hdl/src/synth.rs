@@ -174,6 +174,9 @@ struct SynthContext<'a> {
     signals: BTreeMap<String, NetId>,
     /// Tracks signals whose bits are driven individually (e.g. `assign y[0] = ...; assign y[1] = ...;`).
     partial_drivers: BTreeMap<String, Vec<Option<NetId>>>,
+    /// Unpacked arrays (`reg [W-1:0] name [0:N-1]`): name -> word count. Word `k` is the signal
+    /// `name[k]` (registered like any other reg), so env hold/merge logic covers arrays for free.
+    arrays: BTreeMap<String, usize>,
     /// Cache for deduplicated constant nets keyed by `(width, bin_string)`.
     const_cache: HashMap<(usize, String), NetId>,
     /// Deterministic cell / temp net counters.
@@ -200,6 +203,7 @@ impl<'a> SynthContext<'a> {
             netlist: Netlist::new(module.name.clone()),
             signals: BTreeMap::new(),
             partial_drivers: BTreeMap::new(),
+            arrays: BTreeMap::new(),
             const_cache: HashMap::new(),
             next_tmp: 0,
             next_cell: 0,
@@ -502,6 +506,34 @@ impl<'a> SynthContext<'a> {
         // 2. Register internal nets / regs / logic
         for item in &self.module.items {
             if let ModuleItem::Net(n) = item {
+                if let Some(ar) = &n.array_range {
+                    if self.signals.contains_key(&n.name) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                SourceKind::Verilog,
+                                "HDL-E231",
+                                format!("Array `{}` cannot be a port", n.name),
+                            )
+                            .with_span(n.span),
+                        );
+                        continue;
+                    }
+                    let width = n
+                        .range
+                        .as_ref()
+                        .and_then(|r| eval_range(r, &self.params))
+                        .map(|(_, _, w)| w)
+                        .unwrap_or(1);
+                    if let Some((_, _, words)) = eval_range(ar, &self.params) {
+                        for k in 0..words {
+                            let word = format!("{}[{k}]", n.name);
+                            let id = self.netlist.add_net(word.clone(), width);
+                            self.signals.insert(word, id);
+                        }
+                        self.arrays.insert(n.name.clone(), words);
+                    }
+                    continue;
+                }
                 if self.signals.contains_key(&n.name) || n.net_kind == NetKind::Integer {
                     continue;
                 }
@@ -652,6 +684,12 @@ impl<'a> SynthContext<'a> {
     }
 
     fn bind_lvalue(&mut self, lv: &LValue, src: NetId) {
+        if let LValue::BitSelect { name, span, .. } = lv
+            && self.arrays.contains_key(name)
+        {
+            self.array_write_error(*span);
+            return;
+        }
         match lv {
             LValue::Ident(name, span) => {
                 if let Some(&dst) = self.signals.get(name) {
@@ -1061,6 +1099,56 @@ impl<'a> SynthContext<'a> {
     // Behavioral `always` block synthesis
     // -------------------------------------------------------------------------
 
+    fn array_write_error(&mut self, span: Span) {
+        self.diagnostics.push(
+            Diagnostic::error(
+                SourceKind::Verilog,
+                "HDL-E230",
+                "Arrays can only be written in a clocked always block",
+            )
+            .with_span(span),
+        );
+    }
+
+    /// Read `name[idx]`: constant index picks the word, dynamic index builds a binary mux tree.
+    // ponytail: index bits above log2(N) are ignored (no out-of-range zeroing).
+    fn synth_array_read(
+        &mut self,
+        name: &str,
+        index: &Expr,
+        env: &BTreeMap<String, NetId>,
+        int_vars: &HashMap<String, i64>,
+        merged_params: &HashMap<String, i64>,
+    ) -> Option<NetId> {
+        let words = *self.arrays.get(name)?;
+        let nets: Vec<NetId> = (0..words)
+            .map(|k| env.get(&format!("{name}[{k}]")).copied())
+            .collect::<Option<_>>()?;
+        if let Some(idx) = eval_const_i64(index, merged_params) {
+            return Some(match nets.get(idx.max(0) as usize) {
+                Some(&n) if idx >= 0 => n,
+                _ => {
+                    let w = self.net_width(nets[0]);
+                    self.add_const(LogicVec::zeros(w))
+                }
+            });
+        }
+        let idx_net = self.synth_expr_with_ints(index, None, env, int_vars)?;
+        let bits = self.split_all_bits(idx_net);
+        let zero = self.add_const(LogicVec::zeros(self.net_width(nets[0])));
+        let mut layer = nets;
+        let mut b = 0;
+        while layer.len() > 1 {
+            let sel = bits.get(b).copied().unwrap_or_else(|| self.add_const(LogicVec::zeros(1)));
+            layer = layer
+                .chunks(2)
+                .map(|p| self.add_mux2(sel, p[0], *p.get(1).unwrap_or(&zero)))
+                .collect();
+            b += 1;
+        }
+        Some(layer[0])
+    }
+
     fn synth_always_block(&mut self, ab: &AlwaysBlock) {
         let is_sequential = match &ab.kind {
             AlwaysKind::Ff(_) => true,
@@ -1078,6 +1166,10 @@ impl<'a> SynthContext<'a> {
     fn synth_combinational_always(&mut self, ab: &AlwaysBlock) {
         let mut written = Vec::new();
         collect_stmt_targets(&ab.body, &mut written);
+        if written.iter().any(|n| self.arrays.contains_key(n)) {
+            self.array_write_error(ab.span);
+            return;
+        }
 
         let base_env = self.signals.clone();
         let mut env = base_env.clone();
@@ -1130,6 +1222,13 @@ impl<'a> SynthContext<'a> {
 
         let mut written = Vec::new();
         collect_stmt_targets(&ab.body, &mut written);
+        let written: Vec<String> = written
+            .into_iter()
+            .flat_map(|n| match self.arrays.get(&n) {
+                Some(&words) => (0..words).map(|k| format!("{n}[{k}]")).collect(),
+                None => vec![n],
+            })
+            .collect();
 
         let mut async_rst_net: Option<NetId> = None;
         let mut reset_values: BTreeMap<String, LogicVec> = BTreeMap::new();
@@ -1593,6 +1692,36 @@ impl<'a> SynthContext<'a> {
                     env.insert(name.clone(), fit);
                 }
             }
+            LValue::BitSelect { name, index, .. } if self.arrays.contains_key(name) => {
+                let words = self.arrays[name];
+                let idx_const = eval_const_i64(index, &merged_params);
+                let idx_net = if idx_const.is_some() {
+                    None
+                } else {
+                    self.synth_expr_with_ints(index, None, &*env, int_vars)
+                };
+                for k in 0..words {
+                    let key = format!("{name}[{k}]");
+                    let Some(&cur) = env.get(&key) else { continue };
+                    let w = self.net_width(cur);
+                    let fit = self.resize_net(val, w);
+                    let new = match (idx_const, idx_net) {
+                        (Some(i), _) => {
+                            if i != k as i64 {
+                                continue;
+                            }
+                            fit
+                        }
+                        (None, Some(n)) => {
+                            let kc = self.add_const(LogicVec::from_u64(k as u64, self.net_width(n)));
+                            let hit = self.synth_eq(n, kc);
+                            self.add_mux2(hit, cur, fit)
+                        }
+                        (None, None) => return,
+                    };
+                    env.insert(key, new);
+                }
+            }
             LValue::BitSelect { name, index, .. } => {
                 if let (Some(cur), Some(idx)) =
                     (env.get(name).copied(), eval_const_i64(index, &merged_params))
@@ -2027,6 +2156,11 @@ impl<'a> SynthContext<'a> {
                 Some(self.add_concat(&repeated))
             }
             ExprKind::BitSelect { target, index } => {
+                if let ExprKind::Ident(n) = &target.kind
+                    && self.arrays.contains_key(n)
+                {
+                    return self.synth_array_read(n, index, env, int_vars, &merged_params);
+                }
                 let bus = self.synth_expr_with_ints(target, None, env, int_vars)?;
                 if let Some(idx) = eval_const_i64(index, &merged_params)
                     && idx >= 0

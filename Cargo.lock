@@ -622,6 +622,7 @@ name = "bitlevel-hdl"
 version = "0.1.0"
 dependencies = [
  "bitlevel-core",
+ "bitlevel-sim",
  "serde",
  "thiserror 2.0.21",
 ]
