@@ -85,6 +85,8 @@ enum DragMode {
         node: NodeId,
         start_world: Vec2,
         start_size: Vec2,
+        /// The undo step is taken on the first move, so a click on the grip adds none.
+        moved: bool,
     },
     Wiring {
         from: PinId,
@@ -114,7 +116,7 @@ struct WireTransition {
 pub(crate) struct SchematicUiState {
     drag_mode: DragMode,
     mouse_screen: Option<Point<Pixels>>,
-    canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) dock_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) canvas_focus: FocusHandle,
     hovered_pin: Option<PinId>,
@@ -600,6 +602,14 @@ fn panel_text(ctrl: &crate::controller::GameController, node: &SchematicNode) ->
             (title, body)
         }
         _ => (node.label.clone(), String::new()),
+    }
+}
+
+/// The key a 1-bit input is bound to, as its key cap shows it.
+pub(crate) fn bound_key_cap(kind: &SchematicNodeKind) -> Option<&str> {
+    match kind {
+        SchematicNodeKind::InputPort { key: Some(k), .. } => Some(k.as_str()),
+        _ => None,
     }
 }
 
@@ -1788,6 +1798,19 @@ fn paint_node(
                 SchematicNodeKind::InputPort { .. } | SchematicNodeKind::InOutPort { .. } => {
                     let x = tl.x.as_f32() - PORT_LABEL_GAP * z;
                     paint_port_name(window, cx, node, x, mid_y, label_px, label_col, z, 1.0);
+                    // A key-bound input wears its key cap just below the switch (spec 8e).
+                    if let Some(key) = bound_key_cap(&node.kind) {
+                        let lit = node.live_is_high;
+                        gate_shapes::paint_key_cap(
+                            window,
+                            cx,
+                            point(px(tl.x.as_f32() + w * 0.5), px(tl.y.as_f32() + h + 14.0 * z)),
+                            key,
+                            z,
+                            node.alpha,
+                            lit,
+                        );
+                    }
                 }
                 SchematicNodeKind::OutputPort { .. } | SchematicNodeKind::Probe { .. } => {
                     let x = tl.x.as_f32() + w + PORT_LABEL_GAP * z;
@@ -2780,6 +2803,8 @@ pub fn render(
     let focus_left = canvas_focus.clone();
     let focus_mid = canvas_focus.clone();
     let focus_right = canvas_focus.clone();
+    let focus_keys = canvas_focus.clone();
+    let focus_keys_up = canvas_focus.clone();
 
     let interactive_canvas = div()
         .id("schematic-canvas-surface")
@@ -2873,12 +2898,12 @@ pub fn render(
                 if let Some(node_id) = hit_test_node(app.controller.board_graph(), world_pt) {
                     let node = app.controller.board_graph().node(node_id).cloned();
                     if let Some(n) = node.as_ref().filter(|n| editable && in_resize_corner(n, world_pt, vp.zoom)) {
-                        app.controller.begin_drag_snapshot();
                         ui_down.update(cx, |s, _| {
                             s.drag_mode = DragMode::Resizing {
                                 node: node_id,
                                 start_world: world_pt,
                                 start_size: n.size,
+                                moved: false,
                             };
                         });
                         cx.notify();
@@ -3188,8 +3213,20 @@ pub fn render(
                     node,
                     start_world,
                     start_size,
+                    moved,
                 } => {
                     if ev.pressed_button == Some(MouseButton::Left) {
+                        if !moved {
+                            app.controller.begin_drag_snapshot();
+                            ui_move.update(cx, |s, _| {
+                                s.drag_mode = DragMode::Resizing {
+                                    node,
+                                    start_world,
+                                    start_size,
+                                    moved: true,
+                                };
+                            });
+                        }
                         app.controller.resize_node_live(
                             node,
                             Vec2::new(
@@ -3340,7 +3377,11 @@ pub fn render(
             cx.notify();
         }))
         // Keyboard shortcuts on focused canvas (`Delete`, `Backspace`, `Esc`, `Space` pan)
-        .on_key_down(cx.listener(move |app, ev: &KeyDownEvent, _window, cx| {
+        .on_key_down(cx.listener(move |app, ev: &KeyDownEvent, window, cx| {
+            // Only keys typed while the board itself has focus are board shortcuts.
+            if !focus_keys.is_focused(window) {
+                return;
+            }
             let mods = ev.keystroke.modifiers;
             // Key-bound inputs and a selected Keyboard node get the key before any shortcut.
             if !mods.platform && !mods.control && app.controller.key_event(&ev.keystroke.key, true) {
@@ -3418,7 +3459,10 @@ pub fn render(
                 _ => {}
             }
         }))
-        .on_key_up(cx.listener(move |app, ev: &KeyUpEvent, _window, cx| {
+        .on_key_up(cx.listener(move |app, ev: &KeyUpEvent, window, cx| {
+            if !focus_keys_up.is_focused(window) {
+                return;
+            }
             if app.controller.key_event(&ev.keystroke.key, false) {
                 cx.notify();
             }
@@ -3764,6 +3808,15 @@ mod tests {
         let boxed = nodes_in_world_rect(&graph, Vec2::new(90.0, 90.0), Vec2::new(340.0, 220.0));
         assert!(boxed.contains(&n0));
         assert!(boxed.contains(&n1));
+    }
+
+    #[::core::prelude::v1::test]
+    fn key_bound_inputs_show_their_key_cap() {
+        let bound = SchematicNodeKind::InputPort { name: "go".into(), width: 1, key: Some("space".into()) };
+        let free = SchematicNodeKind::InputPort { name: "go".into(), width: 1, key: None };
+        assert_eq!(bound_key_cap(&bound), Some("space"));
+        assert_eq!(bound_key_cap(&free), None);
+        assert_eq!(bound_key_cap(&SchematicNodeKind::Primitive(CellKind::Not)), None);
     }
 
     #[::core::prelude::v1::test]

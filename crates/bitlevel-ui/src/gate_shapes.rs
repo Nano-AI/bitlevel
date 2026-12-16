@@ -1373,6 +1373,36 @@ pub fn paint_bus_value_pill(
     );
 }
 
+/// A flat key cap centred on `center` showing `key` (green text when `lit`, e.g. held down).
+pub fn paint_key_cap(
+    window: &mut Window,
+    cx: &mut App,
+    center: Point<Pixels>,
+    key: &str,
+    zoom: f32,
+    alpha: f32,
+    lit: bool,
+) {
+    let cap_w = (16.0 + 8.0 * key.chars().count() as f32).max(24.0) * zoom;
+    let cap_h = 22.0 * zoom;
+    let cap = Bounds::new(
+        point(px(center.x.as_f32() - cap_w * 0.5), px(center.y.as_f32() - cap_h * 0.5)),
+        size(px(cap_w), px(cap_h)),
+    );
+    paint_flat_rect(window, cap, 4.0 * zoom, scaled_rgba(theme::STEEL_800, alpha));
+    paint_silk_text(
+        window,
+        cx,
+        key.to_string(),
+        center,
+        12.0,
+        zoom,
+        theme::mono_font(FontWeight::BOLD),
+        scaled_rgba(if lit { theme::SIG_ONE } else { theme::INK_2 }, alpha),
+        None,
+    );
+}
+
 /// Height of a panel node's title strip (world units).
 pub const PANEL_TITLE_H: f32 = 28.0;
 
@@ -1466,31 +1496,12 @@ fn paint_panel_node(
         }
         SchematicNodeKind::Device(bitlevel_core::DeviceKind::Keyboard { .. }) => {
             // Key cap: the held key, or a dim placeholder.
+            let center = point(
+                px(below.origin.x.as_f32() + below.size.width.as_f32() * 0.5),
+                px(below.origin.y.as_f32() + below.size.height.as_f32() * 0.5),
+            );
             let held = !body.is_empty();
-            let cap_w = (if held { 24.0 + 8.0 * body.len() as f32 } else { 40.0 }) * zoom;
-            let cap_h = 28.0 * zoom;
-            let cap = Bounds::new(
-                point(
-                    px(below.origin.x.as_f32() + (below.size.width.as_f32() - cap_w) * 0.5),
-                    px(below.origin.y.as_f32() + (below.size.height.as_f32() - cap_h) * 0.5),
-                ),
-                size(px(cap_w), px(cap_h)),
-            );
-            paint_flat_rect(window, cap, 4.0 * zoom, scaled_rgba(theme::STEEL_800, a));
-            paint_silk_text(
-                window,
-                cx,
-                if held { body.to_string() } else { "–".to_string() },
-                point(
-                    px(cap.origin.x.as_f32() + cap_w * 0.5),
-                    px(cap.origin.y.as_f32() + cap_h * 0.5),
-                ),
-                13.0,
-                zoom,
-                theme::mono_font(FontWeight::BOLD),
-                scaled_rgba(if held { theme::SIG_ONE } else { theme::INK_3 }, a),
-                None,
-            );
+            paint_key_cap(window, cx, center, if held { body } else { "–" }, zoom, a, held);
         }
         SchematicNodeKind::Device(bitlevel_core::DeviceKind::Screen { .. }) => {
             // 320x200 picture area, letterboxed in the body.

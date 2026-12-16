@@ -5,7 +5,9 @@
 //! - the **Note** being edited in place (double-click a note);
 //! - the **Editor** node's live Verilog editor.
 //!
-//! Keys typed into any of them stop here, so board shortcuts (Delete, Space, ?) never fire.
+//! Typed keys must keep propagating (on macOS a key that stops propagating never reaches the
+//! text input), so board and app shortcuts instead ignore keys while the board doesn't have
+//! focus: the focus handles of these fields are published in `BitLevelApp::board_text_focus`.
 
 use crate::app::{BitLevelApp, file_label};
 use crate::controller::EditorTab;
@@ -134,7 +136,6 @@ pub(crate) fn render(
                 .overflow_hidden()
                 .occlude()
                 .when(focused, |d| d.shadow(theme::focus_ring_shadows()))
-                .on_key_down(|_, _, cx| cx.stop_propagation())
                 .child(body)
                 .into_any_element(),
         );
@@ -165,8 +166,8 @@ pub(crate) fn render(
                         .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                             if ev.keystroke.key == "escape" {
                                 window.focus(&canvas_focus, cx);
+                                cx.stop_propagation();
                             }
-                            cx.stop_propagation();
                         })
                         .child(Textarea::new(&state).appearance(false).bordered(false).h_full())
                         .into_any_element(),
@@ -177,7 +178,34 @@ pub(crate) fn render(
     }
 
     out.extend(render_card(app, ui, window, cx));
+
+    // Text fields on the board: app and board shortcuts stay quiet while one has focus.
+    let overlays = &ui.read(cx).overlays;
+    let mut focus: Vec<FocusHandle> = overlays
+        .note_edit
+        .iter()
+        .map(|(_, st)| st.read(cx).focus_handle(cx))
+        .collect();
+    if let Some(card) = &overlays.card {
+        focus.extend(card.base.iter().chain(&card.size_reg).map(|st| st.read(cx).focus_handle(cx)));
+        focus.push(card.bind_focus.clone());
+    }
+    app.board_text_focus = focus;
     out
+}
+
+/// Room kept for the card's height when clamping it inside the board.
+const CARD_H_ESTIMATE: f32 = 180.0;
+
+/// Card position for a node at `(x, y)` with width `w` on a `(bw, bh)` board: right of the node,
+/// or left of it when that would run off the board; always inside the board.
+fn card_origin((x, y, w): (f32, f32, f32), (bw, bh): (f32, f32)) -> (f32, f32) {
+    let right = x + w + CARD_GAP;
+    let cx = if right + CARD_W <= bw { right } else { x - CARD_GAP - CARD_W };
+    (
+        cx.clamp(0.0, (bw - CARD_W).max(0.0)),
+        y.clamp(0.0, (bh - CARD_H_ESTIMATE).max(0.0)),
+    )
 }
 
 /// Screen rect `(x, y, w, h)` of a node, relative to the board's top-left corner.
@@ -212,7 +240,7 @@ fn start_note_edit(
         _ => {}
     })
     .detach();
-    app.controller.begin_drag_snapshot(); // one undo step for the whole edit
+    app.controller.end_setting_edit(); // this edit gets its own undo step, on the first change
     state.update(cx, |s, cx| s.focus(window, cx));
     ui.update(cx, |s, _| s.overlays.note_edit = Some((id, state)));
 }
@@ -230,6 +258,7 @@ fn render_card(
     };
     let node = app.controller.board_graph().node(id)?.clone();
     if ui.read(cx).overlays.card.as_ref().is_none_or(|c| c.node != id) {
+        app.controller.end_setting_edit();
         let card = build_card(&node, window, cx);
         ui.update(cx, |s, _| s.overlays.card = Some(card));
     }
@@ -240,12 +269,14 @@ fn render_card(
 
     let vp = app.controller.viewport;
     let (x, y, w, _) = node_rect(vp, &node);
+    let board = ui.read(cx).canvas_bounds.get().size;
+    let (card_x, card_y) = card_origin((x, y, w), (board.width.as_f32(), board.height.as_f32()));
     let canvas_focus = ui.read(cx).canvas_focus.clone();
     let mut card = div()
         .id("properties-card")
         .absolute()
-        .left(px(x + w + CARD_GAP))
-        .top(px(y))
+        .left(px(card_x))
+        .top(px(card_y))
         .w(px(CARD_W))
         .v_flex()
         .gap_2()
@@ -259,9 +290,9 @@ fn render_card(
             if ev.keystroke.key == "escape" {
                 app.controller.clear_selection();
                 window.focus(&canvas_focus, cx);
+                cx.stop_propagation();
                 cx.notify();
             }
-            cx.stop_propagation();
         }));
 
     let title = match &node.kind {
@@ -282,6 +313,13 @@ fn render_card(
         }
         SchematicNodeKind::Device(DeviceKind::Ram { .. }) => {
             card = card.child(file_row(app, id, "card-load-program", "Load program…", "Load program", cx));
+        }
+        SchematicNodeKind::Device(DeviceKind::Keyboard { .. }) => {
+            card = card.child(
+                div()
+                    .text_color(rgb(theme::INK_3))
+                    .child("Select it alone and type. Delete still removes it."),
+            );
         }
         SchematicNodeKind::InputPort { key, .. } => {
             let board = ui.read(cx).canvas_focus.clone();
@@ -508,6 +546,17 @@ fn set_device_file(app: &mut BitLevelApp, id: NodeId, path: &Path, cx: &mut Cont
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn card_stays_inside_the_board() {
+        // Room on the right: beside the node.
+        assert_eq!(card_origin((100.0, 50.0, 80.0), (1000.0, 700.0)), (190.0, 50.0));
+        // Node at the right edge: card flips to its left.
+        assert_eq!(card_origin((900.0, 50.0, 80.0), (1000.0, 700.0)), (900.0 - CARD_GAP - CARD_W, 50.0));
+        // Off the top / bottom: clamped.
+        assert_eq!(card_origin((100.0, -40.0, 80.0), (1000.0, 700.0)).1, 0.0);
+        assert_eq!(card_origin((100.0, 690.0, 80.0), (1000.0, 700.0)).1, 700.0 - CARD_H_ESTIMATE);
+    }
 
     #[::core::prelude::v1::test]
     fn addresses_parse_as_hex_and_must_be_word_aligned() {

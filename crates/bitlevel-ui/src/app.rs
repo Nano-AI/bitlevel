@@ -242,6 +242,9 @@ pub struct BitLevelApp {
     pub focus_handle: FocusHandle,
     /// The Doom machine (Run Doom sandbox only); dropping it stops its CPU thread.
     pub doom: Option<crate::doom_panel::DoomPanel>,
+    /// Focus handles of text fields drawn on the board (properties card, Note being edited),
+    /// refreshed every frame by `board_overlays::render`.
+    pub board_text_focus: Vec<FocusHandle>,
 }
 
 impl BitLevelApp {
@@ -350,6 +353,7 @@ impl BitLevelApp {
             center_view_mode: CenterViewMode::Schematic,
             focus_handle,
             doom: None,
+            board_text_focus: Vec::new(),
         };
 
         // Apply optional CLI launch flags (--sandbox, --level, --view)
@@ -403,6 +407,12 @@ impl BitLevelApp {
         ]
         .iter()
         .any(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// A code editor or a text field on the board has focus: typing must not trigger shortcuts.
+    pub fn is_text_entry_focused(&self, window: &Window, cx: &App) -> bool {
+        self.is_code_editor_focused(window, cx)
+            || self.board_text_focus.iter().any(|f| f.is_focused(window))
     }
 
     /// Return the embedded [`EditorState`] entity corresponding to `tab`.
@@ -934,7 +944,7 @@ impl BitLevelApp {
     /// Escape closes the topmost overlay (payoff, brief, pop-out, floating code) before anything
     /// underneath sees the key, then hands keyboard focus back to the board.
     fn capture_escape(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if ev.keystroke.key != "escape" || self.is_code_editor_focused(window, cx) {
+        if ev.keystroke.key != "escape" || self.is_text_entry_focused(window, cx) {
             return;
         }
         let closed = if payoff::handle_escape(self, cx) {
@@ -960,8 +970,8 @@ impl BitLevelApp {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Never intercept typing while an embedded code editor holds focus.
-        if self.is_code_editor_focused(window, cx) {
+        // Never intercept typing while a code editor or a board text field holds focus.
+        if self.is_text_entry_focused(window, cx) {
             return;
         }
 

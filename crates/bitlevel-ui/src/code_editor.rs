@@ -205,14 +205,9 @@ pub fn render_stage(
     window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
-    // An Editor node on the board is the code editor: no separate panel then (spec 8d).
-    let editor_on_board = app
-        .controller
-        .board_graph()
-        .nodes
-        .iter()
-        .any(|n| matches!(n.kind, bitlevel_core::SchematicNodeKind::Editor { .. }));
-    if editor_on_board {
+    // An Editor node on the board is the Verilog editor: no separate Verilog panel then (spec 8d).
+    // Assembly / Tiny-C / PIO buffers keep their panel.
+    if app.controller.editor_node_hosts_code() {
         return board(app, window, cx);
     }
     match app.code_layout {

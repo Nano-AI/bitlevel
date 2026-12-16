@@ -24,14 +24,13 @@ pub fn doom_key_for(key: &str) -> Option<u8> {
 }
 
 /// ASCII code a Keyboard node carries for a gpui key name (modifiers ignored, letters
-/// lowercase). Escape stays with the board (it clears the selection); arrows and modifiers
-/// have no ASCII code.
+/// lowercase). Escape and Backspace/Delete stay with the board (clear / delete the
+/// selection); arrows and modifiers have no ASCII code.
 pub fn ascii_for_key(key: &str) -> Option<u8> {
     Some(match key {
         "enter" => 13,
         "space" => b' ',
         "tab" => b'\t',
-        "backspace" => 8,
         k if k.len() == 1 && k.as_bytes()[0].is_ascii_graphic() => k.as_bytes()[0].to_ascii_lowercase(),
         _ => return None,
     })
@@ -51,6 +50,8 @@ mod tests {
         assert_eq!(ascii_for_key(";"), Some(b';'));
         assert_eq!(ascii_for_key("shift"), None);
         assert_eq!(ascii_for_key("escape"), None);
+        assert_eq!(ascii_for_key("backspace"), None);
+        assert_eq!(ascii_for_key("delete"), None);
         assert_eq!(ascii_for_key("left"), None);
     }
 

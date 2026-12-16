@@ -234,6 +234,8 @@ pub struct GameController {
     pub terminal_text: BTreeMap<NodeId, String>,
     /// Key a selected Keyboard node is holding down (released on key up or blur).
     held_key: Option<String>,
+    /// Setting being edited (node, field): its keystrokes share one undo step.
+    setting_edit: Option<(NodeId, &'static str)>,
     /// Files loaded into Cartridge / RAM nodes, by [`Self::device_file_key`]. Remembered on
     /// this machine only; never saved in projects or share codes.
     pub device_files: BTreeMap<String, PathBuf>,
@@ -336,6 +338,7 @@ impl GameController {
             highlighted_synth_nodes: Vec::new(),
             terminal_text: BTreeMap::new(),
             held_key: None,
+            setting_edit: None,
             device_files: BTreeMap::new(),
             project_title: None,
             project_baseline: String::new(),
@@ -805,6 +808,7 @@ impl GameController {
     // -----------------------------------------------------------------------
 
     fn push_undo(&mut self) {
+        self.setting_edit = None;
         self.undo_stack.push(self.schematic.clone());
         if self.undo_stack.len() > 64 {
             self.undo_stack.remove(0);
@@ -1545,6 +1549,9 @@ impl GameController {
 
     /// The node whose properties card is open: the one clicked node, when it has settings.
     pub fn properties_card(&self) -> Option<NodeId> {
+        if !self.board_is_editable() {
+            return None; // synthesized hardware: its nodes aren't the player's to configure
+        }
         let id = self.selected_node.filter(|_| self.selected.len() == 1)?;
         let settings = match &self.board_graph().node(id)?.kind {
             // A Keyboard / Terminal wired to gates has no address to set.
@@ -1556,42 +1563,77 @@ impl GameController {
 
     /// Change a device node's base address.
     pub fn set_device_base(&mut self, id: NodeId, base: u32) {
-        if let Some(SchematicNodeKind::Device(d)) = self.node_kind_mut(id) {
-            d.set_base(base);
-        }
+        self.edit_setting(id, "base", |k| match k {
+            SchematicNodeKind::Device(d) if d.base().is_some_and(|b| b != base) => {
+                d.set_base(base);
+                true
+            }
+            _ => false,
+        });
     }
 
     /// Change a Cartridge node's size-register address.
     pub fn set_cartridge_size_reg(&mut self, id: NodeId, addr: u32) {
-        if let Some(SchematicNodeKind::Device(DeviceKind::Cartridge { size_reg, .. })) =
-            self.node_kind_mut(id)
-        {
-            *size_reg = addr;
-        }
+        self.edit_setting(id, "size_reg", |k| match k {
+            SchematicNodeKind::Device(DeviceKind::Cartridge { size_reg, .. }) if *size_reg != addr => {
+                *size_reg = addr;
+                true
+            }
+            _ => false,
+        });
     }
 
     /// Bind (or with `None` unbind) a key to a 1-bit input node.
     pub fn set_input_key(&mut self, id: NodeId, binding: Option<String>) {
-        if let Some(SchematicNodeKind::InputPort { key, .. }) = self.node_kind_mut(id) {
-            *key = binding;
-        }
+        self.end_setting_edit(); // each binding is its own undo step
+        self.edit_setting(id, "key", |k| match k {
+            SchematicNodeKind::InputPort { key, .. } if *key != binding => {
+                *key = binding;
+                true
+            }
+            _ => false,
+        });
     }
 
     /// Replace a Note's text.
     pub fn set_note_text(&mut self, id: NodeId, new_text: String) {
-        if let Some(SchematicNodeKind::Note { text }) = self.node_kind_mut(id)
-            && *text != new_text
-        {
-            *text = new_text;
-        }
+        self.edit_setting(id, "text", |k| match k {
+            SchematicNodeKind::Note { text } if *text != new_text => {
+                *text = new_text;
+                true
+            }
+            _ => false,
+        });
     }
 
-    fn node_kind_mut(&mut self, id: NodeId) -> Option<&mut SchematicNodeKind> {
-        self.schematic
-            .nodes
-            .iter_mut()
-            .find(|n| n.id == id)
-            .map(|n| &mut n.kind)
+    /// Start a new undo step for the next setting change (a new card or note edit session).
+    pub fn end_setting_edit(&mut self) {
+        self.setting_edit = None;
+    }
+
+    /// Apply `change` to the node's kind when it changes something. The first change to a
+    /// (node, field) pushes one undo step; following keystrokes on the same field share it.
+    fn edit_setting(
+        &mut self,
+        id: NodeId,
+        field: &'static str,
+        change: impl FnOnce(&mut SchematicNodeKind) -> bool,
+    ) {
+        let Some(index) = self.schematic.nodes.iter().position(|n| n.id == id) else {
+            return;
+        };
+        let before = self.schematic.clone();
+        if !change(&mut self.schematic.nodes[index].kind) {
+            return;
+        }
+        if self.setting_edit != Some((id, field)) {
+            self.undo_stack.push(before);
+            if self.undo_stack.len() > 64 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+            self.setting_edit = Some((id, field));
+        }
     }
 
     /// Resize a Note or Editor node live during a corner drag (snapped, never below its minimum;
@@ -1604,6 +1646,17 @@ impl GameController {
             let snapped = size.snap(16.0);
             n.size = Vec2::new(snapped.x.max(min.x), snapped.y.max(min.y));
         }
+    }
+
+    /// An Editor node on the board hosts the Verilog buffer, so the Verilog code panel is not
+    /// shown (spec 8d). Assembly / Tiny-C / PIO buffers keep their panel.
+    pub fn editor_node_hosts_code(&self) -> bool {
+        matches!(self.active_tab, EditorTab::Schematic | EditorTab::Verilog)
+            && self
+                .board_graph()
+                .nodes
+                .iter()
+                .any(|n| matches!(n.kind, SchematicNodeKind::Editor { .. }))
     }
 
     /// Whether a device node's `bus` pin is wired (so it is mapped on a CPU's memory bus).
@@ -1645,23 +1698,30 @@ impl GameController {
     }
 
     /// After each clock: every Terminal whose `we` is 1 prints the byte on its `data` pins.
-    fn sample_terminals(&mut self, terminals: &[NodeId]) {
-        for &id in terminals {
-            let pin = |index| PinId { node: id, index };
-            let we = self.live_pin_value(pin(1)).and_then(|v| v.to_u64());
-            let data = self.live_pin_value(pin(0)).and_then(|v| v.to_u64());
+    /// `terminals` is `(node, data pin, we pin)` from [`Self::terminal_pins`].
+    fn sample_terminals(&mut self, terminals: &[(NodeId, PinId, PinId)]) {
+        for &(id, data, we) in terminals {
+            let we = self.live_pin_value(we).and_then(|v| v.to_u64());
+            let data = self.live_pin_value(data).and_then(|v| v.to_u64());
             if let (Some(1), Some(byte)) = (we, data) {
                 terminal_put(self.terminal_text.entry(id).or_default(), byte as u8);
             }
         }
     }
 
-    fn terminal_nodes(&self) -> Vec<NodeId> {
-        self.schematic
+    /// Terminal nodes on the board with their `data` and `we` pins (looked up by name).
+    fn terminal_pins(&self) -> Vec<(NodeId, PinId, PinId)> {
+        self.board_graph()
             .nodes
             .iter()
             .filter(|n| matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Terminal { .. })))
-            .map(|n| n.id)
+            .filter_map(|n| {
+                let pin = |name: &str| {
+                    let index = n.pins.iter().position(|p| p.name == name)?;
+                    Some(PinId { node: n.id, index: index as u16 })
+                };
+                Some((n.id, pin("data")?, pin("we")?))
+            })
             .collect()
     }
 
@@ -1751,23 +1811,22 @@ impl GameController {
             self.release_keyboard();
             return true;
         }
-        let keyboards: Vec<NodeId> = self
-            .selected
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.schematic.node(*id).is_some_and(|n| {
-                    matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Keyboard { .. }))
-                })
-            })
-            .collect();
-        if keyboards.is_empty() {
+        // Only a Keyboard selected on its own types: with a group selected, keys stay shortcuts.
+        let keyboard = match (self.selected.len(), self.selected.first()) {
+            (1, Some(&id)) => id,
+            _ => return false,
+        };
+        let is_keyboard = self.board_graph().node(keyboard).is_some_and(|n| {
+            matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Keyboard { .. }))
+        });
+        if !is_keyboard {
             return false;
         }
         self.held_key = Some(key.to_string());
-        for id in keyboards {
-            self.set_input_value(&bitlevel_core::keyboard_port_name(id), LogicVec::from_u64(ascii as u64, 8));
-        }
+        self.set_input_value(
+            &bitlevel_core::keyboard_port_name(keyboard),
+            LogicVec::from_u64(ascii as u64, 8),
+        );
         true
     }
 
@@ -1777,7 +1836,7 @@ impl GameController {
             return;
         }
         let ports: Vec<String> = self
-            .schematic
+            .board_graph()
             .nodes
             .iter()
             .filter(|n| matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Keyboard { .. })))
@@ -2395,7 +2454,7 @@ impl GameController {
                     engine.tick();
                     self.waveform = engine.trace().clone();
                 }
-                let terminals = self.terminal_nodes();
+                let terminals = self.terminal_pins();
                 self.sample_terminals(&terminals);
             }
             EditorTab::Bl16Asm | EditorTab::TinyC | EditorTab::TinyCIr => {
@@ -2424,7 +2483,7 @@ impl GameController {
         self.scrub_cycle = None;
         match self.active_tab {
             EditorTab::Schematic | EditorTab::Verilog => {
-                let terminals = self.terminal_nodes();
+                let terminals = self.terminal_pins();
                 if let Some(engine) = &mut self.sim_engine {
                     engine.set_inputs(&self.input_port_states);
                 }
@@ -4399,6 +4458,96 @@ endmodule
             c.schematic.node(cart).unwrap().kind,
             device(DeviceKind::Cartridge { base: 0x4000_0000, size_reg: 0x4100_0000 })
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyboard_in_a_group_leaves_keys_to_the_board() {
+        let (mut c, dir) = temp_controller("kbd_group");
+        c.select_sandbox(0);
+        let kbd = c.place_component_at(device(DeviceKind::Keyboard { base: 0 }), Vec2::new(2000.0, 2000.0));
+        let gate = c.place_component_at(SchematicNodeKind::Primitive(CellKind::Nand), Vec2::new(2300.0, 2000.0));
+        c.box_select(Vec2::new(1990.0, 1990.0), Vec2::new(2400.0, 2100.0), false);
+        assert_eq!(c.selected.len(), 2);
+        assert!(!c.key_event("a", true), "a group selection doesn't type");
+        assert!(!c.key_event("backspace", true), "Delete belongs to the board");
+        c.delete_selected();
+        assert!(c.schematic.node(kbd).is_none() && c.schematic.node(gate).is_none());
+        // Alone, a Keyboard still leaves Backspace to the board.
+        let kbd = c.place_component_at(device(DeviceKind::Keyboard { base: 0 }), Vec2::new(2000.0, 2000.0));
+        c.click_node(kbd, false);
+        assert!(!c.key_event("backspace", true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_properties_card_on_synthesized_hardware() {
+        let (mut c, dir) = temp_controller("card_vhw");
+        c.select_verilog_studio();
+        assert_eq!(c.bench_mode, BenchMode::VerilogHw);
+        let input = c
+            .board_graph()
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, SchematicNodeKind::InputPort { width: 1, .. }))
+            .map(|n| n.id)
+            .expect("the studio starter has a 1-bit input");
+        c.click_node(input, false);
+        assert_eq!(c.properties_card(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_edits_are_undoable_one_step_per_field() {
+        let (mut c, dir) = temp_controller("settings_undo");
+        c.select_sandbox(0);
+        let scr = c.place_component_at(device(DeviceKind::Screen { base: 0x2000_0000 }), Vec2::new(0.0, 0.0));
+        let base_of = |c: &GameController| match &c.schematic.node(scr).unwrap().kind {
+            SchematicNodeKind::Device(d) => d.base(),
+            _ => None,
+        };
+        let steps = c.undo_stack.len();
+        // Typing an address: every parsable keystroke applies, all in one undo step.
+        c.set_device_base(scr, 0x4);
+        c.set_device_base(scr, 0x40);
+        c.set_device_base(scr, 0x4000_0000);
+        assert_eq!(c.undo_stack.len(), steps + 1);
+        c.set_device_base(scr, 0x4000_0000);
+        assert_eq!(c.undo_stack.len(), steps + 1, "no step when nothing changes");
+        c.undo();
+        assert_eq!(base_of(&c), Some(0x2000_0000));
+
+        let sw = c.place_component_at(
+            SchematicNodeKind::InputPort { name: "s".into(), width: 1, key: None },
+            Vec2::new(0.0, 300.0),
+        );
+        let steps = c.undo_stack.len();
+        c.set_input_key(sw, Some("space".into()));
+        c.set_input_key(sw, Some("x".into()));
+        assert_eq!(c.undo_stack.len(), steps + 2, "each binding is its own step");
+        c.undo();
+        assert!(matches!(&c.schematic.node(sw).unwrap().kind, SchematicNodeKind::InputPort { key: Some(k), .. } if k == "space"));
+
+        let note = c.place_component_at(note_kind(), Vec2::new(300.0, 300.0));
+        let steps = c.undo_stack.len();
+        c.end_setting_edit();
+        c.set_note_text(note, String::new());
+        assert_eq!(c.undo_stack.len(), steps, "opening a note without typing adds no step");
+        c.set_note_text(note, "h".into());
+        c.set_note_text(note, "hi".into());
+        assert_eq!(c.undo_stack.len(), steps + 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_node_replaces_only_the_verilog_panel() {
+        let (mut c, dir) = temp_controller("editor_panel");
+        c.select_sandbox(0);
+        assert!(!c.editor_node_hosts_code());
+        c.place_component_at(SchematicNodeKind::Editor { language: EditorLanguage::Verilog }, Vec2::new(0.0, 0.0));
+        assert!(c.editor_node_hosts_code());
+        c.active_tab = EditorTab::Bl16Asm;
+        assert!(!c.editor_node_hosts_code(), "assembly keeps its panel");
         let _ = fs::remove_dir_all(&dir);
     }
 
