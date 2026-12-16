@@ -9,7 +9,11 @@
 //! naming), with two deliberate differences: every `tick` is a rising edge (only the top-level
 //! `clk` port or an undriven net may clock a Dff/SRAM), and anything the 2-state model can't
 //! express (shared/tri-state nets, loops, wide nets, embedded cores) is rejected at compile time.
+//!
+//! CPU mode ([`TurboSim::compile_cpu`]) wires the player's bus ports to a [`MemoryBus`]: the two
+//! reads are levelized like cells, so one settle per cycle fetches, decodes and loads.
 
+use crate::doom_machine::MemoryBus;
 use bitlevel_core::{
     Cell, CellKind, Diagnostic, LogicBit, LogicVec, NetId, Netlist, PortDir, SourceKind,
 };
@@ -244,6 +248,36 @@ enum Op {
         out: u32,
         om: u64,
     },
+    /// CPU mode: `out ← read32(addr & !3)`. Leaves `out` alone when no bus is attached.
+    BusRead {
+        addr: u32,
+        out: u32,
+    },
+}
+
+/// Exact CPU bus contract: (name, direction, width).
+const BUS_PORTS: [(&str, PortDir, usize); 9] = [
+    ("clk", PortDir::Input, 1),
+    ("rst", PortDir::Input, 1),
+    ("imem_data", PortDir::Input, 32),
+    ("dmem_rdata", PortDir::Input, 32),
+    ("imem_addr", PortDir::Output, 32),
+    ("dmem_addr", PortDir::Output, 32),
+    ("dmem_wdata", PortDir::Output, 32),
+    ("dmem_wmask", PortDir::Output, 4),
+    ("dmem_we", PortDir::Output, 1),
+];
+
+/// Slots of the bus ports the run loop touches.
+#[derive(Debug, Clone, Copy)]
+struct BusSlots {
+    imem_data: u32,
+    dmem_rdata: u32,
+    imem_addr: u32,
+    dmem_addr: u32,
+    dmem_wdata: u32,
+    dmem_wmask: u32,
+    dmem_we: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +314,10 @@ pub struct TurboSim {
     /// Port and net names -> slot (ports win over nets of the same name).
     names: HashMap<String, u32>,
     cycle: u64,
+    /// Power-on slot values (constants, Dff reset values, pulls), restored by `reset_cpu`.
+    init: Vec<u64>,
+    /// Set by `compile_cpu`.
+    bus: Option<BusSlots>,
 }
 
 fn reset_asserted(s: &[u64], rst: u32, rst_n: u32) -> bool {
@@ -293,6 +331,69 @@ fn err(code: &str, msg: String) -> Diagnostic {
 impl TurboSim {
     /// Compile `netlist`, or explain (codes `TURBO-E1`..`TURBO-E5`) why turbo can't run it.
     pub fn compile(netlist: &Netlist) -> Result<TurboSim, Vec<Diagnostic>> {
+        Self::build(netlist, None)
+    }
+
+    /// Compile a CPU with the exact bus ports (`clk rst imem_data dmem_rdata` in, `imem_addr
+    /// dmem_addr dmem_wdata dmem_wmask dmem_we` out). Every missing, misdirected or wrong-width
+    /// port is listed in one `TURBO-E10`; otherwise as [`compile`](Self::compile).
+    pub fn compile_cpu(netlist: &Netlist) -> Result<TurboSim, Vec<Diagnostic>> {
+        let mut slots = [0u32; 9];
+        let mut problems = Vec::new();
+        let dir_name = |d: PortDir| format!("{d:?}").to_lowercase();
+        for (i, &(name, dir, width)) in BUS_PORTS.iter().enumerate() {
+            let port = netlist.ports.iter().find(|p| p.name == name);
+            match (port, netlist.port_nets.get(name)) {
+                (Some(p), Some(&id)) if p.dir == dir && p.width == width => {
+                    slots[i] = id.0 + FIRST_NET;
+                }
+                (Some(p), Some(_)) => problems.push(format!(
+                    "`{name}` is a {}-bit {}, expected a {width}-bit {}",
+                    p.width,
+                    dir_name(p.dir),
+                    dir_name(dir)
+                )),
+                _ => problems.push(format!("missing {width}-bit {} `{name}`", dir_name(dir))),
+            }
+        }
+        if !problems.is_empty() {
+            return Err(vec![
+                err(
+                    "TURBO-E10",
+                    format!("CPU bus ports don't match: {}", problems.join("; ")),
+                )
+                .with_hint(
+                    "A CPU needs inputs clk, rst, imem_data[31:0], dmem_rdata[31:0] and outputs \
+                     imem_addr[31:0], dmem_addr[31:0], dmem_wdata[31:0], dmem_wmask[3:0], dmem_we.",
+                ),
+            ]);
+        }
+        let [
+            _,
+            _,
+            imem_data,
+            dmem_rdata,
+            imem_addr,
+            dmem_addr,
+            dmem_wdata,
+            dmem_wmask,
+            dmem_we,
+        ] = slots;
+        Self::build(
+            netlist,
+            Some(BusSlots {
+                imem_data,
+                dmem_rdata,
+                imem_addr,
+                dmem_addr,
+                dmem_wdata,
+                dmem_wmask,
+                dmem_we,
+            }),
+        )
+    }
+
+    fn build(netlist: &Netlist, bus: Option<BusSlots>) -> Result<TurboSim, Vec<Diagnostic>> {
         let nets = &netlist.nets;
         let mut errs = Vec::new();
 
@@ -380,9 +481,17 @@ impl TurboSim {
         for cell in &netlist.cells {
             b.cell(cell);
         }
+        if let Some(p) = bus {
+            // Virtual cells: each read runs after its address's producers, before its users.
+            for (addr, out) in [(p.imem_addr, p.imem_data), (p.dmem_addr, p.dmem_rdata)] {
+                b.push(Op::BusRead { addr, out }, &[addr], &[out]);
+            }
+        }
         let ops = b.levelize()?;
         let mut sim = TurboSim {
             dff_next: vec![0; b.dffs.len()],
+            init: b.slots.clone(),
+            bus,
             slots: b.slots,
             ops,
             dffs: b.dffs,
@@ -434,8 +543,57 @@ impl TurboSim {
         self.cycle
     }
 
-    /// Settle combinational logic: one pass over the levelized ops.
+    /// Settle combinational logic: one pass over the levelized ops. In CPU mode the bus inputs
+    /// keep their last values (no bus is attached).
     pub fn eval(&mut self) {
+        self.settle::<dyn MemoryBus>(None);
+    }
+
+    /// Clock the CPU for up to `cycles` cycles against `bus`; returns the cycles run, stopping
+    /// early once `bus.halted()`. Each cycle settles once (fetch and load included), stores if
+    /// `dmem_we`, commits the edge, then `bus.tick()`. Combinational nets read through
+    /// [`get`](Self::get) afterwards are from before the last edge. Returns 0 unless the sim
+    /// came from [`compile_cpu`](Self::compile_cpu).
+    pub fn run_cpu<B: MemoryBus>(&mut self, bus: &mut B, cycles: u64) -> u64 {
+        let Some(p) = self.bus else {
+            return 0;
+        };
+        for n in 0..cycles {
+            if bus.halted().is_some() {
+                return n;
+            }
+            self.settle(Some(&mut *bus));
+            let s = &self.slots;
+            if s[p.dmem_we as usize] & 1 == 1 {
+                bus.write32(
+                    s[p.dmem_addr as usize] as u32 & !3,
+                    s[p.dmem_wdata as usize] as u32,
+                    s[p.dmem_wmask as usize] as u8,
+                );
+            }
+            self.commit();
+            bus.tick();
+        }
+        cycles
+    }
+
+    /// Back to power-on state (Dff reset values, SRAM zeroed), then 2 cycles with `rst = 1`.
+    /// No bus is attached during reset: fetches and loads read 0 and stores are dropped.
+    pub fn reset_cpu(&mut self) {
+        self.slots.copy_from_slice(&self.init);
+        for m in &mut self.mems {
+            m.fill(0);
+        }
+        self.set_input("rst", 1);
+        for _ in 0..2 {
+            self.tick();
+        }
+        self.set_input("rst", 0);
+        self.eval();
+        self.cycle = 0;
+    }
+
+    fn settle<B: MemoryBus + ?Sized>(&mut self, mut bus: Option<&mut B>) {
         let s = &mut self.slots;
         macro_rules! v {
             ($i:expr) => {
@@ -563,6 +721,11 @@ impl TurboSim {
                     }
                 }
                 Op::Qn { q, out, om } => v!(out) = !v!(q) & om,
+                Op::BusRead { addr, out } => {
+                    if let Some(bus) = bus.as_deref_mut() {
+                        v!(out) = u64::from(bus.read32(v!(addr) as u32 & !3));
+                    }
+                }
             }
         }
     }
@@ -571,6 +734,11 @@ impl TurboSim {
     /// outputs change immediately; logic fed by them updates on the next [`eval`](Self::eval).
     pub fn tick(&mut self) {
         self.eval();
+        self.commit();
+    }
+
+    /// The clock edge on already-settled values.
+    fn commit(&mut self) {
         let s = &self.slots;
         for w in &self.sram_writes {
             if s[w.we as usize] & 1 == 1 {
@@ -1093,10 +1261,82 @@ impl<'a> Builder<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::SimEngine;
+    use crate::{DoomMachine, MemoryBus, SimEngine};
     use bitlevel_core::{CellKind, LogicVec, NetId, PortDef, PortDir};
+
+    fn synth(src: &str) -> Netlist {
+        let opts = bitlevel_hdl::SynthOptions {
+            lower_arithmetic_to_gates: false,
+            run_linter: false,
+        };
+        let res = bitlevel_hdl::synthesize_verilog_with_options("", src, opts);
+        res.netlist
+            .unwrap_or_else(|| panic!("synthesis failed: {:?}", res.diagnostics))
+    }
+
+    /// A "CPU" that stores each instruction word to the console until it fetches a 0, then
+    /// stores 0 to the halt port. The store data comes straight from `imem_data`, so it only
+    /// works if the fetch is scheduled before the store logic in the same cycle.
+    pub(crate) fn tiny_cpu() -> Netlist {
+        synth(
+            r#"
+            module tiny(input clk, input rst, input [31:0] imem_data, input [31:0] dmem_rdata,
+                        output [31:0] imem_addr, output [31:0] dmem_addr,
+                        output [31:0] dmem_wdata, output [3:0] dmem_wmask, output dmem_we);
+                reg [31:0] pc;
+                always @(posedge clk) begin
+                    if (rst) pc <= 32'd0;
+                    else pc <= pc + 32'd4;
+                end
+                assign imem_addr = pc;
+                assign dmem_we = 1'b1;
+                assign dmem_addr = (imem_data == 32'd0) ? 32'h30000014 : 32'h30000000;
+                assign dmem_wdata = imem_data;
+                assign dmem_wmask = 4'hF;
+            endmodule
+            "#,
+        )
+    }
+
+    #[test]
+    fn bus_ports_are_checked() {
+        let nl = synth(
+            r#"
+            module bad(input clk, input rst, input [31:0] imem_data, input [31:0] dmem_rdata,
+                       output [7:0] imem_addr, output [31:0] dmem_addr,
+                       output [31:0] dmem_wdata, output dmem_we);
+                assign imem_addr = 8'd0;
+                assign dmem_addr = dmem_rdata;
+                assign dmem_wdata = imem_data;
+                assign dmem_we = rst;
+            endmodule
+            "#,
+        );
+        let errs = TurboSim::compile_cpu(&nl).expect_err("bad ports must be rejected");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].code, "TURBO-E10");
+        assert!(
+            errs[0].message.contains("dmem_wmask"),
+            "{}",
+            errs[0].message
+        );
+        assert!(errs[0].message.contains("imem_addr"), "{}", errs[0].message);
+    }
+
+    #[test]
+    fn turbo_cpu_drives_the_bus() {
+        let mut sim = TurboSim::compile_cpu(&tiny_cpu()).unwrap_or_else(|d| panic!("{d:?}"));
+        sim.reset_cpu();
+        let mut m = DoomMachine::new(&[b'H', 0, 0, 0, b'i', 0, 0, 0, 0, 0, 0, 0]);
+        let ran = sim.run_cpu(&mut m, 100);
+        assert_eq!(m.console(), "Hi");
+        assert_eq!(m.halted(), Some(0));
+        assert_eq!(ran, 3, "stops on the cycle that halts");
+        assert_eq!(m.cycles(), 3, "one bus tick per cycle");
+        assert_eq!(m.unmapped_writes(), 0, "no stores leak out of reset");
+    }
 
     fn cell(
         nl: &mut Netlist,

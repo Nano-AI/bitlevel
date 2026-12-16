@@ -8,3 +8,6 @@ license.workspace = true
 bitlevel-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+bitlevel-hdl.workspace = true

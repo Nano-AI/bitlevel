@@ -4,6 +4,7 @@
 pub mod cpu;
 pub mod doom_machine;
 pub mod engine;
+pub mod lockstep;
 pub mod pio;
 pub mod rv32;
 pub mod rv32_kit;
@@ -21,6 +22,7 @@ pub use doom_machine::{
     DoomMachine, MemoryBus, CONSOLE_ADDR, FB_BASE, FB_PIXELS, FRAME_FLIP_ADDR, HALT_ADDR,
     KEYBOARD_ADDR, NOMINAL_HZ, RAM_BYTES, ROM_BASE, TIMER_MS_ADDR, WAD_SIZE_ADDR,
 };
+pub use lockstep::{check_cpu, CpuCheck, Divergence, StoreEvent};
 pub use engine::{ContentionEvent, SimConfig, SimEngine, SimSnapshot, MAX_SETTLE_ITERS};
 pub use pio::{
     decode_bitpio_word, BitPioBlock, BitPioBlockSnapshot, BitPioMachine, PinMapping, PioPinBus,
