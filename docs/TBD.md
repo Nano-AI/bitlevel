@@ -27,6 +27,22 @@ Nothing here is being worked on. Branch: `feat/doom` (not merged, not pushed).
     and its code (e.g. `A · 0x61`, and the Doom key code when wired to the machine).
 13. Keyboard node shows both a bus pin and a gate-level `key[8]` pin — confusing which to use.
 
+14. **Synthesized CPU circuit drawing is messy** (screenshot of DIVU/DIV/EQ/MUX chips):
+    - each chip shows its name twice (`DIVU` and `DIVU32`) and the two overlap;
+    - pin labels collide with the title (`y[32]` over `DIVU`, `b[32]` over `DIVU32`);
+    - wires run straight through/under chips and through each other in dense vertical columns;
+    - `[32b]` width labels sit on top of wires and each other.
+
+## Feature ideas (logged)
+
+- **Copy-pasteable functions**: select a group of parts/wires and copy-paste it as a unit, so
+  logic is easy to duplicate and tweak.
+- **Reusable references (live instances)**: turn a group into a named "function" (a component);
+  place many instances of it; editing the definition updates every instance. Building block:
+  the existing `CustomComponent` / `CellKind::CustomInst` used by the Reference ICs — this would
+  add user-defined components, an "edit definition" view, and propagation to all instances.
+  (Turbo currently rejects `CustomInst`; it would need flattening there.)
+
 ## Not done (stopped by the user)
 
 - Task 13: README "it runs Doom" section + screenshot.
