@@ -165,6 +165,10 @@ pub fn canonical_pin_name(kind: &CellKind, raw_pin: &str, is_output: bool) -> St
         | CellKind::Add
         | CellKind::Sub
         | CellKind::Mul
+        | CellKind::Div
+        | CellKind::DivU
+        | CellKind::Rem
+        | CellKind::RemU
         | CellKind::Shl
         | CellKind::Shr
         | CellKind::Sar
@@ -1028,6 +1032,10 @@ fn cell_display_label(cell: &Cell) -> String {
         CellKind::Add => format!("ADD{}", cell.width),
         CellKind::Sub => format!("SUB{}", cell.width),
         CellKind::Mul => format!("MUL{}", cell.width),
+        CellKind::Div => format!("DIV{}", cell.width),
+        CellKind::DivU => format!("DIVU{}", cell.width),
+        CellKind::Rem => format!("REM{}", cell.width),
+        CellKind::RemU => format!("REMU{}", cell.width),
         CellKind::Shl => "SHL".into(),
         CellKind::Shr => "SHR".into(),
         CellKind::Sar => "SAR".into(),

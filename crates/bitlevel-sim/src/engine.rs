@@ -1213,6 +1213,43 @@ fn eval_combinational_cell(
             };
             single_out(res)
         }
+        CellKind::Div | CellKind::DivU | CellKind::Rem | CellKind::RemU => {
+            let a = get_a().resize_zero(w);
+            let b = get_b().resize_zero(w);
+            let signed = matches!(cell.kind, CellKind::Div | CellKind::Rem);
+            let is_div = matches!(cell.kind, CellKind::Div | CellKind::DivU);
+            let res = if w > 64 {
+                LogicVec::unknown(w)
+            } else {
+                match (a.to_u64(), b.to_u64()) {
+                    (Some(av), Some(bv)) => {
+                        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                        let r = if signed {
+                            let sx = |v: u64| ((v << (64 - w)) as i64) >> (64 - w);
+                            let (x, y) = (sx(av) as i128, sx(bv) as i128);
+                            // i128 makes MIN / -1 exact; the mask below wraps it back to MIN.
+                            let v = match (y, is_div) {
+                                (0, true) => -1,
+                                (0, false) => x,
+                                (_, true) => x / y,
+                                (_, false) => x % y,
+                            };
+                            v as u64 & mask
+                        } else {
+                            match (bv, is_div) {
+                                (0, true) => mask,
+                                (0, false) => av,
+                                (_, true) => av / bv,
+                                (_, false) => av % bv,
+                            }
+                        };
+                        LogicVec::from_u64(r, w)
+                    }
+                    _ => LogicVec::unknown(w),
+                }
+            };
+            single_out(res)
+        }
         CellKind::Shl => {
             let a = get_a().resize_zero(w);
             let b = get_b();
@@ -1381,4 +1418,36 @@ fn levelize_comb_cells(netlist: &Netlist, comb_cells: &[CellId]) -> (Vec<CellId>
     }
 
     (order, has_loop)
+}
+
+#[cfg(test)]
+mod div_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn run(kind: CellKind, a: LogicVec, b: LogicVec) -> LogicVec {
+        let mut nl = bitlevel_core::Netlist::new("t");
+        let (na, nb, ny) = (nl.add_net("a", 32), nl.add_net("b", 32), nl.add_net("y", 32));
+        let ins = BTreeMap::from([("a".to_string(), na), ("b".to_string(), nb)]);
+        let outs = BTreeMap::from([("y".to_string(), ny)]);
+        nl.add_cell("c", kind, 32, ins, outs);
+        let nets = vec![a, b, LogicVec::unknown(32)];
+        eval_combinational_cell(&nl.cells[0], &nets).remove(0).1
+    }
+
+    #[test]
+    fn div_rem_cells_follow_riscv_semantics() {
+        let u = |v: u64| LogicVec::from_u64(v, 32);
+        let s = |v: i64| LogicVec::from_i64(v, 32);
+        assert_eq!(run(CellKind::DivU, u(7), u(2)).to_u64(), Some(3));
+        assert_eq!(run(CellKind::DivU, u(5), u(0)).to_u64(), Some(0xFFFF_FFFF));
+        assert_eq!(run(CellKind::Div, s(-7), s(2)).to_i64(), Some(-3));
+        assert_eq!(run(CellKind::Div, s(5), s(0)).to_i64(), Some(-1));
+        assert_eq!(run(CellKind::Div, s(i32::MIN as i64), s(-1)).to_i64(), Some(i32::MIN as i64));
+        assert_eq!(run(CellKind::Rem, s(-7), s(2)).to_i64(), Some(-1));
+        assert_eq!(run(CellKind::Rem, s(-7), s(0)).to_i64(), Some(-7));
+        assert_eq!(run(CellKind::RemU, u(5), u(0)).to_u64(), Some(5));
+        assert_eq!(run(CellKind::Rem, s(i32::MIN as i64), s(-1)).to_i64(), Some(0));
+        assert!(run(CellKind::DivU, LogicVec::unknown(32), u(2)).has_unknown());
+    }
 }

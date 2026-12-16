@@ -530,6 +530,16 @@ fn emit_comb_cell(
             let b = get_in_or_nth("b", 1);
             let _ = writeln!(out, "    assign {y} = {a} * {b};");
         }
+        CellKind::DivU | CellKind::RemU | CellKind::Div | CellKind::Rem => {
+            let a = get_in_or_nth("a", 0);
+            let b = get_in_or_nth("b", 1);
+            let op = if matches!(cell.kind, CellKind::DivU | CellKind::Div) { "/" } else { "%" };
+            if matches!(cell.kind, CellKind::Div | CellKind::Rem) {
+                let _ = writeln!(out, "    assign {y} = $signed({a}) {op} $signed({b});");
+            } else {
+                let _ = writeln!(out, "    assign {y} = {a} {op} {b};");
+            }
+        }
         CellKind::Shl => {
             let a = get_in_or_nth("a", 0);
             let b = get_in_or_nth("b", 1);

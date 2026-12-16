@@ -417,6 +417,29 @@ impl<'a> SynthContext<'a> {
         }
     }
 
+    fn sign_extend_net(&mut self, net: NetId, target_width: usize) -> NetId {
+        let w = self.net_width(net);
+        if w >= target_width {
+            return self.resize_net(net, target_width);
+        }
+        let msb = self.add_slice(net, w - 1, w - 1);
+        let mut parts = vec![msb; target_width - w];
+        parts.push(net);
+        self.add_concat(&parts)
+    }
+
+    /// `$signed(..)` calls and identifiers declared `signed`; everything else is unsigned.
+    fn expr_is_signed(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::SystemCall { name, .. } => name.trim_start_matches('$') == "signed",
+            ExprKind::Ident(n) => {
+                self.module.ports.iter().any(|p| &p.name == n && p.signed)
+                    || self.module.items.iter().any(|i| matches!(i, ModuleItem::Net(d) if &d.name == n && d.signed))
+            }
+            _ => false,
+        }
+    }
+
     /// Reduce a multi-bit net to 1-bit boolean truthiness (`|net`).
     fn as_1bit(&mut self, net: NetId) -> NetId {
         if self.net_width(net) == 1 {
@@ -1859,6 +1882,27 @@ impl<'a> SynthContext<'a> {
                         let b_fit = self.resize_net(b, w);
                         Some(self.add_binary(CellKind::Mul, a_fit, b_fit, None))
                     }
+                    BinaryOp::Div | BinaryOp::Mod if !self.options.lower_arithmetic_to_gates => {
+                        let signed = self.expr_is_signed(lhs) && self.expr_is_signed(rhs);
+                        let a = self.synth_expr_with_ints(lhs, None, env, int_vars)?;
+                        let b = self.synth_expr_with_ints(rhs, None, env, int_vars)?;
+                        let w = self
+                            .net_width(a)
+                            .max(self.net_width(b))
+                            .max(width_hint.unwrap_or(1));
+                        let (a, b) = if signed {
+                            (self.sign_extend_net(a, w), self.sign_extend_net(b, w))
+                        } else {
+                            (self.resize_net(a, w), self.resize_net(b, w))
+                        };
+                        let kind = match (op, signed) {
+                            (BinaryOp::Div, false) => CellKind::DivU,
+                            (BinaryOp::Div, true) => CellKind::Div,
+                            (_, false) => CellKind::RemU,
+                            (_, true) => CellKind::Rem,
+                        };
+                        Some(self.add_binary(kind, a, b, None))
+                    }
                     BinaryOp::Div | BinaryOp::Mod => {
                         self.diagnostics.push(
                             Diagnostic::error(
@@ -1867,7 +1911,7 @@ impl<'a> SynthContext<'a> {
                                 "Dynamic `/` and `%` operators are only synthesizable for compile-time constants or powers of two",
                             )
                             .with_span(expr.span)
-                            .with_hint("Use right shift `>>` for power-of-two division or bit masking `&` for modulo."),
+                            .with_hint("Use right shift `>>` for power-of-two division or bit masking `&` for modulo. Division is word-level only: disable gate lowering (`lower_arithmetic_to_gates: false`) to use `/` and `%`."),
                         );
                         None
                     }
@@ -2260,6 +2304,10 @@ fn cell_prefix(kind: &CellKind) -> &'static str {
         CellKind::Add => "add",
         CellKind::Sub => "sub",
         CellKind::Mul => "mul",
+        CellKind::Div => "div",
+        CellKind::DivU => "divu",
+        CellKind::Rem => "rem",
+        CellKind::RemU => "remu",
         CellKind::Shl => "shl",
         CellKind::Shr => "shr",
         CellKind::Sar => "sar",

@@ -167,6 +167,10 @@ pub(crate) fn category_for_kind(kind: &SchematicNodeKind) -> PartCategory {
             | CellKind::Add
             | CellKind::Sub
             | CellKind::Mul
+            | CellKind::Div
+            | CellKind::DivU
+            | CellKind::Rem
+            | CellKind::RemU
             | CellKind::Shl
             | CellKind::Shr
             | CellKind::Sar

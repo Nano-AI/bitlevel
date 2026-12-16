@@ -93,6 +93,11 @@ pub enum CellKind {
     Add,
     Sub,
     Mul,
+    /// Signed divide (RISC-V DIV semantics).
+    Div,
+    DivU,
+    Rem,
+    RemU,
     Shl,
     Shr,
     Sar,

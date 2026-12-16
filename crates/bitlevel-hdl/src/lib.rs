@@ -1219,6 +1219,21 @@ mod tests {
     }
 
     #[test]
+    fn word_level_div_synthesizes() {
+        let src = "module d(input [31:0] a, input [31:0] b, output [31:0] q, output [31:0] r); assign q = a / b; assign r = a % b; endmodule";
+        let opts = SynthOptions { lower_arithmetic_to_gates: false, run_linter: true };
+        let nl = synthesize_verilog_with_options("d", src, opts).netlist.unwrap();
+        assert_eq!(nl.cells.iter().filter(|c| c.kind == CellKind::DivU).count(), 1);
+        assert_eq!(nl.cells.iter().filter(|c| c.kind == CellKind::RemU).count(), 1);
+        let res = synthesize_verilog("d", src);
+        assert!(res.diagnostics.iter().any(|d| d.code == "HDL-E208"));
+        let ssrc = "module d(input signed [31:0] a, input signed [31:0] b, output [31:0] q, output [31:0] r); assign q = a / b; assign r = $signed(a) % $signed(b); endmodule";
+        let nl = synthesize_verilog_with_options("d", ssrc, opts).netlist.unwrap();
+        assert!(nl.cells.iter().any(|c| c.kind == CellKind::Div));
+        assert!(nl.cells.iter().any(|c| c.kind == CellKind::Rem));
+    }
+
+    #[test]
     fn lexer_handles_define_macros_and_reports_malformed_tokens_with_spans() {
         let src = r#"
             `define MASK 4'hA

@@ -82,6 +82,9 @@ impl CellMetrics {
                 }
                 CellKind::Add | CellKind::Sub => (5 * w, 4 * w, 2 * w, 0, 0),
                 CellKind::Mul => (6 * w * w, 5 * w * w, 3 * w, 0, 0),
+                CellKind::Div | CellKind::DivU | CellKind::Rem | CellKind::RemU => {
+                    (8 * w * w, 6 * w * w, 4 * w, 0, 0)
+                }
                 CellKind::Shl | CellKind::Shr | CellKind::Sar => {
                     let stages = (w as f32).log2().ceil().max(1.0) as u32;
                     (3 * w * stages, 2 * w * stages, 2 * stages, 0, 0)

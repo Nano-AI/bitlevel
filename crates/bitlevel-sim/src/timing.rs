@@ -137,6 +137,7 @@ pub fn cell_delay_model(cell: &Cell) -> (u32, u32) {
         }
         CellKind::Add | CellKind::Sub => (120 * w, 2 * w),
         CellKind::Mul => (220 * w, 3 * w),
+        CellKind::Div | CellKind::DivU | CellKind::Rem | CellKind::RemU => (400 * w, 4 * w),
         CellKind::Shl | CellKind::Shr | CellKind::Sar => {
             let stages = (w as f32).log2().ceil().max(1.0) as u32;
             (130 * stages, 2 * stages)
