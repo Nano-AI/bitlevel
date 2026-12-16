@@ -260,6 +260,22 @@ A **Note** node: free text placed anywhere on the grid (any sandbox or level), d
 resizable, edited in place (double-click), Markdown-free plain text, flat style. Saved in projects
 and share codes. Not part of the circuit (ignored by compile/synthesis).
 
+### 8g. Properties and selection (user request 2026-12-15)
+
+"A properties pane that opens when you click on something… they can pop up on the grid… I really
+don't want more UI than needed; things should be very intuitive; node selection too."
+
+- **Properties card**, not a permanent pane: clicking a node that has settings opens a small
+  card anchored beside it on the grid with only that node's settings (device base address,
+  cartridge size register + Load file…, RAM Load program…, key binding for 1-bit inputs, editor
+  language). Nodes with no settings (gates, wires) open no card. The card follows the node when
+  dragging/panning; Esc or a click on empty grid closes it. Flat, small, keyboard-reachable.
+- **Selection**: hover → light outline; click → strong outline (+ card); drag a node → move;
+  drag on empty grid → box select; Shift-click → add/remove; Delete/Backspace → remove
+  selection; double-click → the node's main action (edit Note text, focus Editor, Cartridge
+  Load file…). Esc clears the selection.
+- Any existing always-visible inspector content for these nodes moves into the card.
+
 ### 9. Tier 7 — "The 32-bit Machine" (campaign finale, after 6.10)
 
 Guided like Tier 1: debrief, plain objective, steps, concept card, checks via turbo + test kit.
