@@ -1885,7 +1885,7 @@ pub(crate) fn describe_hover_target(
     let node_id = hovered_node?;
     let node = ctrl.board_graph().node(node_id)?;
     let (kind_tag, title, width_bits, val, action_hint) = match &node.kind {
-        SchematicNodeKind::InputPort { name, width } => (
+        SchematicNodeKind::InputPort { name, width, .. } => (
             "INPUT",
             ctrl.port_display_label(name),
             *width,

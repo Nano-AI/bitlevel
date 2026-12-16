@@ -21,6 +21,7 @@ pub fn starter_schematic_from_ports(name: &str, ports: &[PortDef]) -> SchematicG
                     SchematicNodeKind::InputPort {
                         name: port.name.clone(),
                         width: port.width,
+                        key: None,
                     },
                     Vec2::new(40.0, in_y),
                     Vec2::new(72.0, 32.0),

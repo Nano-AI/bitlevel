@@ -858,9 +858,10 @@ impl GameController {
         };
         let label = next_unique_node_label(&self.schematic, prefix);
         let kind = match kind {
-            SchematicNodeKind::InputPort { width, .. } => SchematicNodeKind::InputPort {
+            SchematicNodeKind::InputPort { width, key, .. } => SchematicNodeKind::InputPort {
                 name: label.clone(),
                 width,
+                key,
             },
             SchematicNodeKind::OutputPort { width, .. } => SchematicNodeKind::OutputPort {
                 name: label.clone(),
@@ -1500,7 +1501,7 @@ impl GameController {
     /// and re-evaluate live signals immediately (works in both Build and Verilog -> Hardware modes).
     pub fn toggle_input_pin(&mut self, node_id: NodeId) {
         let target = self.board_graph().node(node_id).and_then(|n| match &n.kind {
-            SchematicNodeKind::InputPort { name, width }
+            SchematicNodeKind::InputPort { name, width, .. }
             | SchematicNodeKind::InOutPort { name, width, .. } => Some((name.clone(), *width)),
             _ => None,
         });
@@ -1536,6 +1537,38 @@ impl GameController {
             self.sync_and_simulate();
         }
         self.refresh_hardware_displays();
+    }
+
+    /// A key went down/up: every input bound to `key` is driven to 1/0.
+    /// Returns whether any input is bound to it (so the caller can swallow the key).
+    pub fn key_event(&mut self, key: &str, down: bool) -> bool {
+        self.drive_bound_inputs(|k| k.eq_ignore_ascii_case(key), down)
+    }
+
+    /// Board lost focus: release every key-bound input.
+    pub fn release_bound_keys(&mut self) {
+        self.drive_bound_inputs(|_| true, false);
+    }
+
+    fn drive_bound_inputs(&mut self, hit: impl Fn(&str) -> bool, down: bool) -> bool {
+        let targets: Vec<(String, usize)> = self
+            .board_graph()
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                SchematicNodeKind::InputPort { name, width, key: Some(k) } if hit(k) => {
+                    Some((name.clone(), *width))
+                }
+                _ => None,
+            })
+            .collect();
+        for (name, width) in &targets {
+            let v = LogicVec::from_u64(down as u64, *width);
+            if self.input_value(name).as_ref() != Some(&v) {
+                self.set_input_value(name, v);
+            }
+        }
+        !targets.is_empty()
     }
 
     /// Current driven value of input port `name`, if the port exists.
@@ -2697,7 +2730,7 @@ impl GameController {
         let mut next = BTreeMap::new();
         for node in &self.schematic.nodes {
             match &node.kind {
-                SchematicNodeKind::InputPort { name, width }
+                SchematicNodeKind::InputPort { name, width, .. }
                 | SchematicNodeKind::InOutPort { name, width, .. } => {
                     let val = self
                         .input_port_states
@@ -2860,6 +2893,7 @@ fn full_dock_kit() -> Vec<SchematicNodeKind> {
         SchematicNodeKind::InputPort {
             name: "in".into(),
             width: 1,
+            key: None,
         },
         SchematicNodeKind::OutputPort {
             name: "out".into(),
@@ -3821,12 +3855,36 @@ endmodule
     }
 
     #[test]
+    fn bound_key_drives_input() {
+        let (mut c, dir) = temp_controller("bound_key");
+        c.select_sandbox(0);
+        c.set_bench_mode(BenchMode::Build);
+        c.place_component_at(
+            SchematicNodeKind::InputPort { name: "go".into(), width: 1, key: Some("space".into()) },
+            Vec2::new(40.0, 80.0),
+        );
+        let go = c.board_graph().nodes.iter().find_map(|n| match &n.kind { SchematicNodeKind::InputPort { name, key: Some(_), .. } => Some(name.clone()), _ => None }).unwrap();
+        let on = LogicVec::from_u64(1, 1);
+        let off = LogicVec::from_u64(0, 1);
+        assert!(!c.key_event("x", true));
+        assert_eq!(c.input_value(&go), Some(off.clone()));
+        assert!(c.key_event("space", true));
+        assert_eq!(c.input_value(&go), Some(on.clone()));
+        c.key_event("space", false);
+        assert_eq!(c.input_value(&go), Some(off.clone()));
+        c.key_event("space", true);
+        c.release_bound_keys();
+        assert_eq!(c.input_value(&go), Some(off));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn project_round_trips_between_players_with_custom_ic_and_code() {
         let (mut src, src_dir) = temp_controller("project_src");
         src.select_sandbox(0);
         src.set_bench_mode(BenchMode::Build);
         let a = src.place_component_at(
-            SchematicNodeKind::InputPort { name: "a".into(), width: 1 },
+            SchematicNodeKind::InputPort { name: "a".into(), width: 1, key: None },
             Vec2::new(40.0, 80.0),
         );
         let nand = src.place_component(

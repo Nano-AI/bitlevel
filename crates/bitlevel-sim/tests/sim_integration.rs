@@ -149,6 +149,7 @@ fn schematic_compile_nand_not_with_tunnels_and_probes() {
         SchematicNodeKind::InputPort {
             name: "a".into(),
             width: 1,
+            key: None,
         },
         Vec2::new(0.0, 0.0),
         Vec2::new(40.0, 24.0),
@@ -264,6 +265,7 @@ fn schematic_compile_emits_drc_diagnostics() {
         SchematicNodeKind::InputPort {
             name: "bus".into(),
             width: 8,
+            key: None,
         },
         Vec2::default(),
         Vec2::new(40.0, 24.0),

@@ -293,6 +293,7 @@ pub fn netlist_to_schematic(
                 let kind = SchematicNodeKind::InputPort {
                     name: port.name.clone(),
                     width: port.width.max(1),
+                    key: None,
                 };
                 let (size, pins) = default_geometry_for_kind(&kind, lib);
                 let vidx = vertices.len();

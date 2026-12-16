@@ -750,6 +750,7 @@ mod tests {
             SchematicNodeKind::InputPort {
                 name: "a".into(),
                 width: 1,
+                key: None,
             },
             Vec2::new(0.0, 0.0),
             Vec2::new(48.0, 32.0),
@@ -1143,6 +1144,7 @@ mod tests {
             SchematicNodeKind::InputPort {
                 name: "x".into(),
                 width: 1,
+                key: None,
             },
             Vec2::new(0.0, 0.0),
             Vec2::new(40.0, 24.0),

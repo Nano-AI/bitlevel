@@ -425,6 +425,7 @@ mod tests {
             SchematicNodeKind::InputPort {
                 name: "a".into(),
                 width: 1,
+                key: None,
             },
             Vec2::new(0.0, 0.0),
             Vec2::new(64.0, 32.0),
@@ -452,6 +453,7 @@ mod tests {
             SchematicNodeKind::InputPort {
                 name: "a".into(),
                 width: 1,
+                key: None,
             },
             Vec2::new(40.0, 80.0),
             Vec2::new(64.0, 32.0),
@@ -565,6 +567,7 @@ mod tests {
         project.board.nodes[0].kind = SchematicNodeKind::InputPort {
             name: "a".into(),
             width: usize::MAX,
+            key: None,
         };
         assert_eq!(
             ProjectFile::from_json(&project.to_json()),

@@ -89,7 +89,7 @@ pub fn schematic_to_netlist(schematic: &SchematicGraph) -> (Netlist, Vec<Diagnos
 
     for node in &schematic.nodes {
         let port_def_opt = match &node.kind {
-            SchematicNodeKind::InputPort { name, width } => {
+            SchematicNodeKind::InputPort { name, width, .. } => {
                 Some(PortDef::input(sanitize_ident(name), *width))
             }
             SchematicNodeKind::OutputPort { name, width } => {

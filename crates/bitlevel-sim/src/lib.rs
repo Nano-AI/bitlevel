@@ -19,7 +19,7 @@ pub use cpu::{
     ExWbLatch, IfExLatch, MmioBus, DEFAULT_MMIO_BASE, RAM_SIZE_BYTES,
 };
 pub use doom_machine::{
-    DoomMachine, MemoryBus, CONSOLE_ADDR, FB_BASE, FB_PIXELS, FRAME_FLIP_ADDR, HALT_ADDR, is_wad,
+    DeviceMap, DoomMachine, MemoryBus, CONSOLE_ADDR, FB_BASE, FB_PIXELS, FRAME_FLIP_ADDR, HALT_ADDR, is_wad,
     KEYBOARD_ADDR, NOMINAL_HZ, RAM_BYTES, ROM_BASE, TIMER_MS_ADDR, WAD_SIZE_ADDR,
 };
 pub use lockstep::{check_cpu, CpuCheck, Divergence, StoreEvent};

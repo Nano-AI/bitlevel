@@ -1510,7 +1510,8 @@ mod tests {
         assert_eq!(
             classify_silhouette(&SchematicNodeKind::InputPort {
                 name: "a".into(),
-                width: 1
+                width: 1,
+                key: None,
             }),
             HardwareSilhouetteKind::InputSwitch
         );

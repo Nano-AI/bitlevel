@@ -102,7 +102,13 @@ pub struct PinLayout {
 /// Kind of placed node in a schematic diagram.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SchematicNodeKind {
-    InputPort { name: String, width: usize },
+    /// `key`: while the board has focus, holding this key drives the input to 1.
+    InputPort {
+        name: String,
+        width: usize,
+        #[serde(default)]
+        key: Option<String>,
+    },
     OutputPort { name: String, width: usize },
     InOutPort { name: String, width: usize, pullup: bool },
     Primitive(CellKind),
@@ -272,6 +278,7 @@ mod tests {
             SchematicNodeKind::InputPort {
                 name: "a".into(),
                 width: 1,
+                key: None,
             },
             Vec2::new(16.0, 32.0),
             Vec2::new(48.0, 32.0),

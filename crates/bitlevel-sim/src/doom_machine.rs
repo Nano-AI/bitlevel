@@ -18,7 +18,6 @@ pub trait MemoryBus {
 pub const RAM_BYTES: usize = 16 << 20;
 pub const ROM_BASE: u32 = 0x1000_0000;
 pub const FB_BASE: u32 = 0x2000_0000;
-const FB_LAST: u32 = FB_BASE + (FB_PIXELS as u32 - 1) * 4;
 pub const CONSOLE_ADDR: u32 = 0x3000_0000;
 pub const KEYBOARD_ADDR: u32 = 0x3000_0004;
 pub const TIMER_MS_ADDR: u32 = 0x3000_0008;
@@ -35,7 +34,77 @@ pub fn is_wad(bytes: &[u8]) -> bool {
     matches!(bytes.get(..4), Some(b"IWAD" | b"PWAD"))
 }
 
+/// Where each device lives. `None` leaves the device out; its addresses then read 0 and count
+/// as unmapped writes. All bases must be word-aligned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceMap {
+    pub ram: Option<u32>,
+    /// (cartridge base, size register)
+    pub cartridge: Option<(u32, u32)>,
+    pub screen: Option<u32>,
+    pub terminal: Option<u32>,
+    pub keyboard: Option<u32>,
+    pub timer: Option<u32>,
+    pub frame_flip: Option<u32>,
+    pub halt: Option<u32>,
+}
+
+/// Cartridge window (bytes); reads past the file are 0, so this only matters for overlap checks.
+const CART_WINDOW: u64 = 0x1000_0000;
+
+impl DeviceMap {
+    /// The reference memory map (Global Constraints).
+    pub fn reference() -> Self {
+        Self {
+            ram: Some(0),
+            cartridge: Some((ROM_BASE, WAD_SIZE_ADDR)),
+            screen: Some(FB_BASE),
+            terminal: Some(CONSOLE_ADDR),
+            keyboard: Some(KEYBOARD_ADDR),
+            timer: Some(TIMER_MS_ADDR),
+            frame_flip: Some(FRAME_FLIP_ADDR),
+            halt: Some(HALT_ADDR),
+        }
+    }
+
+    /// Every present device must be word-aligned and no two may overlap; the error names both.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut r: Vec<(&str, u64, u64)> = Vec::new();
+        let mut add = |n: &'static str, base: Option<u32>, len: u64| {
+            if let Some(b) = base {
+                r.push((n, b as u64, len));
+            }
+        };
+        add("RAM", self.ram, RAM_BYTES as u64);
+        add("cartridge", self.cartridge.map(|c| c.0), CART_WINDOW);
+        add("cartridge size", self.cartridge.map(|c| c.1), 4);
+        add("screen", self.screen, FB_PIXELS as u64 * 4);
+        add("terminal", self.terminal, 4);
+        add("keyboard", self.keyboard, 4);
+        add("timer", self.timer, 4);
+        add("frame flip", self.frame_flip, 4);
+        add("halt", self.halt, 4);
+        for (n, b, _) in &r {
+            if b % 4 != 0 {
+                return Err(format!("{n} address {b:#x} is not word-aligned"));
+            }
+        }
+        for (i, (na, ba, la)) in r.iter().enumerate() {
+            if ba + la > 1 << 32 {
+                return Err(format!("{na} runs past the end of the address space"));
+            }
+            for (nb, bb, lb) in &r[i + 1..] {
+                if ba < &(bb + lb) && bb < &(ba + la) {
+                    return Err(format!("{na} and {nb} overlap"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct DoomMachine {
+    map: DeviceMap,
     ram: Vec<u8>,
     wad: Vec<u8>,
     fb: Vec<u32>,
@@ -49,12 +118,17 @@ pub struct DoomMachine {
 }
 
 impl DoomMachine {
+    /// Reference memory map.
     pub fn new(program: &[u8]) -> Self {
-        let mut ram = vec![0u8; RAM_BYTES];
-        let n = program.len().min(RAM_BYTES);
-        ram[..n].copy_from_slice(&program[..n]);
-        Self {
-            ram,
+        Self::with_map(program, DeviceMap::reference())
+    }
+
+    /// Panics if `map` is invalid; callers validate first to report the error.
+    pub fn with_map(program: &[u8], map: DeviceMap) -> Self {
+        map.validate().expect("invalid DeviceMap");
+        let mut m = Self {
+            ram: vec![0u8; if map.ram.is_some() { RAM_BYTES } else { 0 }],
+            map,
             wad: Vec::new(),
             fb: vec![0; FB_PIXELS],
             console: String::new(),
@@ -64,7 +138,16 @@ impl DoomMachine {
             unmapped: 0,
             halt: None,
             nominal_hz: NOMINAL_HZ,
-        }
+        };
+        m.load_program(program);
+        m
+    }
+
+    /// Zero RAM, then place `bytes` at the RAM base (no-op without RAM; extra bytes are dropped).
+    pub fn load_program(&mut self, bytes: &[u8]) {
+        self.ram.fill(0);
+        let n = bytes.len().min(self.ram.len());
+        self.ram[..n].copy_from_slice(&bytes[..n]);
     }
 
     /// Virtual clock for the timer (default [`NOMINAL_HZ`]); clamped to at least 1 kHz.
@@ -72,12 +155,17 @@ impl DoomMachine {
         self.nominal_hz = hz.max(1000);
     }
 
-    /// On error the previous WAD is kept.
+    /// Any file becomes the cartridge.
+    pub fn load_cartridge(&mut self, bytes: Vec<u8>) {
+        self.wad = bytes;
+    }
+
+    /// On error the previous cartridge is kept.
     pub fn load_wad(&mut self, wad: Vec<u8>) -> Result<(), String> {
         if !is_wad(&wad) {
             return Err("not a WAD file (header must be IWAD or PWAD)".into());
         }
-        self.wad = wad;
+        self.load_cartridge(wad);
         Ok(())
     }
 
@@ -126,53 +214,78 @@ impl DoomMachine {
 impl MemoryBus for DoomMachine {
     fn read32(&mut self, addr: u32) -> u32 {
         let addr = addr & !3; // never panic on a misaligned address
-        let a = addr as usize;
-        match addr {
-            0..=0x00FF_FFFF => u32::from_le_bytes(self.ram[a..a + 4].try_into().unwrap()),
-            ROM_BASE..=0x1FFF_FFFF => {
-                let o = a - ROM_BASE as usize;
-                let mut b = [0u8; 4];
-                for (i, v) in b.iter_mut().enumerate() {
-                    *v = self.wad.get(o + i).copied().unwrap_or(0);
-                }
-                u32::from_le_bytes(b)
-            }
-            FB_BASE..=FB_LAST => self.fb[(a - FB_BASE as usize) / 4],
-            KEYBOARD_ADDR => self.keys.front().copied().unwrap_or(0),
-            TIMER_MS_ADDR => (self.cycles / (self.nominal_hz / 1000)) as u32,
-            WAD_SIZE_ADDR => self.wad.len() as u32,
-            _ => 0,
+        let m = &self.map;
+        // RAM first (hot); an absent RAM has an empty vec, so the compare fails.
+        let o = addr.wrapping_sub(m.ram.unwrap_or(0)) as usize;
+        if o < self.ram.len() {
+            return u32::from_le_bytes(self.ram[o..o + 4].try_into().unwrap());
         }
+        if let Some(b) = m.screen {
+            let o = addr.wrapping_sub(b) as usize / 4;
+            if o < FB_PIXELS {
+                return self.fb[o];
+            }
+        }
+        if let Some((b, sz)) = m.cartridge {
+            let o = addr.wrapping_sub(b) as u64;
+            if o < CART_WINDOW {
+                let o = o as usize;
+                let mut v = [0u8; 4];
+                for (i, x) in v.iter_mut().enumerate() {
+                    *x = self.wad.get(o + i).copied().unwrap_or(0);
+                }
+                return u32::from_le_bytes(v);
+            }
+            if addr == sz {
+                return self.wad.len() as u32;
+            }
+        }
+        if Some(addr) == m.keyboard {
+            return self.keys.front().copied().unwrap_or(0);
+        }
+        if Some(addr) == m.timer {
+            return (self.cycles / (self.nominal_hz / 1000)) as u32;
+        }
+        0
     }
 
     fn write32(&mut self, addr: u32, data: u32, mask: u8) {
-        let a = (addr & !3) as usize;
+        let addr = addr & !3;
         let bytes = data.to_le_bytes();
-        match addr & !3 {
-            0..=0x00FF_FFFF => {
-                for i in 0..4 {
-                    if mask >> i & 1 != 0 {
-                        self.ram[a + i] = bytes[i];
-                    }
+        let m = &self.map;
+        let o = addr.wrapping_sub(m.ram.unwrap_or(0)) as usize;
+        if o < self.ram.len() {
+            for i in 0..4 {
+                if mask >> i & 1 != 0 {
+                    self.ram[o + i] = bytes[i];
                 }
             }
-            x @ FB_BASE..=FB_LAST => {
-                let px = &mut self.fb[((x - FB_BASE) / 4) as usize];
-                let mut b = px.to_le_bytes();
+            return;
+        }
+        if let Some(b) = m.screen {
+            let o = addr.wrapping_sub(b) as usize / 4;
+            if o < FB_PIXELS {
+                let mut b = self.fb[o].to_le_bytes();
                 for i in 0..4 {
                     if mask >> i & 1 != 0 {
                         b[i] = bytes[i];
                     }
                 }
-                *px = u32::from_le_bytes(b);
+                self.fb[o] = u32::from_le_bytes(b);
+                return;
             }
-            CONSOLE_ADDR if mask & 1 != 0 => self.console_put(bytes[0]),
-            KEYBOARD_ADDR => {
-                self.keys.pop_front();
-            }
-            FRAME_FLIP_ADDR => self.frames += 1,
-            HALT_ADDR => self.halt = Some(data),
-            _ => self.unmapped += 1,
+        }
+        let a = Some(addr);
+        if a == m.terminal && mask & 1 != 0 {
+            self.console_put(bytes[0]);
+        } else if a == m.keyboard {
+            self.keys.pop_front();
+        } else if a == m.frame_flip {
+            self.frames += 1;
+        } else if a == m.halt {
+            self.halt = Some(data);
+        } else {
+            self.unmapped += 1;
         }
     }
 
@@ -329,5 +442,73 @@ mod tests {
         assert_eq!(m.halted(), None);
         m.write32(HALT_ADDR, 7, 0xF);
         assert_eq!(m.halted(), Some(7));
+    }
+
+    #[test]
+    fn reference_map_matches_constants() {
+        let map = DeviceMap::reference();
+        assert!(map.validate().is_ok());
+        assert_eq!(map.ram, Some(0));
+        assert_eq!(map.cartridge, Some((ROM_BASE, WAD_SIZE_ADDR)));
+        assert_eq!(map.screen, Some(FB_BASE));
+        assert_eq!(map.terminal, Some(CONSOLE_ADDR));
+        assert_eq!(map.keyboard, Some(KEYBOARD_ADDR));
+        assert_eq!(map.timer, Some(TIMER_MS_ADDR));
+        assert_eq!(map.frame_flip, Some(FRAME_FLIP_ADDR));
+        assert_eq!(map.halt, Some(HALT_ADDR));
+        let mut a = m();
+        let mut b = DoomMachine::with_map(&[], map);
+        for x in [&mut a, &mut b] {
+            x.write32(0xFFFFFC, 5, 0xF);
+            x.write32(FB_BASE, 7, 0xF);
+            x.write32(0x0100_0000, 1, 0xF);
+        }
+        assert_eq!(a.read32(0xFFFFFC), b.read32(0xFFFFFC));
+        assert_eq!(a.framebuffer(), b.framebuffer());
+        assert_eq!(a.unmapped_writes(), b.unmapped_writes());
+    }
+
+    #[test]
+    fn moved_screen_maps_at_new_base() {
+        let map = DeviceMap { screen: Some(0x4000_0000), ..DeviceMap::reference() };
+        let mut m = DoomMachine::with_map(&[], map);
+        m.write32(0x4000_0004, 0xABCD, 0xF);
+        assert_eq!(m.framebuffer()[1], 0xABCD);
+        assert_eq!(m.read32(0x4000_0004), 0xABCD);
+        m.write32(FB_BASE, 1, 0xF); // old base is now unmapped
+        assert_eq!(m.unmapped_writes(), 1);
+        assert_eq!(m.read32(FB_BASE), 0);
+    }
+
+    #[test]
+    fn overlapping_devices_rejected() {
+        let map = DeviceMap { screen: Some(0x1000_0000), ..DeviceMap::reference() };
+        let e = map.validate().unwrap_err();
+        assert!(e.contains("cartridge") && e.contains("screen"), "{e}");
+        let map = DeviceMap { halt: Some(KEYBOARD_ADDR), ..DeviceMap::reference() };
+        assert!(map.validate().unwrap_err().contains("keyboard"));
+        let map = DeviceMap { timer: Some(0x3000_0009), ..DeviceMap::reference() };
+        assert!(map.validate().unwrap_err().contains("aligned"));
+    }
+
+    #[test]
+    fn cartridge_loads_any_file() {
+        let mut m = m();
+        m.load_cartridge(b"not a wad!".to_vec());
+        assert_eq!(m.read32(WAD_SIZE_ADDR), 10);
+        assert_eq!(m.read32(ROM_BASE), u32::from_le_bytes(*b"not "));
+        assert_eq!(m.read32(ROM_BASE + 8), u32::from_le_bytes([b'd', b'!', 0, 0]));
+    }
+
+    #[test]
+    fn load_program_places_bytes_at_ram_base() {
+        let map = DeviceMap { ram: Some(0x8000_0000), ..DeviceMap::reference() };
+        let mut m = DoomMachine::with_map(&[1, 2, 3, 4], map);
+        assert_eq!(m.read32(0x8000_0000), 0x0403_0201);
+        assert_eq!(m.read32(0), 0);
+        m.write32(0x8000_0010, 9, 0xF);
+        m.load_program(&[5]);
+        assert_eq!(m.read32(0x8000_0000), 5);
+        assert_eq!(m.read32(0x8000_0010), 0);
     }
 }

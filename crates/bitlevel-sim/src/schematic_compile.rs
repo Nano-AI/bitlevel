@@ -272,7 +272,7 @@ pub fn compile_schematic(
 
     for node in &graph.nodes {
         let port_def = match &node.kind {
-            SchematicNodeKind::InputPort { name, width } => Some(PortDef::input(name, *width)),
+            SchematicNodeKind::InputPort { name, width, .. } => Some(PortDef::input(name, *width)),
             SchematicNodeKind::OutputPort { name, width } => Some(PortDef::output(name, *width)),
             SchematicNodeKind::InOutPort {
                 name,
