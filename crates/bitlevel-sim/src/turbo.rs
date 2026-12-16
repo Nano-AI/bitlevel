@@ -607,7 +607,8 @@ impl TurboSim {
                 b.push(Op::BusRead { addr, out }, &[addr], &[out]);
             }
         }
-        let ops = b.levelize()?;
+        let mut ops = b.levelize()?;
+        check_slots(&mut ops, b.slots.len())?;
         let mut sim = TurboSim {
             dff_next: vec![0; b.dffs.len()],
             init: b.slots.clone(),
@@ -642,6 +643,7 @@ impl TurboSim {
             }
         }
         sim.optimize(netlist);
+        // Again: fusion adds slots and ops. This check is what `settle`'s unchecked reads rely on.
         check_slots(&mut sim.ops, sim.slots.len())?;
         sim.eval();
         Ok(sim)
@@ -839,7 +841,9 @@ impl TurboSim {
     }
 
     /// Current value of a port or net by name (e.g. `pc`, `x[5]`). Synthesizer temporaries
-    /// (`__…`) aren't readable.
+    /// (`__…`) aren't readable. A net that is a plain copy of another (`assign imem_addr = pc`)
+    /// shares its slot, so after a clock edge a copy of a register reads the register's new
+    /// value while other combinational nets still show pre-edge values until the next settle.
     pub fn get(&self, net_or_port: &str) -> Option<u64> {
         self.names.get(net_or_port).map(|&s| self.slots[s as usize])
     }
@@ -857,7 +861,8 @@ impl TurboSim {
     /// Clock the CPU for up to `cycles` cycles against `bus`; returns the cycles run, stopping
     /// early once `bus.halted()`. Each cycle settles once (fetch and load included), stores if
     /// `dmem_we`, commits the edge, then `bus.tick()`. Combinational nets read through
-    /// [`get`](Self::get) afterwards are from before the last edge. Returns 0 unless the sim
+    /// [`get`](Self::get) afterwards are from before the last edge, except plain copies of a
+    /// register (e.g. `imem_addr = pc`), which show its new value. Returns 0 unless the sim
     /// came from [`compile_cpu`](Self::compile_cpu).
     pub fn run_cpu<B: MemoryBus>(&mut self, bus: &mut B, cycles: u64) -> u64 {
         let Some(p) = self.bus else {
@@ -934,8 +939,12 @@ impl TurboSim {
                     v!(out) = if v!(en) & 1 == 1 { v!(a) & om } else { *off };
                 }
                 Op::Mux2 { sel, a, b, out, om } => {
-                    // Branch-free: the select is data, so a branch would mispredict.
-                    let pick = *a ^ ((*a ^ *b) & (v!(sel) as u32).wrapping_neg());
+                    // Branch-free (the select is data, so a branch would mispredict): `x` is
+                    // `a` or `b` for a 0/1 select. The compare then pins `pick` to exactly `a`
+                    // or `b` (both checked by `check_slots`) whatever the select holds. Masking
+                    // the select instead measured ~25% slower on the reference CPU.
+                    let x = *a ^ ((*a ^ *b) & (v!(sel) as u32).wrapping_neg());
+                    let pick = if x == *a { *a } else { *b };
                     v!(out) = v!(&pick) & om;
                 }
                 Op::Mux {
@@ -1638,6 +1647,46 @@ pub(crate) mod tests {
             endmodule
             "#,
         )
+    }
+
+    /// `Mux2` must read `a` or `b` even if its select slot holds more than one bit (which the
+    /// public API never stores), so its unchecked read stays on a checked slot.
+    #[test]
+    fn mux2_reads_only_its_inputs_whatever_the_select() {
+        let nl = synth(
+            "module m(input s, input [7:0] a, input [7:0] p, input [7:0] q, input [7:0] b,
+                      output [7:0] y, output [7:0] z);
+                 assign y = s ? b : a;
+                 assign z = p ^ q;
+             endmodule",
+        );
+        let mut sim = TurboSim::compile(&nl).unwrap_or_else(|d| panic!("{d:?}"));
+        let sel = sim
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Mux2 { sel, .. } => Some(*sel),
+                _ => None,
+            })
+            .expect("a Mux2");
+        // `a` and `b` sit 3 slots apart, so an unmasked select would pick `p` or `q` (0x33).
+        for (port, v) in [("a", 0x11), ("b", 0x22), ("p", 0x33), ("q", 0x33)] {
+            assert!(sim.set_input(port, v));
+        }
+        for (raw, want) in [(0, 0x11), (1, 0x22)] {
+            sim.slots[sel as usize] = raw;
+            sim.eval();
+            assert_eq!(sim.get("y"), Some(want), "select {raw}");
+        }
+        for raw in [2, 3, 0xFFFF_FFFE, u64::MAX - 1] {
+            sim.slots[sel as usize] = raw;
+            sim.eval();
+            let y = sim.get("y");
+            assert!(
+                y == Some(0x11) || y == Some(0x22),
+                "select {raw:#x} read {y:?}"
+            );
+        }
     }
 
     #[test]
