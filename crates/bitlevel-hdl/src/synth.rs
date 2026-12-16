@@ -2078,27 +2078,18 @@ impl<'a> SynthContext<'a> {
                         let eq = self.synth_eq(a, b);
                         Some(self.add_unary(CellKind::Not, eq, None))
                     }
-                    BinaryOp::Lt => {
+                    BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le => {
+                        let signed = self.expr_is_signed(lhs) && self.expr_is_signed(rhs);
                         let a = self.synth_expr_with_ints(lhs, None, env, int_vars)?;
                         let b = self.synth_expr_with_ints(rhs, None, env, int_vars)?;
-                        Some(self.synth_ltu(a, b))
-                    }
-                    BinaryOp::Ge => {
-                        let a = self.synth_expr_with_ints(lhs, None, env, int_vars)?;
-                        let b = self.synth_expr_with_ints(rhs, None, env, int_vars)?;
-                        let lt = self.synth_ltu(a, b);
-                        Some(self.add_unary(CellKind::Not, lt, None))
-                    }
-                    BinaryOp::Gt => {
-                        let a = self.synth_expr_with_ints(lhs, None, env, int_vars)?;
-                        let b = self.synth_expr_with_ints(rhs, None, env, int_vars)?;
-                        Some(self.synth_ltu(b, a))
-                    }
-                    BinaryOp::Le => {
-                        let a = self.synth_expr_with_ints(lhs, None, env, int_vars)?;
-                        let b = self.synth_expr_with_ints(rhs, None, env, int_vars)?;
-                        let gt = self.synth_ltu(b, a);
-                        Some(self.add_unary(CellKind::Not, gt, None))
+                        // a > b is b < a; >= and <= are the negations of < and >.
+                        let (x, y) = if matches!(op, BinaryOp::Lt | BinaryOp::Ge) { (a, b) } else { (b, a) };
+                        let lt = self.synth_lt(x, y, signed);
+                        Some(if matches!(op, BinaryOp::Lt | BinaryOp::Gt) {
+                            lt
+                        } else {
+                            self.add_unary(CellKind::Not, lt, None)
+                        })
                     }
                 }
             }
@@ -2316,6 +2307,26 @@ impl<'a> SynthContext<'a> {
         }
         let xnor = self.add_binary(CellKind::Xnor, a_fit, b_fit, None);
         self.reduce_bits(CellKind::And, xnor)
+    }
+
+    /// `a < b`; signed (both operands sign-extended to a common width) when `signed`.
+    fn synth_lt(&mut self, a: NetId, b: NetId, signed: bool) -> NetId {
+        if !signed {
+            return self.synth_ltu(a, b);
+        }
+        let w = self.net_width(a).max(self.net_width(b));
+        let a = self.sign_extend_net(a, w);
+        let b = self.sign_extend_net(b, w);
+        if !self.options.lower_arithmetic_to_gates {
+            return self.add_binary(CellKind::Lt, a, b, None);
+        }
+        // Flipping both sign bits maps signed order onto unsigned order.
+        let mut msb = LogicVec::zeros(w);
+        msb.set(w - 1, LogicBit::One);
+        let msb = self.add_const(msb);
+        let a = self.add_binary(CellKind::Xor, a, msb, None);
+        let b = self.add_binary(CellKind::Xor, b, msb, None);
+        self.synth_ltu(a, b)
     }
 
     fn synth_ltu(&mut self, a: NetId, b: NetId) -> NetId {

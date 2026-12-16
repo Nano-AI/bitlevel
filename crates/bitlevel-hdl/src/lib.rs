@@ -1234,6 +1234,31 @@ mod tests {
     }
 
     #[test]
+    fn signed_comparisons_compare_signed() {
+        let src = "module c(input [7:0] a, input [7:0] b, output lt, output ge, output gt, output le, output ult);
+            assign lt = $signed(a) < $signed(b);
+            assign ge = $signed(a) >= $signed(b);
+            assign gt = $signed(a) > $signed(b);
+            assign le = $signed(a) <= $signed(b);
+            assign ult = a < b;
+        endmodule";
+        for lower in [false, true] {
+            let opts = SynthOptions { lower_arithmetic_to_gates: lower, run_linter: true };
+            let nl = synthesize_verilog_with_options("c", src, opts).netlist.unwrap();
+            let mut sim = bitlevel_sim::SimEngine::new(nl);
+            // -1 vs 1: signed says less, unsigned says greater.
+            sim.step(&BTreeMap::from([
+                ("a".to_string(), LogicVec::from_u64(0xFF, 8)),
+                ("b".to_string(), LogicVec::from_u64(1, 8)),
+            ]));
+            let got: Vec<_> = ["lt", "ge", "gt", "le", "ult"]
+                .map(|p| sim.get_output(p).unwrap().to_u64().unwrap())
+                .to_vec();
+            assert_eq!(got, [1, 0, 0, 1, 0], "lower_arithmetic_to_gates: {lower}");
+        }
+    }
+
+    #[test]
     fn lexer_handles_define_macros_and_reports_malformed_tokens_with_spans() {
         let src = r#"
             `define MASK 4'hA
@@ -1369,6 +1394,18 @@ endmodule
         step(&mut sim, 0, 0, 0, 9, 3);
         assert_eq!(sim.get_output("r1").unwrap().to_u64(), Some(11));
         assert_eq!(sim.get_output("r2").unwrap().to_u64(), Some(5));
+    }
+
+    #[test]
+    fn array_words_are_full_width_to_the_linter() {
+        let src = "module a(input clk, input [1:0] i, input [7:0] d, output [7:0] q);
+            reg [7:0] m [0:3];
+            always @(posedge clk) m[i] <= d;
+            assign q = m[i];
+        endmodule";
+        let res = synthesize_verilog("a", src);
+        let w004: Vec<_> = res.diagnostics.iter().filter(|d| d.code == "HDL-W004").collect();
+        assert!(w004.is_empty(), "{w004:?}");
     }
 
     #[test]

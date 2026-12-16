@@ -15,6 +15,8 @@ struct SignalMeta {
     is_port: bool,
     port_dir: Option<PortDir>,
     is_integer: bool,
+    /// Unpacked array (`reg [31:0] x [0:31]`): `width` is one element's, and `x[i]` is a word.
+    is_array: bool,
     span: Span,
     read_count: usize,
     drivers: Vec<DriverInfo>,
@@ -49,6 +51,7 @@ pub fn lint_module(module: &Module) -> Vec<Diagnostic> {
                 is_port: true,
                 port_dir: Some(p.dir),
                 is_integer: false,
+                is_array: false,
                 span: p.span,
                 read_count: 0,
                 drivers: Vec::new(),
@@ -95,6 +98,7 @@ pub fn lint_module(module: &Module) -> Vec<Diagnostic> {
                     is_port: false,
                     port_dir: None,
                     is_integer: n.net_kind == NetKind::Integer,
+                    is_array: n.array_range.is_some(),
                     span: n.span,
                     read_count: 0,
                     drivers,
@@ -698,6 +702,11 @@ fn check_width_match(
     }
 }
 
+/// Width of `name[i]`: a whole word for an unpacked array, else one bit.
+fn element_width(name: &str, signals: &BTreeMap<String, SignalMeta>) -> usize {
+    signals.get(name).filter(|m| m.is_array).map_or(1, |m| m.width)
+}
+
 fn infer_lvalue_width(
     lv: &LValue,
     params: &HashMap<String, i64>,
@@ -705,7 +714,7 @@ fn infer_lvalue_width(
 ) -> Option<usize> {
     match lv {
         LValue::Ident(name, _) => signals.get(name).map(|m| m.width),
-        LValue::BitSelect { .. } => Some(1),
+        LValue::BitSelect { name, .. } => Some(element_width(name, signals)),
         LValue::PartSelect { msb, lsb, .. } => {
             let hi = eval_const_i64(msb, params)?;
             let lo = eval_const_i64(lsb, params)?;
@@ -824,7 +833,10 @@ fn infer_expr_width(
             }
             Some((inner * (n as usize), false))
         }
-        ExprKind::BitSelect { .. } => Some((1, false)),
+        ExprKind::BitSelect { target, .. } => match &target.kind {
+            ExprKind::Ident(name) => Some((element_width(name, signals), false)),
+            _ => Some((1, false)),
+        },
         ExprKind::PartSelect { msb, lsb, .. } => {
             let hi = eval_const_i64(msb, params)?;
             let lo = eval_const_i64(lsb, params)?;
