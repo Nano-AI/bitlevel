@@ -8,8 +8,11 @@
 //! - Undriven / unknown signals are neutral grey; red only for real contention (two drivers on a pin)
 //! - The mission machine (`board_device`) sits on the board right of the outputs; outputs become its
 //!   terminals so the player wires straight into it
-//! - Pan: scroll / two-finger, Space-drag, middle-drag, drag on empty board. Zoom: pinch, Cmd-scroll,
-//!   Cmd= / Cmd-, Cmd0 fits. Wiring by drag or click-click; Shift-drag box select; Delete removes.
+//! - Pan: scroll / two-finger, Space-drag, middle-drag. Zoom: pinch, Cmd-scroll, Cmd= / Cmd-,
+//!   Cmd0 fits. Wiring by drag or click-click.
+//! - Selection (spec 8g): click selects one (and opens its properties card when it has settings),
+//!   Shift-click adds/removes, drag on empty board box-selects, Delete removes, Esc clears;
+//!   double-click runs the node's main action (`board_overlays`).
 
 use crate::app::BitLevelApp;
 use crate::board_device::{self, DeviceSnapshot};
@@ -74,6 +77,14 @@ enum DragMode {
         primary_node: NodeId,
         start_screen: Point<Pixels>,
         moved: bool,
+        /// Pressed on a node inside a multi-selection: a click without moving selects just it.
+        collapse: bool,
+    },
+    /// Dragging the bottom-right corner of a Note or Editor node.
+    Resizing {
+        node: NodeId,
+        start_world: Vec2,
+        start_size: Vec2,
     },
     Wiring {
         from: PinId,
@@ -88,6 +99,8 @@ enum DragMode {
     BoxSelecting {
         start_world: Vec2,
         current_world: Vec2,
+        /// Selection kept from before the box (Shift-drag adds to it).
+        base: BTreeSet<NodeId>,
     },
 }
 
@@ -107,9 +120,12 @@ pub(crate) struct SchematicUiState {
     hovered_pin: Option<PinId>,
     hovered_node: Option<NodeId>,
     hovered_wire: Option<WireId>,
-    selected_nodes: BTreeSet<NodeId>,
     selected_wire: Option<WireId>,
     space_held: bool,
+    /// The board held keyboard focus last frame (losing it releases key-bound inputs).
+    had_focus: bool,
+    /// Properties card fields and the Note being edited (`board_overlays`).
+    pub(crate) overlays: crate::board_overlays::OverlayState,
     pub(crate) show_ic_popover: bool,
     placement_seq: u32,
     sim_task_gen: u64,
@@ -150,9 +166,10 @@ impl SchematicUiState {
             hovered_pin: None,
             hovered_node: None,
             hovered_wire: None,
-            selected_nodes: BTreeSet::new(),
             selected_wire: None,
             space_held: false,
+            had_focus: false,
+            overlays: Default::default(),
             show_ic_popover: false,
             placement_seq: 0,
             sim_task_gen: 0,
@@ -530,6 +547,73 @@ pub(crate) fn hit_test_wire(
         }
     }
     best.map(|(wid, _)| wid)
+}
+
+/// Screen size of the resize grip in a Note / Editor node's bottom-right corner.
+const RESIZE_GRIP_PX: f32 = 14.0;
+
+/// Whether `world` lies on the resize grip of a resizable (Note / Editor) node.
+pub(crate) fn in_resize_corner(node: &SchematicNode, world: Vec2, zoom: f32) -> bool {
+    let grip = RESIZE_GRIP_PX / zoom.max(0.01);
+    matches!(node.kind, SchematicNodeKind::Note { .. } | SchematicNodeKind::Editor { .. })
+        && world.x >= node.position.x + node.size.x - grip
+        && world.y >= node.position.y + node.size.y - grip
+}
+
+/// `0x2000_0000`: an address as the board shows it.
+pub(crate) fn format_addr(addr: u32) -> String {
+    format!("0x{:04X}_{:04X}", addr >> 16, addr & 0xFFFF)
+}
+
+/// Title line and body text a panel node (device, editor, note) paints.
+fn panel_text(ctrl: &crate::controller::GameController, node: &SchematicNode) -> (String, String) {
+    use bitlevel_core::DeviceKind as D;
+    let file_name = || {
+        ctrl.device_file(node.id)
+            .map(|p| crate::app::file_label(p))
+            .unwrap_or_default()
+    };
+    match &node.kind {
+        SchematicNodeKind::Note { text } => (String::new(), text.clone()),
+        SchematicNodeKind::Editor { .. } => ("Verilog".into(), String::new()),
+        SchematicNodeKind::Device(d) => {
+            let shows_addr = d.is_bus_only() || ctrl.device_on_bus(node.id);
+            let title = match d.base().filter(|_| shows_addr) {
+                Some(base) => format!("{} · {}", d.title(), format_addr(base)),
+                None => d.title().to_string(),
+            };
+            let body = match d {
+                D::Keyboard { .. } => ctrl
+                    .input_value(&bitlevel_core::keyboard_port_name(node.id))
+                    .and_then(|v| v.to_u64())
+                    .map(|code| held_key_label(code as u8))
+                    .unwrap_or_default(),
+                D::Terminal { .. } => ctrl.terminal_text(node.id).to_string(),
+                D::Cartridge { size_reg, .. } => {
+                    let file = file_name();
+                    let file = if file.is_empty() { "No file".into() } else { file };
+                    format!("{file}\nsize @ {}", format_addr(*size_reg))
+                }
+                D::Ram { .. } => file_name(),
+                _ => String::new(),
+            };
+            (title, body)
+        }
+        _ => (node.label.clone(), String::new()),
+    }
+}
+
+/// Key cap text for the ASCII code a Keyboard node holds (empty when no key is held).
+fn held_key_label(code: u8) -> String {
+    match code {
+        0 => String::new(),
+        13 => "enter".into(),
+        32 => "space".into(),
+        8 => "bksp".into(),
+        9 => "tab".into(),
+        c if c.is_ascii_graphic() => (c as char).to_string(),
+        c => format!("{c}"),
+    }
 }
 
 /// Return every node whose bounding rectangle intersects the world-space box between `a` and `b`.
@@ -1085,6 +1169,13 @@ fn ghost_paint(ctrl: &crate::controller::GameController, ui: &SchematicUiState) 
     })
 }
 
+fn is_panel_kind(kind: &SchematicNodeKind) -> bool {
+    matches!(
+        kind,
+        SchematicNodeKind::Device(_) | SchematicNodeKind::Editor { .. } | SchematicNodeKind::Note { .. }
+    )
+}
+
 fn is_port_kind(kind: &SchematicNodeKind) -> bool {
     matches!(
         kind,
@@ -1247,6 +1338,12 @@ fn build_paint_snapshot(
                 None => (1.0, 0.0),
             };
 
+            let (label, live_display_val) = if is_panel_kind(&node.kind) {
+                panel_text(ctrl, node)
+            } else {
+                (label, format_compact_val(primary_val.as_ref(), primary_width))
+            };
+
             NodePaintItem {
                 label,
                 caption,
@@ -1254,10 +1351,10 @@ fn build_paint_snapshot(
                 position: node.position,
                 size: node.size,
                 pins,
-                live_display_val: format_compact_val(primary_val.as_ref(), primary_width),
+                live_display_val,
                 live_color_hex,
                 live_is_high,
-                selected: ctrl.selected_node == Some(node.id) || ui.selected_nodes.contains(&node.id),
+                selected: ctrl.selected.contains(&node.id),
                 hovered: ui.hovered_node == Some(node.id),
                 verilog_highlighted,
                 alpha: (board_alpha * mat_alpha).clamp(0.05, 1.0),
@@ -1277,6 +1374,7 @@ fn build_paint_snapshot(
         DragMode::BoxSelecting {
             start_world,
             current_world,
+            ..
         } => Some((start_world, current_world)),
         _ => None,
     };
@@ -1563,7 +1661,7 @@ fn paint_schematic_canvas(
             gate_shapes::paint_dock_drag_ghost(&ghost.kind, &ghost.label, rect, vp.zoom, window, cx);
         }
 
-        // 8. Shift-drag box selection
+        // 8. Box selection
         if let Some((a, b)) = snap.selection_box {
             let sa = world_to_screen(a, vp, origin);
             let sb = world_to_screen(b, vp, origin);
@@ -1717,7 +1815,7 @@ fn paint_node(
 
     let is_dip_ic = matches!(
         gate_shapes::classify_silhouette(&node.kind),
-        gate_shapes::HardwareSilhouetteKind::DipIc
+        gate_shapes::HardwareSilhouetteKind::DipIc | gate_shapes::HardwareSilhouetteKind::Panel
     );
     let dot_r = (3.2 * z).clamp(2.5, 4.5);
 
@@ -1759,8 +1857,9 @@ fn paint_node(
             BorderStyle::Solid,
         ));
 
-        // Pin names inside multi-pin DIP ICs (>= 11px; hidden below zoom 0.78)
-        if is_dip_ic && z >= 0.78 {
+        // Pin names inside multi-pin DIP ICs and panels (>= 11px; hidden below zoom 0.78);
+        // a device's single `bus` pin needs no name.
+        if is_dip_ic && z >= 0.78 && pin.name != "bus" {
             let label = if pin.width > 1 {
                 format!("{}[{}]", pin.name, pin.width)
             } else {
@@ -2312,7 +2411,7 @@ fn render_help_popover(show: bool) -> Option<impl IntoElement> {
         ("Wire two pins", "Drag pin to pin, or click both"),
         ("Flip a switch", "Click it"),
         ("Move parts", "Drag them"),
-        ("Select several", "Shift-drag"),
+        ("Select several", "Drag on the board, Shift-click"),
         ("Delete selection", "Delete"),
         ("Pan", "Scroll, Space-drag, middle-drag"),
         ("Zoom", "Pinch, ⌘ scroll, ⌘= / ⌘−"),
@@ -2480,7 +2579,6 @@ pub fn render(
         };
 
         ui_state.update(cx, |s, _| {
-            s.selected_nodes.retain(|id| valid_ids.contains(id));
             if let Some(wid) = s.selected_wire
                 && !valid_wires.contains(&wid)
             {
@@ -2559,6 +2657,8 @@ pub fn render(
         })
     };
 
+    app.controller.prune_selection();
+
     // Event-driven animation: only request frames while a pulse, materialize or the device animates.
     if needs_anim_frame || device.as_ref().is_some_and(DeviceSnapshot::is_animating) {
         window.request_animation_frame();
@@ -2625,6 +2725,14 @@ pub fn render(
     if window.focused(cx).is_none() {
         window.focus(&canvas_focus, cx);
     }
+    // Losing keyboard focus lets go of every key-bound input and held Keyboard key.
+    let has_focus = canvas_focus.is_focused(window);
+    if ui_state.read(cx).had_focus && !has_focus {
+        app.controller.release_bound_keys();
+    }
+    ui_state.update(cx, |s, _| s.had_focus = has_focus);
+    let overlays = crate::board_overlays::render(app, &ui_state, window, cx);
+
     let show_help = ui_state.read(cx).show_help;
     let hovering_switch = hovered_pin.is_none()
         && hovered_node
@@ -2684,7 +2792,7 @@ pub fn render(
         .bg(rgb(theme::MASK_DEEP))
         .track_focus(&canvas_focus)
         // Left mouse down: Pin wiring, Wire select/double-click delete, Node select/drag,
-        // Shift+drag box-select, Space+drag / empty-canvas pan
+        // drag on empty board to box-select, Space+drag pan
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
@@ -2760,27 +2868,45 @@ pub fn render(
                     return;
                 }
 
-                // 3. Node hit: select (or Shift-toggle) & prepare single-snapshot drag
+                // 3. Node hit: resize corner, double-click action, or select (Shift toggles) & drag
                 let world_pt = screen_to_world(ev.position, vp, bounds.origin);
                 if let Some(node_id) = hit_test_node(app.controller.board_graph(), world_pt) {
+                    let node = app.controller.board_graph().node(node_id).cloned();
+                    if let Some(n) = node.as_ref().filter(|n| editable && in_resize_corner(n, world_pt, vp.zoom)) {
+                        app.controller.begin_drag_snapshot();
+                        ui_down.update(cx, |s, _| {
+                            s.drag_mode = DragMode::Resizing {
+                                node: node_id,
+                                start_world: world_pt,
+                                start_size: n.size,
+                            };
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    if ev.click_count >= 2
+                        && node.as_ref().is_some_and(|n| crate::board_overlays::has_main_action(&n.kind))
+                    {
+                        app.controller.click_node(node_id, false);
+                        ui_down.update(cx, |s, _| s.drag_mode = DragMode::None);
+                        crate::board_overlays::node_main_action(app, &ui_down, node_id, window, cx);
+                        cx.notify();
+                        return;
+                    }
                     let shift = ev.modifiers.shift;
-                    let dragged_ids: Vec<NodeId> = ui_down.update(cx, |s, _| {
-                        s.selected_wire = None;
-                        if shift {
-                            if !s.selected_nodes.remove(&node_id) {
-                                s.selected_nodes.insert(node_id);
-                            }
-                        } else if !s.selected_nodes.contains(&node_id) {
-                            s.selected_nodes.clear();
-                            s.selected_nodes.insert(node_id);
-                        }
-                        if s.selected_nodes.is_empty() {
-                            vec![node_id]
-                        } else {
-                            s.selected_nodes.iter().copied().collect()
-                        }
-                    });
-                    app.controller.selected_node = Some(node_id);
+                    let already = app.controller.selected.contains(&node_id);
+                    if shift || !already {
+                        app.controller.click_node(node_id, shift);
+                    } else {
+                        app.controller.selected_node = Some(node_id);
+                    }
+                    let collapse = !shift && already && app.controller.selected.len() > 1;
+                    ui_down.update(cx, |s, _| s.selected_wire = None);
+                    let dragged_ids: Vec<NodeId> = if app.controller.selected.contains(&node_id) {
+                        app.controller.selected.iter().copied().collect()
+                    } else {
+                        Vec::new()
+                    };
 
                     let nodes_with_offsets: Vec<(NodeId, Vec2)> = dragged_ids
                         .into_iter()
@@ -2803,6 +2929,7 @@ pub fn render(
                             primary_node: node_id,
                             start_screen: ev.position,
                             moved: false,
+                            collapse,
                         };
                         s.mouse_screen = Some(ev.position);
                     });
@@ -2818,18 +2945,16 @@ pub fn render(
                     bounds.origin,
                     WIRE_HIT_THRESHOLD_PX,
                 ) {
-                    app.controller.selected_node = None;
+                    app.controller.clear_selection();
                     if ev.click_count >= 2 && editable {
                         app.controller.delete_wire(wire_id);
                         ui_down.update(cx, |s, _| {
-                            s.selected_nodes.clear();
                             s.selected_wire = None;
                             s.hovered_wire = None;
                             s.drag_mode = DragMode::None;
                         });
                     } else {
                         ui_down.update(cx, |s, _| {
-                            s.selected_nodes.clear();
                             s.selected_wire = Some(wire_id);
                             s.drag_mode = DragMode::None;
                         });
@@ -2838,25 +2963,21 @@ pub fn render(
                     return;
                 }
 
-                // 5. Empty canvas: Shift+drag starts Box-Selection Marquee; plain drag pans
-                app.controller.selected_node = None;
+                // 5. Empty board: drag draws a selection box (Shift keeps the selection);
+                //    a plain click clears the selection and closes the properties card.
+                if !ev.modifiers.shift {
+                    app.controller.clear_selection();
+                }
+                let base = app.controller.selected.clone();
                 ui_down.update(cx, |s, _| {
                     s.selected_wire = None;
-                    s.selected_nodes.clear();
                     s.show_ic_popover = false;
                     s.show_help = false;
-                    if ev.modifiers.shift {
-                        s.drag_mode = DragMode::BoxSelecting {
-                            start_world: world_pt,
-                            current_world: world_pt,
-                        };
-                    } else {
-                        s.drag_mode = DragMode::Panning {
-                            button: MouseButton::Left,
-                            start_screen: ev.position,
-                            start_pan: vp.pan,
-                        };
-                    }
+                    s.drag_mode = DragMode::BoxSelecting {
+                        start_world: world_pt,
+                        current_world: world_pt,
+                        base,
+                    };
                     s.mouse_screen = Some(ev.position);
                 });
                 cx.notify();
@@ -2927,10 +3048,7 @@ pub fn render(
                         .is_some_and(|n| is_node_deletable(&n.kind));
                     if deletable {
                         app.controller.delete_nodes(&[node_id]);
-                        ui_right.update(cx, |s, _| {
-                            s.selected_nodes.remove(&node_id);
-                            s.hovered_node = None;
-                        });
+                        ui_right.update(cx, |s, _| s.hovered_node = None);
                         cx.notify();
                     }
                 }
@@ -2976,6 +3094,7 @@ pub fn render(
                     primary_node,
                     start_screen,
                     moved,
+                    collapse,
                 } => {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         let dist = ((ev.position.x.as_f32() - start_screen.x.as_f32()).powi(2)
@@ -2999,6 +3118,7 @@ pub fn render(
                                         primary_node,
                                         start_screen,
                                         moved: true,
+                                        collapse,
                                     };
                                 });
                             }
@@ -3048,18 +3168,35 @@ pub fn render(
                         ui_move.update(cx, |s, _| s.drag_mode = DragMode::None);
                     }
                 }
-                DragMode::BoxSelecting { start_world, .. } => {
+                DragMode::BoxSelecting { start_world, base, .. } => {
                     if ev.pressed_button == Some(MouseButton::Left) {
-                        let selected =
-                            nodes_in_world_rect(app.controller.board_graph(), start_world, world_pt);
-                        app.controller.selected_node = selected.iter().next().copied();
+                        app.controller.box_select(start_world, world_pt, false);
+                        app.controller.selected.extend(base.iter().copied());
                         ui_move.update(cx, |s, _| {
-                            s.selected_nodes = selected;
                             s.drag_mode = DragMode::BoxSelecting {
                                 start_world,
                                 current_world: world_pt,
+                                base,
                             };
                         });
+                        needs_redraw = true;
+                    } else {
+                        ui_move.update(cx, |s, _| s.drag_mode = DragMode::None);
+                    }
+                }
+                DragMode::Resizing {
+                    node,
+                    start_world,
+                    start_size,
+                } => {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        app.controller.resize_node_live(
+                            node,
+                            Vec2::new(
+                                start_size.x + world_pt.x - start_world.x,
+                                start_size.y + world_pt.y - start_world.y,
+                            ),
+                        );
                         needs_redraw = true;
                     } else {
                         ui_move.update(cx, |s, _| s.drag_mode = DragMode::None);
@@ -3113,8 +3250,12 @@ pub fn render(
                     DragMode::DraggingNodes {
                         primary_node,
                         moved: false,
+                        collapse,
                         ..
                     } => {
+                        if collapse {
+                            app.controller.click_node(primary_node, false);
+                        }
                         let is_input = app.controller.board_graph().node(primary_node).is_some_and(|n| {
                             matches!(
                                 n.kind,
@@ -3201,6 +3342,12 @@ pub fn render(
         // Keyboard shortcuts on focused canvas (`Delete`, `Backspace`, `Esc`, `Space` pan)
         .on_key_down(cx.listener(move |app, ev: &KeyDownEvent, _window, cx| {
             let mods = ev.keystroke.modifiers;
+            // Key-bound inputs and a selected Keyboard node get the key before any shortcut.
+            if !mods.platform && !mods.control && app.controller.key_event(&ev.keystroke.key, true) {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if mods.platform || mods.control {
                 let bounds = ui_key_down.read(cx).canvas_bounds.get();
                 let handled = match ev.keystroke.key.as_str() {
@@ -3235,13 +3382,12 @@ pub fn render(
                         || app.controller.wiring_from_pin.is_some()
                         || app.controller.selected_node.is_some()
                         || ui_key_down.read(cx).selected_wire.is_some()
-                        || !ui_key_down.read(cx).selected_nodes.is_empty();
+                        || !app.controller.selected.is_empty();
                     if had_local {
                         app.dock_drag = None;
                         app.controller.wiring_from_pin = None;
-                        app.controller.selected_node = None;
+                        app.controller.clear_selection();
                         ui_key_down.update(cx, |s, _| {
-                            s.selected_nodes.clear();
                             s.selected_wire = None;
                             s.drag_mode = DragMode::None;
                             s.show_ic_popover = false;
@@ -3251,22 +3397,13 @@ pub fn render(
                     }
                 }
                 "backspace" | "delete" if app.controller.board_is_editable() => {
-                    let (sel_nodes, sel_wire) = ui_key_down.update(cx, |s, _| {
-                        let nodes: Vec<NodeId> = s.selected_nodes.iter().copied().collect();
-                        let wire = s.selected_wire.take();
-                        s.selected_nodes.clear();
-                        (nodes, wire)
-                    });
-                    if !sel_nodes.is_empty() {
-                        app.controller.delete_nodes(&sel_nodes);
+                    let sel_wire = ui_key_down.update(cx, |s, _| s.selected_wire.take());
+                    if !app.controller.selected.is_empty() || app.controller.selected_node.is_some() {
+                        app.controller.delete_selected();
                         cx.stop_propagation();
                         cx.notify();
                     } else if let Some(wid) = sel_wire {
                         app.controller.delete_wire(wid);
-                        cx.stop_propagation();
-                        cx.notify();
-                    } else if app.controller.selected_node.is_some() {
-                        app.controller.delete_selected();
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -3281,7 +3418,10 @@ pub fn render(
                 _ => {}
             }
         }))
-        .on_key_up(cx.listener(move |_app, ev: &KeyUpEvent, _window, cx| {
+        .on_key_up(cx.listener(move |app, ev: &KeyUpEvent, _window, cx| {
+            if app.controller.key_event(&ev.keystroke.key, false) {
+                cx.notify();
+            }
             if ev.keystroke.key.as_str() == "space" {
                 ui_key_up.update(cx, |s, _| s.space_held = false);
                 cx.notify();
@@ -3381,6 +3521,7 @@ pub fn render(
             }),
         )
         .child(interactive_canvas)
+        .children(overlays)
         .child(render_floating_controls(app, ui_state, cx))
         .children(render_help_popover(show_help))
         .children(render_wiring_chip(app, cx))

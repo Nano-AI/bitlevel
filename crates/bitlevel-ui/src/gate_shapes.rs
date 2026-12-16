@@ -1394,16 +1394,25 @@ fn paint_panel_node(
     let a = style.alpha;
     let zoom = style.zoom;
     paint_hardware_node_body(kind, bounds, style, window);
+    // Pin dots and names are drawn by the board (and omitted on tray cards).
+    let _ = (node_size, pins);
 
-    // Pins sit on the edge: a short lead into the panel so wires visibly land.
-    let sx = bounds.size.width.as_f32() / node_size.x.max(1.0);
-    let sy = bounds.size.height.as_f32() / node_size.y.max(1.0);
-    for p in pins {
-        let c = point(
-            px(bounds.origin.x.as_f32() + p.offset.x * sx),
-            px(bounds.origin.y.as_f32() + p.offset.y * sy),
+    // Resize grip (Note, Editor): two short diagonals in the bottom-right corner.
+    if matches!(kind, SchematicNodeKind::Note { .. } | SchematicNodeKind::Editor { .. })
+        && (style.hovered || style.selected)
+    {
+        let (r, b) = (
+            bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 3.0,
+            bounds.origin.y.as_f32() + bounds.size.height.as_f32() - 3.0,
         );
-        paint_circle(window, c, (3.0 * zoom).max(2.0), scaled_rgba(lead_hex(p.color_hex), a));
+        let mut grip = PathBuilder::stroke(px(1.5));
+        for d in [6.0, 10.0] {
+            grip.move_to(point(px(r - d), px(b)));
+            grip.line_to(point(px(r), px(b - d)));
+        }
+        if let Ok(path) = grip.build() {
+            window.paint_path(path, scaled_rgba(theme::INK_3, a));
+        }
     }
 
     if zoom < 0.6 {
@@ -1497,7 +1506,12 @@ fn paint_panel_node(
             paint_flat_rect(window, scr, 2.0 * zoom, scaled_rgba(0x000000, a));
         }
         SchematicNodeKind::Device(bitlevel_core::DeviceKind::Terminal { .. }) => {
-            let well = below;
+            // Leave a gutter for the `data` / `we` pin names on the left edge.
+            let gutter = 44.0 * zoom;
+            let well = Bounds::new(
+                point(px(below.origin.x.as_f32() + gutter), below.origin.y),
+                size(px((below.size.width.as_f32() - gutter).max(1.0)), below.size.height),
+            );
             paint_flat_rect(window, well, 3.0 * zoom, scaled_rgba(theme::STEEL_900, a));
             let text_box = Bounds::new(
                 point(px(well.origin.x.as_f32() + 6.0 * zoom), px(well.origin.y.as_f32() + 4.0 * zoom)),

@@ -480,10 +480,12 @@ fn render_card_illustration(
                 live_is_high: false,
                 alpha: 1.0,
             };
+            let panel = gate_shapes::classify_silhouette(&kind)
+                == gate_shapes::HardwareSilhouetteKind::Panel;
             gate_shapes::paint_hardware_node_full(
                 &kind,
                 &label,
-                "0",
+                if panel { "" } else { "0" },
                 draw_bounds,
                 node_size,
                 &pins,

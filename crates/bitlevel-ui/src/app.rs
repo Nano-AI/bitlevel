@@ -254,7 +254,8 @@ impl BitLevelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let controller = GameController::new();
+        let mut controller = GameController::new();
+        controller.device_files = crate::board_overlays::load_device_files();
         let initial_v = controller.verilog_source.clone();
         let initial_asm = controller.asm_source.clone();
         let initial_pio = controller.pio_source.clone();
@@ -983,8 +984,8 @@ impl BitLevelApp {
                 cx.notify();
                 return;
             }
-            if self.controller.selected_node.is_some() {
-                self.controller.selected_node = None;
+            if self.controller.selected_node.is_some() || !self.controller.selected.is_empty() {
+                self.controller.clear_selection();
                 cx.notify();
                 return;
             }
@@ -1003,7 +1004,7 @@ impl BitLevelApp {
         if (key == "backspace" || key == "delete")
             && self.active_popout.is_none()
             && self.controller.board_is_editable()
-            && self.controller.selected_node.is_some()
+            && (self.controller.selected_node.is_some() || !self.controller.selected.is_empty())
         {
             self.controller.delete_selected();
             cx.notify();

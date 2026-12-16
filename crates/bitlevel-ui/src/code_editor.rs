@@ -205,6 +205,16 @@ pub fn render_stage(
     window: &mut Window,
     cx: &mut Context<BitLevelApp>,
 ) -> AnyElement {
+    // An Editor node on the board is the code editor: no separate panel then (spec 8d).
+    let editor_on_board = app
+        .controller
+        .board_graph()
+        .nodes
+        .iter()
+        .any(|n| matches!(n.kind, bitlevel_core::SchematicNodeKind::Editor { .. }));
+    if editor_on_board {
+        return board(app, window, cx);
+    }
     match app.code_layout {
         CodeSplitMode::Hidden => board(app, window, cx),
         CodeSplitMode::Full => render(app, false, window, cx),
@@ -1014,7 +1024,7 @@ fn render_pio_preset_strip(
 }
 
 /// Wrap the GPUI Tree-sitter [`Editor`] with `.capture_key_down(...)` so Vim keys never leak.
-fn render_vim_wrapped_editor(
+pub(crate) fn render_vim_wrapped_editor(
     editor_entity: &Entity<EditorState>,
     effective_tab: EditorTab,
     cx: &mut Context<BitLevelApp>,

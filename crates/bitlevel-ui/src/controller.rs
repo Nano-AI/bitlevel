@@ -1511,23 +1511,10 @@ impl GameController {
     /// Select the nodes whose bounds touch the rectangle `a`–`b` (world units); `additive`
     /// keeps the current selection.
     pub fn box_select(&mut self, a: Vec2, b: Vec2, additive: bool) {
-        let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
-        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
         if !additive {
             self.selected.clear();
         }
-        let hits: Vec<NodeId> = self
-            .board_graph()
-            .nodes
-            .iter()
-            .filter(|n| {
-                n.position.x <= x1
-                    && n.position.x + n.size.x >= x0
-                    && n.position.y <= y1
-                    && n.position.y + n.size.y >= y0
-            })
-            .map(|n| n.id)
-            .collect();
+        let hits = crate::schematic_canvas::nodes_in_world_rect(self.board_graph(), a, b);
         self.selected.extend(hits);
         self.selected_node = None;
         self.release_keyboard();
@@ -1559,8 +1546,12 @@ impl GameController {
     /// The node whose properties card is open: the one clicked node, when it has settings.
     pub fn properties_card(&self) -> Option<NodeId> {
         let id = self.selected_node.filter(|_| self.selected.len() == 1)?;
-        let node = self.board_graph().node(id)?;
-        node_has_settings(&node.kind).then_some(id)
+        let settings = match &self.board_graph().node(id)?.kind {
+            // A Keyboard / Terminal wired to gates has no address to set.
+            SchematicNodeKind::Device(d) if !d.is_bus_only() => self.device_on_bus(id),
+            kind => node_has_settings(kind),
+        };
+        settings.then_some(id)
     }
 
     /// Change a device node's base address.
@@ -3267,13 +3258,13 @@ fn device_geometry(device: &DeviceKind) -> (Vec2, Vec<PinLayout>) {
             pins.push(pin("devices", InOut, 32, 160.0, 80.0));
             (Vec2::new(160.0, 160.0), pins)
         }
-        DeviceKind::Ram { .. } | DeviceKind::Cartridge { .. } => bus(176.0, 64.0),
+        DeviceKind::Ram { .. } | DeviceKind::Cartridge { .. } => bus(208.0, 80.0),
         DeviceKind::Screen { .. } => bus(224.0, 176.0),
         DeviceKind::Timer { .. } => bus(160.0, 64.0),
         DeviceKind::Control => bus(176.0, 64.0),
         DeviceKind::Keyboard { .. } => (
-            Vec2::new(160.0, 80.0),
-            vec![pin("key", Output, 8, 160.0, 48.0), pin("bus", InOut, 32, 80.0, 0.0)],
+            Vec2::new(208.0, 80.0),
+            vec![pin("key", Output, 8, 208.0, 48.0), pin("bus", InOut, 32, 96.0, 0.0)],
         ),
         DeviceKind::Terminal { .. } => (
             Vec2::new(256.0, 144.0),
@@ -4394,6 +4385,9 @@ endmodule
         assert_eq!(c.properties_card(), Some(switch), "1-bit inputs can bind a key");
         c.click_node(note, false);
         assert_eq!(c.properties_card(), None);
+        let kbd = c.place_component_at(device(DeviceKind::Keyboard { base: 0 }), Vec2::new(0.0, 400.0));
+        c.click_node(kbd, false);
+        assert_eq!(c.properties_card(), None, "a Keyboard on gates has no address");
         c.click_node(cart, false);
         c.click_node(gate, true);
         assert_eq!(c.properties_card(), None, "no card for a multi-selection");
