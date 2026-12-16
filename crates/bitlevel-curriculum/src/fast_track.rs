@@ -388,7 +388,7 @@ pub fn doom_system_layer() -> SchematicGraph {
     for (label, kind, x, y) in devices {
         let id = place(&mut g, label, SchematicNodeKind::Device(kind), x, y);
         let bus = pin(&g, id, "bus").expect("device bus pin");
-        g.add_wire(bus, hub_devices, 32, Vec::new());
+        g.add_wire(hub_devices, bus, 32, Vec::new()); // hub → device: routes run left to right
     }
     for (name, _, width) in MEMORY_BUS_CPU_PINS {
         let at = pin(&g, hub, name).expect("hub cpu pin");

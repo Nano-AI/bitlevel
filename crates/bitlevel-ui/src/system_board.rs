@@ -39,6 +39,8 @@ const POLL: Duration = Duration::from_millis(100);
 const COMMAND_GRACE: Duration = Duration::from_millis(500);
 /// Cycle budget per kit program (the reference CPU needs well under 1M).
 const KIT_MAX_CYCLES: u64 = 2_000_000;
+/// Console lines the Terminal node shows (the newest that fit).
+const TERMINAL_LINES: usize = 40;
 /// One `x10 00000104` register cell in the CPU strip.
 const REG_CELL_W: f32 = 92.0;
 /// Below this zoom the Control and Cartridge buttons are hidden (too small to use).
@@ -626,7 +628,6 @@ fn sync(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp
     let board = app.controller.board_graph();
     let ram = device_node(board, |d| matches!(d, DeviceKind::Ram { .. }));
     let cart = device_node(board, |d| matches!(d, DeviceKind::Cartridge { .. }));
-    let term = device_node(board, |d| matches!(d, DeviceKind::Terminal { .. }));
     let map = device_map(board);
     // The CPU's own ports (spec 8c): inputs to drive, outputs to light.
     let mut own_inputs = Vec::new();
@@ -700,16 +701,12 @@ fn sync(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp
     let fresh = p.shown_updates != Some(p.status.updates);
     p.shown_updates = Some(p.status.updates);
     if fresh {
-        let console = p.status.console_tail.clone();
         let lamps: BTreeMap<String, LogicVec> = p
             .status
             .outputs
             .iter()
             .filter_map(|(name, &v)| Some((name.clone(), LogicVec::from_u64(v, *own_outputs.get(name)?))))
             .collect();
-        if let Some(term) = term {
-            app.controller.terminal_text.insert(term, console);
-        }
         app.controller.machine_outputs = lamps;
     }
 }
@@ -794,6 +791,7 @@ pub(crate) fn overlays(
             .cloned()
     };
     let screen = first(|d| matches!(d, DeviceKind::Screen { .. }));
+    let terminal = first(|d| matches!(d, DeviceKind::Terminal { .. }));
     let control = first(|d| matches!(d, DeviceKind::Control { .. }));
     let has_keyboard = first(|d| matches!(d, DeviceKind::Keyboard { .. })).is_some();
     let cartridge = first(|d| matches!(d, DeviceKind::Cartridge { .. }));
@@ -833,6 +831,28 @@ pub(crate) fn overlays(
                     )
                     .size_full(),
                 )
+                .into_any_element(),
+        );
+    }
+
+    // Terminal: the console's last lines at a readable size, newest at the bottom (the board
+    // paints its own text at the zoom's size, which a fitted board would hide).
+    if let Some(n) = terminal {
+        let (x, y, w, h) = body_rect(vp, &n);
+        let gutter = (44.0 + 6.0) * vp.zoom; // the `data` / `we` pin names
+        let lines: Vec<&str> = status.console_tail.lines().collect();
+        let tail = &lines[lines.len().saturating_sub(TERMINAL_LINES)..];
+        out.push(
+            div()
+                .absolute()
+                .left(px(x + gutter))
+                .top(px(y + 4.0 * vp.zoom))
+                .w(px((w - gutter - 6.0 * vp.zoom).max(0.0)))
+                .h(px((h - 8.0 * vp.zoom).max(0.0)))
+                .overflow_hidden()
+                .v_flex()
+                .justify_end()
+                .children(tail.iter().map(|l| mono_line(l.to_string(), theme::SIG_ONE)))
                 .into_any_element(),
         );
     }

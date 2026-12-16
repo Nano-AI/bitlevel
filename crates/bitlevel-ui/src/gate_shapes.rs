@@ -1455,12 +1455,14 @@ fn paint_panel_node(
         size(px((bounds.size.width.as_f32() - pad * 2.0).max(1.0)), bounds.size.height),
     );
     if !title.is_empty() {
+        // Titles stay at the 11 px floor while zoomed out (clipped to the node) so a fitted
+        // board still says what each part is.
         paint_text_block(
             window,
             cx,
             title,
             Bounds::new(inner.origin, size(inner.size.width, px(title_h))),
-            12.0 * zoom,
+            (12.0 * zoom).max(theme::T11),
             theme::mono_font(FontWeight::MEDIUM),
             scaled_rgba(theme::INK_2, a),
             TextBlockAlign::Center,
