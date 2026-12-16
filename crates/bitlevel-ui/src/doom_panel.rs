@@ -1,6 +1,7 @@
 //! The Doom machine on the board (Run Doom sandbox): a 320×200 screen, the console beside it,
-//! the CPU bus pads on its left edge, and Run / Reset / Load WAD… / Check my CPU. The player's
-//! CPU runs on [`DoomRunner`]'s thread; this view only polls its status while it runs.
+//! the CPU bus pads on its left edge, and Run / Reset / Fast run / Load WAD… / Check my CPU. The
+//! player's CPU runs on [`DoomRunner`]'s thread; this view only polls its status while it runs
+//! and repaints when the runner publishes a new one.
 
 use crate::app::{BitLevelApp, file_label};
 use crate::controller::EditorTab;
@@ -12,6 +13,7 @@ use bitlevel_core::{Netlist, NetlistHash};
 use bitlevel_sim::rv32_kit::test_kit;
 use bitlevel_sim::{Divergence, StoreEvent, TurboSim, check_cpu, is_wad};
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -22,7 +24,8 @@ use std::time::{Duration, Instant};
 
 const SCREEN_W: f32 = 320.0;
 const SCREEN_H: f32 = 200.0;
-/// Status poll while running; the runner publishes every ~60 ms and frames come ~2 s apart.
+/// Status poll while running; the runner publishes every ~30 ms (Fast run: every 250 ms) and
+/// frames come ~1 s apart.
 const POLL: Duration = Duration::from_millis(100);
 /// Keep polling this long after a command so its effect (e.g. Run starting) is picked up.
 const COMMAND_GRACE: Duration = Duration::from_millis(500);
@@ -272,9 +275,13 @@ fn send(
                     let Some(p) = app.doom.as_mut() else {
                         return false;
                     };
-                    p.status = p.runner.status();
+                    let status = p.runner.status();
+                    let fresh = status.updates != p.status.updates;
+                    p.status = status;
                     p.polling = p.status.running || p.last_command.elapsed() < COMMAND_GRACE;
-                    cx.notify();
+                    if fresh {
+                        cx.notify();
+                    }
                     p.polling
                 })
                 .unwrap_or(false);
@@ -562,6 +569,7 @@ pub fn render(
     };
 
     let running = status.running;
+    let fast_run = status.fast_run;
     let controls = div()
         .h_flex()
         .flex_wrap()
@@ -578,6 +586,20 @@ pub fn render(
             materials::plate_button("doom-reset", "Reset", PlateKind::Secondary, false).on_click(
                 cx.listener(|app, _, window, cx| send(app, DoomCommand::Reset, window, cx)),
             ),
+        )
+        .child(
+            materials::plate_button("doom-fast-run", "Fast run", PlateKind::Secondary, fast_run)
+                .tooltip(move |window, cx| {
+                    Tooltip::new(if fast_run {
+                        "Fast run is on: the CPU view and registers update when you pause"
+                    } else {
+                        "Turn on Fast run: skip live CPU updates while Doom runs"
+                    })
+                    .build(window, cx)
+                })
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    send(app, DoomCommand::SetFastRun(!fast_run), window, cx)
+                })),
         )
         .child(
             materials::plate_button("doom-load-wad", "Load WAD…", PlateKind::Secondary, false)
@@ -676,7 +698,10 @@ pub fn render(
                 .overflow_hidden()
                 .child(cpu_board),
         )
-        .child(render_cpu_strip(status.paused_view.as_ref()));
+        .child(render_cpu_strip(
+            status.paused_view.as_ref(),
+            status.running && status.fast_run,
+        ));
 
     div()
         .id("doom-board")
@@ -749,7 +774,8 @@ fn render_console(status: &DoomStatus) -> Div {
 }
 
 /// `pc` and `x0`..`x31` of the running (or stopped) CPU, wrapping to the board's width.
-fn render_cpu_strip(view: Option<&PausedView>) -> Div {
+/// `held`: Fast run is holding the values from the last stop.
+fn render_cpu_strip(view: Option<&PausedView>, held: bool) -> Div {
     let strip = materials::well()
         .h_flex()
         .flex_wrap()
@@ -766,7 +792,11 @@ fn render_cpu_strip(view: Option<&PausedView>) -> Div {
         );
     };
     let pc = view.pc.map_or("–".to_string(), |pc| format!("{pc:08x}"));
-    let strip = strip.child(mono_line(format!("pc {pc}"), theme::INK));
+    let strip = strip
+        .child(mono_line(format!("pc {pc}"), theme::INK))
+        .when(held, |s| {
+            s.child(mono_line("updates on Pause".into(), theme::INK_3))
+        });
     match view.regs {
         Some(regs) => {
             strip.children(regs.iter().enumerate().map(|(k, r)| {

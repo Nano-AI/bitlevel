@@ -130,10 +130,25 @@ enum Op {
         om: u64,
         off: u64,
     },
+    /// A 2-way mux on a 1-bit select: `out = sel ? b : a`.
+    Mux2 {
+        sel: u32,
+        a: u32,
+        b: u32,
+        out: u32,
+        om: u64,
+    },
     /// `table[sel]` is the slot for that select value; out-of-table selects read 0.
     Mux {
         sel: u32,
         table: Box<[u32]>,
+        out: u32,
+        om: u64,
+    },
+    /// An adder with no carry in or out: plain wrapping add.
+    Add2 {
+        a: u32,
+        b: u32,
         out: u32,
         om: u64,
     },
@@ -174,10 +189,12 @@ enum Op {
         out: u32,
         om: u64,
     },
+    /// `m` is the operand mask for width `w`.
     Shr {
         a: u32,
         b: u32,
         w: u32,
+        m: u64,
         out: u32,
         om: u64,
     },
@@ -212,9 +229,10 @@ enum Op {
         out: u32,
         om: u64,
     },
-    /// `(slot, shift)` pairs OR-ed together.
+    /// `(slot, mul)` pairs OR-ed together: `mul` is `1 << shift`, or the sum of those shifts
+    /// when one slot fills several (non-overlapping) places, as in sign extension.
     Concat {
-        parts: Box<[(u32, u32)]>,
+        parts: Box<[(u32, u64)]>,
         out: u32,
         om: u64,
     },
@@ -253,6 +271,89 @@ enum Op {
         addr: u32,
         out: u32,
     },
+}
+
+impl Op {
+    /// Calls `f(slot, is_output)` on every slot field (outputs first), for validation and the
+    /// compile-time optimizations.
+    fn visit_slots(&mut self, f: &mut impl FnMut(&mut u32, bool)) {
+        match self {
+            Op::Buf { a, out, .. }
+            | Op::Not { a, out, .. }
+            | Op::Slice { a, out, .. }
+            | Op::Qn { q: a, out, .. } => {
+                f(out, true);
+                f(a, false);
+            }
+            Op::And { a, b, out, .. }
+            | Op::Or { a, b, out, .. }
+            | Op::Xor { a, b, out, .. }
+            | Op::Nand { a, b, out, .. }
+            | Op::Nor { a, b, out, .. }
+            | Op::Xnor { a, b, out, .. }
+            | Op::Sub { a, b, out, .. }
+            | Op::Add2 { a, b, out, .. }
+            | Op::Mul { a, b, out, .. }
+            | Op::DivRem { a, b, out, .. }
+            | Op::Shl { a, b, out, .. }
+            | Op::Shr { a, b, out, .. }
+            | Op::Sar { a, b, out, .. }
+            | Op::Eq { a, b, out, .. }
+            | Op::Lt { a, b, out, .. }
+            | Op::Ltu { a, b, out, .. } => {
+                f(out, true);
+                f(a, false);
+                f(b, false);
+            }
+            Op::TriBuf { a, en, out, .. } | Op::Latch { en, d: a, out, .. } => {
+                f(out, true);
+                f(a, false);
+                f(en, false);
+            }
+            Op::Mux2 { sel, a, b, out, .. } => {
+                f(out, true);
+                f(sel, false);
+                f(a, false);
+                f(b, false);
+            }
+            Op::Mux {
+                sel, table, out, ..
+            } => {
+                f(out, true);
+                f(sel, false);
+                table.iter_mut().for_each(|t| f(t, false));
+            }
+            Op::Add {
+                a,
+                b,
+                cin,
+                out,
+                cout,
+                ..
+            } => {
+                f(out, true);
+                f(cout, true);
+                f(a, false);
+                f(b, false);
+                f(cin, false);
+            }
+            Op::Concat { parts, out, .. } => {
+                f(out, true);
+                parts.iter_mut().for_each(|(p, _)| f(p, false));
+            }
+            Op::Rom { addr, out, .. }
+            | Op::SramRead { addr, out, .. }
+            | Op::BusRead { addr, out } => {
+                f(out, true);
+                f(addr, false);
+            }
+            Op::AsyncReset { rst, rst_n, q, .. } => {
+                f(q, true);
+                f(rst, false);
+                f(rst_n, false);
+            }
+        }
+    }
 }
 
 /// Exact CPU bus contract: (name, direction, width).
@@ -322,6 +423,25 @@ pub struct TurboSim {
 
 fn reset_asserted(s: &[u64], rst: u32, rst_n: u32) -> bool {
     s[rst as usize] & 1 == 1 || s[rst_n as usize] & 1 == 0
+}
+
+/// Every op slot index is in range: the precondition for the unchecked accesses in `settle`.
+fn check_slots(ops: &mut [Op], n_slots: usize) -> Result<(), Vec<Diagnostic>> {
+    let mut bad = None;
+    for op in ops {
+        op.visit_slots(&mut |s, _| {
+            if *s as usize >= n_slots {
+                bad = Some(*s);
+            }
+        });
+    }
+    match bad {
+        Some(s) => Err(vec![err(
+            "TURBO-E6",
+            format!("internal: slot {s} is out of range ({n_slots} slots)"),
+        )]),
+        None => Ok(()),
+    }
 }
 
 fn err(code: &str, msg: String) -> Diagnostic {
@@ -501,10 +621,13 @@ impl TurboSim {
             names: HashMap::new(),
             cycle: 0,
         };
+        // Synthesizer temporaries (`__…`) aren't readable, so they may be optimized away.
         for (i, net) in nets.iter().enumerate() {
-            sim.names
-                .entry(net.name.clone())
-                .or_insert(i as u32 + FIRST_NET);
+            if !net.name.starts_with("__") {
+                sim.names
+                    .entry(net.name.clone())
+                    .or_insert(i as u32 + FIRST_NET);
+            }
         }
         for port in &netlist.ports {
             if let Some(&id) = netlist.port_nets.get(&port.name)
@@ -518,8 +641,189 @@ impl TurboSim {
                 }
             }
         }
+        sim.optimize(netlist);
+        check_slots(&mut sim.ops, sim.slots.len())?;
         sim.eval();
         Ok(sim)
+    }
+
+    /// Compile-time rewrites on the levelized ops: turn wide-enough `Buf`s into slot aliases
+    /// and drop ops nothing observable reads (ports, named nets, Dff/SRAM inputs, the bus).
+    fn optimize(&mut self, netlist: &Netlist) {
+        let n = self.slots.len();
+        let mut width = vec![1usize, 1, 64];
+        width.extend(netlist.nets.iter().map(|net| net.width.max(1)));
+        let mut kept = std::mem::take(&mut self.ops);
+
+        // 1. Aliasing. Slot values never exceed their net's width, so a `Buf` whose mask covers
+        // its input is a copy: readers of `out` read `a` instead.
+        let mut alias: Vec<u32> = (0..n as u32).collect();
+        kept.retain(|op| match *op {
+            Op::Buf { a, out, om } if om & mask(width[a as usize]) == mask(width[a as usize]) => {
+                alias[out as usize] = alias[a as usize];
+                false
+            }
+            _ => true,
+        });
+        let remap = |s: &mut u32| *s = alias[*s as usize];
+        for op in &mut kept {
+            op.visit_slots(&mut |s, _| remap(s));
+        }
+        for d in &mut self.dffs {
+            [&mut d.d, &mut d.en, &mut d.rst, &mut d.rst_n]
+                .into_iter()
+                .for_each(remap);
+        }
+        for w in &mut self.sram_writes {
+            [&mut w.we, &mut w.addr, &mut w.din]
+                .into_iter()
+                .for_each(remap);
+        }
+        if let Some(p) = &mut self.bus {
+            [
+                &mut p.imem_addr,
+                &mut p.dmem_addr,
+                &mut p.dmem_wdata,
+                &mut p.dmem_wmask,
+                &mut p.dmem_we,
+            ]
+            .into_iter()
+            .for_each(remap);
+        }
+        self.names.values_mut().for_each(remap);
+
+        // 2. Mux trees. A tree of 2-way muxes, each selected by one bit of the same net (as in a
+        // register-file read), becomes one table lookup indexed by those bits. The tree's inner
+        // muxes stay for any other reader; dead-logic removal drops them otherwise.
+        let mut producer = vec![usize::MAX; n];
+        for (i, op) in kept.iter_mut().enumerate() {
+            op.visit_slots(&mut |s, is_out| {
+                if is_out {
+                    producer[*s as usize] = i;
+                }
+            });
+        }
+        // `(base, k)` when `sel` is bit `k` of net `base`.
+        let bit_of = |sel: u32| match kept.get(producer[sel as usize])? {
+            Op::Slice { a, lo, om: 1, .. } => Some((*a, *lo)),
+            _ => None,
+        };
+        let mut absorbed = vec![false; kept.len()];
+        let mut fused: Vec<Option<(Option<Op>, Op)>> = vec![None; kept.len()];
+        for r in (0..kept.len()).rev() {
+            let Op::Mux2 { sel, out, om, .. } = kept[r] else {
+                continue;
+            };
+            let Some((base, _)) = bit_of(sel).filter(|_| !absorbed[r]) else {
+                continue;
+            };
+            // A tree node: (op index, select bit, slot when 0, slot when 1).
+            let node = |slot: u32| match kept.get(producer[slot as usize])? {
+                &Op::Mux2 {
+                    sel, a, b, om: o, ..
+                } if o == om => {
+                    let (nb, k) = bit_of(sel)?;
+                    (nb == base).then_some((producer[slot as usize], k, a, b))
+                }
+                _ => None,
+            };
+            let (mut inner, mut lo, mut hi, mut stack) = (Vec::new(), u32::MAX, 0, vec![out]);
+            // A 6-bit tree has at most 63 nodes; stop early on anything bigger (or shared).
+            while let Some(slot) = stack.pop().filter(|_| inner.len() < 64) {
+                if let Some((i, k, a, b)) = node(slot) {
+                    inner.push(i);
+                    (lo, hi) = (lo.min(k), hi.max(k));
+                    stack.extend([a, b]);
+                }
+            }
+            let span = hi - lo + 1;
+            if !(2..64).contains(&inner.len()) || span > 6 {
+                continue;
+            }
+            let table: Box<[u32]> = (0..1u64 << span)
+                .map(|v| {
+                    let mut slot = out;
+                    while let Some((_, k, a, b)) = node(slot) {
+                        slot = if v >> (k - lo) & 1 == 1 { b } else { a };
+                    }
+                    slot
+                })
+                .collect();
+            let (idx, slice) = if lo == 0 && width[base as usize] <= span as usize {
+                (base, None)
+            } else {
+                let idx = self.slots.len() as u32;
+                self.slots.push(0);
+                self.init.push(0);
+                let om = mask(span as usize);
+                (
+                    idx,
+                    Some(Op::Slice {
+                        a: base,
+                        lo,
+                        out: idx,
+                        om,
+                    }),
+                )
+            };
+            for i in inner {
+                absorbed[i] = true;
+            }
+            let mux = Op::Mux {
+                sel: idx,
+                table,
+                out,
+                om,
+            };
+            fused[r] = Some((slice, mux));
+        }
+        let kept: Vec<Op> = kept
+            .into_iter()
+            .zip(fused)
+            .flat_map(|(op, f)| match f {
+                Some((slice, mux)) => vec![slice, Some(mux)],
+                None => vec![Some(op)],
+            })
+            .flatten()
+            .collect();
+
+        // 3. Dead logic: walking backwards, keep an op only if something live reads an output.
+        let n = self.slots.len();
+        let mut live = vec![false; n];
+        let mut mark = |s: u32| live[s as usize] = true;
+        self.names.values().for_each(|&s| mark(s));
+        for d in &self.dffs {
+            [d.d, d.en, d.rst, d.rst_n].into_iter().for_each(&mut mark);
+        }
+        for w in &self.sram_writes {
+            [w.we, w.addr, w.din].into_iter().for_each(&mut mark);
+        }
+        if let Some(p) = self.bus {
+            [
+                p.imem_addr,
+                p.dmem_addr,
+                p.dmem_wdata,
+                p.dmem_wmask,
+                p.dmem_we,
+            ]
+            .into_iter()
+            .for_each(&mut mark);
+        }
+        let mut ops: Vec<Op> = Vec::with_capacity(kept.len());
+        for mut op in kept.into_iter().rev() {
+            let mut used = false;
+            op.visit_slots(&mut |s, is_out| used |= is_out && live[*s as usize]);
+            if used {
+                op.visit_slots(&mut |s, is_out| {
+                    if !is_out {
+                        live[*s as usize] = true;
+                    }
+                });
+                ops.push(op);
+            }
+        }
+        ops.reverse();
+        self.ops = ops;
     }
 
     /// Drive an input (or inout) port; the value is truncated to the port width. Returns `false`
@@ -534,7 +838,8 @@ impl TurboSim {
         }
     }
 
-    /// Current value of a port or net by name (e.g. `pc`, `x[5]`).
+    /// Current value of a port or net by name (e.g. `pc`, `x[5]`). Synthesizer temporaries
+    /// (`__…`) aren't readable.
     pub fn get(&self, net_or_port: &str) -> Option<u64> {
         self.names.get(net_or_port).map(|&s| self.slots[s as usize])
     }
@@ -595,9 +900,18 @@ impl TurboSim {
 
     fn settle<B: MemoryBus + ?Sized>(&mut self, mut bus: Option<&mut B>) {
         let s = &mut self.slots;
+        let n = s.len();
+        // Every slot read or written below (`v!` and the table/part lookups) is an index that
+        // `check_slots` proved `< slots.len()` when the sim was built; `slots` never changes
+        // length afterwards, so the bounds checks would never fire.
         macro_rules! v {
             ($i:expr) => {
-                s[*$i as usize]
+                *{
+                    let i = *$i as usize;
+                    debug_assert!(i < n);
+                    // SAFETY: see above.
+                    unsafe { s.get_unchecked_mut(i) }
+                }
             };
         }
         for op in &self.ops {
@@ -619,6 +933,11 @@ impl TurboSim {
                 } => {
                     v!(out) = if v!(en) & 1 == 1 { v!(a) & om } else { *off };
                 }
+                Op::Mux2 { sel, a, b, out, om } => {
+                    // Branch-free: the select is data, so a branch would mispredict.
+                    let pick = *a ^ ((*a ^ *b) & (v!(sel) as u32).wrapping_neg());
+                    v!(out) = v!(&pick) & om;
+                }
                 Op::Mux {
                     sel,
                     table,
@@ -627,7 +946,7 @@ impl TurboSim {
                 } => {
                     let i = v!(sel);
                     v!(out) = if i < table.len() as u64 {
-                        s[table[i as usize] as usize] & om
+                        v!(&table[i as usize]) & om
                     } else {
                         0
                     };
@@ -646,6 +965,7 @@ impl TurboSim {
                     v!(out) = sum as u64 & om;
                     v!(cout) = (sum >> *w) as u64 & 1;
                 }
+                Op::Add2 { a, b, out, om } => v!(out) = v!(a).wrapping_add(v!(b)) & om,
                 Op::Sub { a, b, out, om } => v!(out) = v!(a).wrapping_sub(v!(b)) & om,
                 Op::Mul { a, b, out, om } => v!(out) = v!(a).wrapping_mul(v!(b)) & om,
                 Op::DivRem {
@@ -667,10 +987,17 @@ impl TurboSim {
                         0
                     };
                 }
-                Op::Shr { a, b, w, out, om } => {
+                Op::Shr {
+                    a,
+                    b,
+                    w,
+                    m,
+                    out,
+                    om,
+                } => {
                     let sh = v!(b);
                     v!(out) = if sh < *w as u64 {
-                        ((v!(a) & mask(*w as usize)) >> sh) & om
+                        ((v!(a) & m) >> sh) & om
                     } else {
                         0
                     };
@@ -682,11 +1009,11 @@ impl TurboSim {
                 Op::Eq { a, b, m, out } => v!(out) = u64::from((v!(a) & m) == (v!(b) & m)),
                 Op::Lt { a, b, w, out } => v!(out) = u64::from(sx(v!(a), *w) < sx(v!(b), *w)),
                 Op::Ltu { a, b, m, out } => v!(out) = u64::from((v!(a) & m) < (v!(b) & m)),
-                Op::Slice { a, lo, out, om } => v!(out) = v!(a).checked_shr(*lo).unwrap_or(0) & om,
+                Op::Slice { a, lo, out, om } => v!(out) = (v!(a) >> lo) & om,
                 Op::Concat { parts, out, om } => {
                     let mut acc = 0;
-                    for &(p, sh) in parts.iter() {
-                        acc |= s[p as usize] << sh;
+                    for (p, mul) in parts.iter() {
+                        acc |= v!(p).wrapping_mul(*mul);
                     }
                     v!(out) = acc & om;
                 }
@@ -716,7 +1043,7 @@ impl TurboSim {
                     q,
                     value,
                 } => {
-                    if reset_asserted(s, *rst, *rst_n) {
+                    if v!(rst) & 1 == 1 || v!(rst_n) & 1 == 0 {
                         v!(q) = *value;
                     }
                 }
@@ -806,6 +1133,13 @@ impl<'a> Builder<'a> {
             .nets
             .get(id.0 as usize)
             .map(|n| (id.0 + FIRST_NET, n.width.max(1)))
+    }
+
+    /// Width of the net in `slot` (the constant slots are 1 bit).
+    fn slot_width(&self, slot: u32) -> usize {
+        slot.checked_sub(FIRST_NET)
+            .and_then(|i| self.netlist.nets.get(i as usize))
+            .map_or(1, |n| n.width.max(1))
     }
 
     /// First input pin present among `names` (the engine's `read_pin_val` fallback order).
@@ -935,16 +1269,16 @@ impl<'a> Builder<'a> {
                         .collect();
                     let mut ins = table.to_vec();
                     ins.push(sel);
-                    self.push(
-                        Op::Mux {
+                    let op = match *table {
+                        [a, b] if self.slot_width(sel) == 1 => Op::Mux2 { sel, a, b, out, om },
+                        _ => Op::Mux {
                             sel,
                             table,
                             out,
                             om,
                         },
-                        &ins,
-                        &[out],
-                    );
+                    };
+                    self.push(op, &ins, &[out]);
                 }
             }
             CellKind::Add => {
@@ -955,14 +1289,19 @@ impl<'a> Builder<'a> {
                         .find_map(|n| cell.outputs.get(*n))
                         .and_then(|&id| self.net(id))
                         .map_or(SINK, |(s, _)| s);
-                    let op = Op::Add {
-                        a,
-                        b,
-                        cin,
-                        w: w32,
-                        out,
-                        om: mask(w.min(nw)),
-                        cout,
+                    let om = mask(w.min(nw));
+                    let op = if cin == ZERO && cout == SINK {
+                        Op::Add2 { a, b, out, om }
+                    } else {
+                        Op::Add {
+                            a,
+                            b,
+                            cin,
+                            w: w32,
+                            out,
+                            om,
+                            cout,
+                        }
                     };
                     self.push(op, &[a, b, cin], &[out, cout]);
                 }
@@ -1000,6 +1339,7 @@ impl<'a> Builder<'a> {
                             a,
                             b,
                             w: w32,
+                            m: mask(w),
                             out,
                             om,
                         },
@@ -1043,17 +1383,14 @@ impl<'a> Builder<'a> {
                         .or_else(|| cell.outputs.values().nth(i));
                     if let Some((out, nw)) = id.and_then(|&id| self.net(id)) {
                         let (hi, lo) = (msb.max(lsb), msb.min(lsb));
-                        let lo32 = u32::try_from(lo).unwrap_or(u32::MAX);
-                        self.push(
-                            Op::Slice {
-                                a,
-                                lo: lo32,
-                                out,
-                                om: mask((hi - lo + 1).min(nw)),
-                            },
-                            &[a],
-                            &[out],
-                        );
+                        let om = mask((hi - lo + 1).min(nw));
+                        // Bits past 63 are always 0.
+                        match u32::try_from(lo) {
+                            Ok(lo) if lo < 64 => {
+                                self.push(Op::Slice { a, lo, out, om }, &[a], &[out])
+                            }
+                            _ => self.push(Op::Buf { a: ZERO, out, om }, &[ZERO], &[out]),
+                        }
                     }
                 }
             }
@@ -1062,11 +1399,14 @@ impl<'a> Builder<'a> {
                     (Some(&hi), Some(&lo)) => vec![hi, lo],
                     _ => cell.inputs.values().copied().collect(),
                 };
-                let mut parts = Vec::new();
+                let mut parts: Vec<(u32, u64)> = Vec::new();
                 let mut shift = 0;
                 for (slot, nw) in ids.iter().rev().filter_map(|&id| self.net(id)) {
                     if shift < 64 {
-                        parts.push((slot, shift as u32));
+                        match parts.iter_mut().find(|p| p.0 == slot) {
+                            Some(p) => p.1 = p.1.wrapping_add(1 << shift),
+                            None => parts.push((slot, 1 << shift)),
+                        }
                     }
                     shift += nw;
                 }
@@ -1298,6 +1638,46 @@ pub(crate) mod tests {
             endmodule
             "#,
         )
+    }
+
+    #[test]
+    fn out_of_range_slots_are_rejected() {
+        let mut ops = vec![Op::Buf {
+            a: FIRST_NET,
+            out: FIRST_NET + 1,
+            om: 1,
+        }];
+        assert!(check_slots(&mut ops, FIRST_NET as usize + 2).is_ok());
+        let errs = check_slots(&mut ops, FIRST_NET as usize + 1).expect_err("slot past the end");
+        assert_eq!(errs[0].code, "TURBO-E6");
+    }
+
+    /// A register-file read (a tree of 2-way muxes on the bits of `sel`) becomes one table
+    /// lookup, the `Buf` behind `y_copy` becomes an alias, and both still match the engine.
+    #[test]
+    fn mux_tree_fuses_and_named_nets_stay_readable() {
+        let nl = synth(
+            r#"
+            module rf(input clk, input [2:0] sel, input [7:0] d, input we,
+                      output [7:0] y, output [7:0] y2);
+                reg [7:0] r [0:7];
+                wire [7:0] y_copy = r[sel];
+                always @(posedge clk) if (we) r[sel] <= d;
+                assign y = y_copy;
+                assign y2 = r[sel ^ 3'd5];
+            endmodule
+            "#,
+        );
+        let sim = TurboSim::compile(&nl).unwrap_or_else(|d| panic!("{d:?}"));
+        let tables = sim
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Mux { table, .. } if table.len() == 8))
+            .count();
+        assert_eq!(tables, 2, "{:#?}", sim.ops);
+        assert!(!sim.ops.iter().any(|op| matches!(op, Op::Buf { .. })));
+        assert!(sim.get("y_copy").is_some() && sim.get("r[5]").is_some());
+        assert!(assert_matches_engine(&nl, 200, 7) > 100);
     }
 
     #[test]

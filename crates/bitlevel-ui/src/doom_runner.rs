@@ -1,6 +1,7 @@
 //! Runs the player's CPU against the Doom machine on a background thread. The UI sends
 //! [`DoomCommand`]s and polls a [`DoomStatus`] snapshot; the thread owns the `TurboSim` and the
-//! `DoomMachine` and runs in 100k-cycle chunks while running.
+//! `DoomMachine` and runs in chunks while running: 100k cycles, or with Fast run on (the
+//! default) about 100 ms of work, with status going out at most 4 times a second.
 
 use bitlevel_core::Netlist;
 use bitlevel_sim::rv32_kit::doom_cartridge;
@@ -14,8 +15,14 @@ use std::time::{Duration, Instant};
 /// 3.8M cycles on the reference CPU, so at 100 MHz each drawn frame advances about one game tic
 /// (1/35 s) and Doom never spirals into catch-up tics. Tests keep the 1 MHz default.
 pub const DOOM_NOMINAL_HZ: u64 = 100_000_000;
-/// Cycles between command checks and status updates (~60 ms on the reference CPU).
+/// Cycles between command checks and status updates with Fast run off (~30 ms on the
+/// reference CPU); also Fast run's chunk until the first MHz reading.
 const CHUNK: u64 = 100_000;
+/// Fast run: seconds of work per chunk (sized from the measured MHz), its upper bound in
+/// cycles, and the shortest gap between status updates while running.
+const FAST_CHUNK_SECS: f64 = 0.1;
+const FAST_CHUNK_MAX: u64 = 100_000_000;
+const FAST_PUBLISH_EVERY: Duration = Duration::from_millis(250);
 /// No frame flip for this many cycles: the panel suggests "Check my CPU".
 pub const STALL_THRESHOLD: u64 = 50_000_000;
 /// MHz and frames/s are averaged over this window.
@@ -35,6 +42,9 @@ pub enum DoomCommand {
     },
     /// A valid WAD reboots the machine with it; anything else sets `error` and changes nothing.
     LoadWad(Vec<u8>),
+    /// Fast run (on by default): bigger chunks, status at most 4×/s, and the PC/registers
+    /// read back only while stopped.
+    SetFastRun(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -49,9 +59,12 @@ pub struct DoomStatus {
     pub running: bool,
     pub error: Option<String>,
     pub cycles_since_frame: u64,
-    /// CPU readback, refreshed with every status update (running or stopped); `None` before a
-    /// CPU is started.
+    /// CPU readback, `None` before a CPU is started. Refreshed with every status update, but
+    /// with Fast run on only while stopped (it holds still while running).
     pub paused_view: Option<PausedView>,
+    pub fast_run: bool,
+    /// Counts status updates: the panel repaints only when it moves.
+    pub updates: u64,
 }
 
 impl Default for DoomStatus {
@@ -67,6 +80,8 @@ impl Default for DoomStatus {
             error: None,
             cycles_since_frame: 0,
             paused_view: None,
+            fast_run: true,
+            updates: 0,
         }
     }
 }
@@ -197,6 +212,10 @@ struct Worker {
     fps: f64,
     /// Frame count whose framebuffer was last published.
     published_frames: Option<u64>,
+    fast_run: bool,
+    /// When status last went out, with the `(running, fast_run)` it showed.
+    published: (Instant, bool, bool),
+    updates: u64,
 }
 
 fn boot_machine(wad: &[u8]) -> DoomMachine {
@@ -222,6 +241,9 @@ impl Worker {
             mhz: 0.0,
             fps: 0.0,
             published_frames: None,
+            fast_run: true,
+            published: (Instant::now(), false, true),
+            updates: 0,
         }
     }
 
@@ -243,7 +265,28 @@ impl Worker {
                 Some(c) => self.handle(c),
                 None => self.run_chunk(),
             }
-            self.publish();
+            if self.publish_due() {
+                self.publish();
+            }
+        }
+    }
+
+    /// Always with Fast run off or while stopped; while running with Fast run on, at most
+    /// every [`FAST_PUBLISH_EVERY`] unless running or Fast run just changed.
+    fn publish_due(&self) -> bool {
+        let (at, running, fast_run) = self.published;
+        !self.fast_run
+            || !self.running
+            || (running, fast_run) != (self.running, self.fast_run)
+            || at.elapsed() >= FAST_PUBLISH_EVERY
+    }
+
+    /// Cycles to run before checking for commands again.
+    fn chunk(&self) -> u64 {
+        if self.fast_run && self.mhz > 0.0 {
+            ((self.mhz * 1e6 * FAST_CHUNK_SECS) as u64).clamp(CHUNK, FAST_CHUNK_MAX)
+        } else {
+            CHUNK
         }
     }
 
@@ -297,6 +340,7 @@ impl Worker {
                 }
                 Err(e) => self.error = Some(e),
             },
+            DoomCommand::SetFastRun(on) => self.fast_run = on,
         }
     }
 
@@ -315,11 +359,12 @@ impl Worker {
     }
 
     fn run_chunk(&mut self) {
+        let chunk = self.chunk();
         let Some(sim) = &mut self.sim else {
             self.running = false;
             return;
         };
-        sim.run_cpu(&mut self.machine, CHUNK);
+        sim.run_cpu(&mut self.machine, chunk);
         if self.machine.halted().is_some() {
             self.running = false;
         }
@@ -346,7 +391,10 @@ impl Worker {
         while !console.is_char_boundary(cut) {
             cut += 1;
         }
-        let paused_view = self.sim.as_ref().map(PausedView::read);
+        let live_view = !(self.fast_run && self.running);
+        let paused_view = live_view.then(|| self.sim.as_ref().map(PausedView::read));
+        self.updates += 1;
+        self.published = (Instant::now(), self.running, self.fast_run);
         let Ok(mut s) = self.shared.lock() else {
             return;
         };
@@ -361,7 +409,11 @@ impl Worker {
         s.running = self.running;
         s.error = self.error.clone();
         s.cycles_since_frame = self.machine.cycles() - self.last_frame.1;
-        s.paused_view = paused_view;
+        if let Some(view) = paused_view {
+            s.paused_view = view;
+        }
+        s.fast_run = self.fast_run;
+        s.updates = self.updates;
     }
 }
 
@@ -484,9 +536,11 @@ mod tests {
 
     #[test]
     fn loading_a_wad_while_running_keeps_the_runner_alive() {
+        // A CPU that never halts: Doom on the reference CPU gives up on a 4-byte WAD within
+        // ~600k cycles, before the first 0.5 s MHz reading in a release build.
         let runner = DoomRunner::new();
-        runner.send(DoomCommand::Start(reference_cpu()));
-        runner.send(DoomCommand::LoadWad(b"IWAD".to_vec())); // no halt: Doom finds a (tiny) WAD
+        runner.send(DoomCommand::Start(synth("rv32_core", LOOPING_CPU)));
+        runner.send(DoomCommand::LoadWad(b"IWAD".to_vec()));
         runner.send(DoomCommand::Run);
         let s = wait(&runner, Duration::from_secs(30), |s| s.mhz > 0.0);
         assert!(s.mhz > 0.0, "{s:#?}");
@@ -498,6 +552,29 @@ mod tests {
         let s = wait(&runner, Duration::from_secs(10), |s| !s.running);
         assert!(!s.running, "runner stopped answering: {s:#?}");
         assert!(s.mhz < 1000.0, "mhz {}", s.mhz);
+    }
+
+    #[test]
+    fn fast_run_throttles_status() {
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::Start(synth("rv32_core", LOOPING_CPU)));
+        runner.send(DoomCommand::Run);
+        let s = wait(&runner, Duration::from_secs(10), |s| s.running);
+        assert!(s.running && s.fast_run, "{s:#?}");
+        std::thread::sleep(Duration::from_secs(1));
+        let fast = runner.status().updates - s.updates;
+        assert!(fast <= 5, "{fast} status updates in 1 s of Fast run");
+
+        runner.send(DoomCommand::SetFastRun(false));
+        let s = wait(&runner, Duration::from_secs(10), |s| !s.fast_run);
+        assert!(!s.fast_run && s.running, "{s:#?}");
+        std::thread::sleep(Duration::from_secs(1));
+        let slow = runner.status().updates - s.updates;
+        assert!(
+            slow > 5,
+            "only {slow} status updates in 1 s with Fast run off"
+        );
+        runner.send(DoomCommand::Pause);
     }
 
     #[test]
