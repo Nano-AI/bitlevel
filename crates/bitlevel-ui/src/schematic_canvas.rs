@@ -356,6 +356,23 @@ pub(crate) fn compute_fit_viewport(
     }
 }
 
+/// Viewport a board opens with: the whole board (plus the mission machine at `device`). On a
+/// Verilog board whose circuit is too big for that to stay readable, the player's parts instead
+/// (the Editor and a machine built from nodes); the circuit then runs on past the right edge.
+pub(crate) fn open_fit_viewport(
+    ctrl: &crate::controller::GameController,
+    device: Option<(Vec2, Vec2)>,
+    canvas_size: Size<Pixels>,
+) -> Viewport {
+    /// Below this the parts' titles and buttons get hard to use.
+    const READABLE_ZOOM: f32 = 0.6;
+    let whole = compute_fit_viewport(ctrl.board_graph(), device, canvas_size, 1.0);
+    if whole.zoom < READABLE_ZOOM && ctrl.is_layered() && !ctrl.layer.nodes.is_empty() {
+        return compute_fit_viewport(&ctrl.layer, None, canvas_size, 1.0);
+    }
+    whole
+}
+
 /// Place the machine device (footprint `dev_size`) to the right of the mission output ports,
 /// vertically centered on them, so the outputs read as terminals on its left edge.
 /// Returns world `(top_left, size)`.
@@ -2702,8 +2719,7 @@ pub fn render(
         let rect = device
             .as_ref()
             .map(|d| device_world_rect(app.controller.board_graph(), d.world_size()));
-        app.controller.viewport =
-            compute_fit_viewport(app.controller.board_graph(), rect, canvas_bounds.size, 1.0);
+        app.controller.viewport = open_fit_viewport(&app.controller, rect, canvas_bounds.size);
         ui_state.update(cx, |s, _| s.autofit_pending = false);
     }
 

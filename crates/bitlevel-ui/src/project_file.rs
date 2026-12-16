@@ -228,6 +228,12 @@ impl ProjectFile {
         if self.inputs.values().any(|v| v.width() > MAX_WIDTH) {
             return Err(ProjectError::Damaged);
         }
+        // Key bindings: only port names and key names that could be real, and not too many.
+        self.port_keys = std::mem::take(&mut self.port_keys)
+            .into_iter()
+            .filter(|(port, key)| port_name_ok(port) && key_name_ok(key))
+            .take(MAX_PORT_KEYS)
+            .collect();
         Ok(self)
     }
 }
@@ -251,6 +257,21 @@ pub fn ic_refs_in_def(def: &CustomComponentDef) -> Vec<ComponentRef> {
         _ => None,
     }));
     refs
+}
+
+/// Most key bindings a project keeps.
+const MAX_PORT_KEYS: usize = 64;
+
+/// A Verilog port name: `[A-Za-z_][A-Za-z0-9_]*`, at most 64 characters.
+fn port_name_ok(name: &str) -> bool {
+    name.len() <= 64
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A key name as the keyboard reports it (`a`, `space`, `f1`, `-`): visible ASCII, at most 16.
+fn key_name_ok(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 16 && key.chars().all(|c| c.is_ascii_graphic())
 }
 
 fn clamp_chars(s: &str, max: usize) -> String {
@@ -529,6 +550,31 @@ mod tests {
             layer: None,
             port_keys: BTreeMap::new(),
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn key_bindings_from_a_file_are_sanitized() {
+        let mut project = sample_project();
+        project.port_keys = BTreeMap::from([
+            ("go".to_string(), "space".to_string()),
+            ("fire_1".to_string(), "f".to_string()),
+            ("bad name".to_string(), "a".to_string()),
+            ("x".repeat(65), "a".to_string()),
+            ("jump".to_string(), "a\u{7}".to_string()),
+            ("left".to_string(), "k".repeat(17)),
+            ("up".to_string(), String::new()),
+        ]);
+        for i in 0..100 {
+            project.port_keys.insert(format!("p{i:03}"), "q".into());
+        }
+        let back = ProjectFile::from_json(&project.to_json()).unwrap();
+        assert_eq!(back.port_keys.get("go").map(String::as_str), Some("space"));
+        assert_eq!(back.port_keys.get("fire_1").map(String::as_str), Some("f"));
+        for dropped in ["bad name", "jump", "left", "up"] {
+            assert!(!back.port_keys.contains_key(dropped), "{dropped}");
+        }
+        assert!(!back.port_keys.contains_key(&"x".repeat(65)));
+        assert_eq!(back.port_keys.len(), MAX_PORT_KEYS);
     }
 
     #[::core::prelude::v1::test]

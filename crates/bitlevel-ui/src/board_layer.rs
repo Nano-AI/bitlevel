@@ -100,10 +100,14 @@ pub fn merge(
         if board.node(port).is_none_or(|n| n.pins.is_empty()) {
             continue;
         }
+        // Left pin first: the board's router draws left-to-right wires cleanly.
+        let port_pin = PinId { node: port, index: 0 };
+        let x = |p: PinId| board.pin_world_pos(p).map_or(0.0, |v| v.x);
+        let (from, to) = if x(port_pin) <= x(pin) { (port_pin, pin) } else { (pin, port_pin) };
         board.wires.push(Wire {
             id: link_wire_id(t.id),
-            from: PinId { node: port, index: 0 },
-            to: pin,
+            from,
+            to,
             width: t.width,
             waypoints: Vec::new(),
             net_name: Some(t.net_name.clone()),

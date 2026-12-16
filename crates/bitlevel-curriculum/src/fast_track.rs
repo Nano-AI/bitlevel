@@ -355,9 +355,11 @@ endmodule
     }
 }
 
-/// The Run Doom board around the synthesized CPU (which the bench draws right of the Editor):
-/// the Editor, the Memory bus hub with every CPU bus port linked in by name (tunnels), and the
-/// reference map's devices wired to the hub. Ids start at [`LAYER_ID_BASE`].
+/// The Run Doom board around the synthesized CPU, which the bench draws right of the Editor and
+/// which grows right and down from there. The machine sits where that growth never reaches:
+/// the Memory bus hub and the small devices under the Editor, Screen / Terminal / Control left
+/// of it. Every CPU bus port is linked into the hub by name (tunnels); every device is wired to
+/// the hub. Ids start at [`LAYER_ID_BASE`].
 pub fn doom_system_layer() -> SchematicGraph {
     let mut g = SchematicGraph::with_id_base("sandbox_doom", LAYER_ID_BASE);
     let place = |g: &mut SchematicGraph, label: &str, kind: SchematicNodeKind, x: f32, y: f32| {
@@ -369,16 +371,18 @@ pub fn doom_system_layer() -> SchematicGraph {
     };
     use DeviceKind as D;
     place(&mut g, "ED1", SchematicNodeKind::Editor { language: EditorLanguage::Verilog }, 0.0, 0.0);
-    // The starter CPU is drawn at x 544..1136, y 0..288 (a bigger CPU pushes the parts right).
-    let hub = place(&mut g, "BUS1", SchematicNodeKind::Device(D::MemoryBus), 1232.0, 64.0);
+    // Wires run left to right (device `bus` pin → hub, hub → CPU). The hub's `devices` pin is at
+    // (288, 512): every wire reaches it along y = 512, above the small devices; the big ones'
+    // wires turn at x = -48, between the two columns.
+    let hub = place(&mut g, "BUS1", SchematicNodeKind::Device(D::MemoryBus), 288.0, 480.0);
     let devices = [
-        ("CTRL1", D::Control { halt: 0x3000_0014 }, 0.0, 480.0),
-        ("SCR1", D::Screen { base: 0x2000_0000, flip: 0x3000_000C }, 1488.0, 0.0),
-        ("TERM1", D::Terminal { base: 0x3000_0000 }, 1488.0, 288.0),
-        ("RAM1", D::Ram { base: 0 }, 544.0, 576.0),
-        ("CART1", D::Cartridge { base: 0x1000_0000, size_reg: 0x3000_0010 }, 784.0, 576.0),
-        ("TMR1", D::Timer { base: 0x3000_0008 }, 1024.0, 576.0),
-        ("KBD1", D::Keyboard { base: 0x3000_0004 }, 1216.0, 576.0),
+        ("SCR1", D::Screen { base: 0x2000_0000, flip: 0x3000_000C }, -736.0, 0.0),
+        ("TERM1", D::Terminal { base: 0x3000_0000 }, -736.0, 288.0),
+        ("CTRL1", D::Control { halt: 0x3000_0014 }, -736.0, 496.0),
+        ("RAM1", D::Ram { base: 0 }, -16.0, 544.0),
+        ("CART1", D::Cartridge { base: 0x1000_0000, size_reg: 0x3000_0010 }, -16.0, 656.0),
+        ("TMR1", D::Timer { base: 0x3000_0008 }, 32.0, 768.0),
+        ("KBD1", D::Keyboard { base: 0x3000_0004 }, -16.0, 864.0),
     ];
     let pin = |g: &SchematicGraph, node, name: &str| {
         let index = g.node(node)?.pins.iter().position(|p| p.name == name)? as u16;
@@ -388,7 +392,7 @@ pub fn doom_system_layer() -> SchematicGraph {
     for (label, kind, x, y) in devices {
         let id = place(&mut g, label, SchematicNodeKind::Device(kind), x, y);
         let bus = pin(&g, id, "bus").expect("device bus pin");
-        g.add_wire(hub_devices, bus, 32, Vec::new()); // hub → device: routes run left to right
+        g.add_wire(bus, hub_devices, 32, Vec::new()); // device → hub: routes run left to right
     }
     for (name, _, width) in MEMORY_BUS_CPU_PINS {
         let at = pin(&g, hub, name).expect("hub cpu pin");

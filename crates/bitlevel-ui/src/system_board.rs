@@ -439,11 +439,13 @@ fn run(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>
 
 /// Run the RV32IM kit against the player's CPU on a background task (also ⌘⏎ here).
 pub(crate) fn check_my_cpu(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) {
-    if app
-        .system
-        .as_ref()
-        .is_none_or(|p| matches!(p.check, KitCheck::Running))
-    {
+    let Some(p) = app.system.as_ref() else {
+        // No Memory bus or Control left on the board: say what's missing.
+        let why = no_machine_sentence(app.controller.board_graph());
+        app.set_status(why, true, cx);
+        return;
+    };
+    if matches!(p.check, KitCheck::Running) {
         return;
     }
     let Some((netlist, _)) = current_cpu(app, cx) else {
@@ -657,18 +659,24 @@ fn sync(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp
     if let Ok(map) = map {
         let want = (map, program_file);
         if p.configured.as_ref() != Some(&want) {
-            // ponytail: the RAM program is read on the UI thread (programs are small); read it in
-            // the background if people load big ones.
-            let program = match &want.1 {
-                Some(path) => std::fs::read(path).unwrap_or_default(),
-                None if doom => doom_cartridge().to_vec(),
-                None => Vec::new(),
-            };
-            p.runner.send(DoomCommand::Configure {
-                map: want.0.clone(),
-                program,
-            });
-            p.configured = Some(want);
+            p.configured = Some(want.clone());
+            // The program file is read off the UI thread; a newer machine wins over a slow read.
+            let file = want.1.clone();
+            let read = cx
+                .background_executor()
+                .spawn(async move { machine_program(file.as_deref(), doom) });
+            cx.spawn_in(window, async move |this, cx| {
+                let program = read.await;
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(p) = app.system.as_mut()
+                        && p.configured.as_ref() == Some(&want)
+                    {
+                        p.runner.send(DoomCommand::Configure { map: want.0, program });
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
     }
     for (name, v) in inputs {
@@ -709,6 +717,44 @@ fn sync(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp
             .collect();
         app.controller.machine_outputs = lamps;
     }
+}
+
+/// The program RAM starts with: the RAM node's file, else Doom's program on Run Doom, else
+/// nothing. An unreadable file gives an empty RAM.
+fn machine_program(file: Option<&Path>, doom: bool) -> Vec<u8> {
+    match file {
+        Some(path) => std::fs::read(path).unwrap_or_default(),
+        None if doom => doom_cartridge().to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// Kit results as the Control shows them: one summary line, then the first failure's reason.
+fn kit_summary(lines: &[KitLine]) -> (String, bool, Option<String>) {
+    let passed = lines.iter().filter(|l| l.passed).count();
+    let all = passed == lines.len();
+    let summary = if all {
+        format!("All {} test groups pass", lines.len())
+    } else {
+        format!("{passed} of {} test groups pass", lines.len())
+    };
+    let first_fail = lines
+        .iter()
+        .find(|l| !l.passed)
+        .map(|l| format!("{}: {}", l.group, l.why.as_deref().unwrap_or("failed")));
+    (summary, all, first_fail)
+}
+
+/// Whether the Cartridge's button fits inside its node at this size on screen.
+fn cartridge_button_fits(w: f32, h: f32) -> bool {
+    w >= 104.0 && h >= 56.0
+}
+
+/// Why ⌘⏎ / Check my CPU can't run on a board without a machine, in plain words.
+pub(crate) fn no_machine_sentence(board: &SchematicGraph) -> String {
+    device_map(board)
+        .err()
+        .unwrap_or_else(|| "Place a Control to run your CPU.".into())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -859,7 +905,7 @@ pub(crate) fn overlays(
 
     // Control: Run / Pause, Reset, Fast run, Check my CPU, the readout and what to fix.
     if let Some(n) = control.filter(|_| vp.zoom >= BUTTONS_MIN_ZOOM) {
-        let (x, y, w, _) = body_rect(vp, &n);
+        let (x, y, w, h) = body_rect(vp, &n);
         let running = status.running;
         let fast_run = status.fast_run;
         let stop = |b: Stateful<Div>| b.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -928,24 +974,27 @@ pub(crate) fn overlays(
                 .left(px(x))
                 .top(px(y))
                 .w(px(w))
+                .h(px(h))
+                .overflow_hidden() // everything stays inside the Control node
                 .v_flex()
                 .gap_1p5()
                 .child(buttons)
                 .when(status.cycles > 0, |c| {
                     c.child(mono_line(readout(&status), theme::INK_2))
                 })
+                .children(check_view)
                 .when_some(error, |c, e| c.child(note(e, theme::SIG_X)))
                 .when_some(stall, |c, s| c.child(note(s, theme::AMBER)))
                 .when_some(wad_hint, |c, s| c.child(note(s, theme::INK_3)))
                 .when_some(keys_hint, |c, (s, col)| c.child(note(s.into(), col)))
-                .children(check_view)
                 .into_any_element(),
         );
     }
 
     // Cartridge: Load WAD… (any file elsewhere: Load file… on its card); drop a file on it.
-    if let Some(n) = cartridge.filter(|_| vp.zoom >= BUTTONS_MIN_ZOOM) {
+    if let Some(n) = cartridge {
         let (x, y, w, h) = node_rect(vp, &n);
+        let fits = vp.zoom >= BUTTONS_MIN_ZOOM && cartridge_button_fits(w, h);
         let label = if doom { "Load WAD…" } else { "Load file…" };
         let id = n.id;
         out.push(
@@ -956,12 +1005,14 @@ pub(crate) fn overlays(
                 .top(px(y))
                 .w(px(w))
                 .h(px(h))
+                .overflow_hidden()
                 .on_drop(cx.listener(|app, paths: &ExternalPaths, window, cx| {
                     if let Some(path) = paths.paths().first() {
                         drop_on_cartridge(app, path, window, cx);
                     }
                 }))
-                .child(
+                // Too small for the button: double-click the node or use its card instead.
+                .when(fits, |d| d.child(
                     div().absolute().right(px(8.0 * vp.zoom)).bottom(px(8.0 * vp.zoom)).child(
                         materials::plate_button("sys-load-cart", label, PlateKind::Secondary, false)
                             .h(px(24.0))
@@ -974,7 +1025,7 @@ pub(crate) fn overlays(
                                 }
                             })),
                     ),
-                )
+                ))
                 .into_any_element(),
         );
     }
@@ -1047,57 +1098,23 @@ fn render_cpu_strip(view: Option<&PausedView>, held: bool) -> Div {
     }
 }
 
+/// The kit result inside the Control: a summary and the first failure (it must fit the node).
 fn render_check(check: &KitCheck) -> Option<Div> {
     let KitCheck::Done(result) = check else {
         return None;
     };
-    let lines = match result {
-        Err(e) => {
-            return Some(
-                div()
-                    .text_size(px(theme::T13))
-                    .text_color(rgb(theme::SIG_X))
-                    .child(e.clone()),
-            );
+    let text = |s: String, color: u32| div().text_size(px(theme::T13)).text_color(rgb(color)).child(s);
+    Some(match result {
+        Err(e) => div().child(text(e.clone(), theme::SIG_X)),
+        Ok(lines) => {
+            let (summary, all, first_fail) = kit_summary(lines);
+            div()
+                .v_flex()
+                .gap_0p5()
+                .child(text(summary, if all { theme::SIG_ONE } else { theme::SIG_X }))
+                .when_some(first_fail, |d, why| d.child(text(why, theme::INK_2)))
         }
-        Ok(lines) => lines,
-    };
-    Some(div().v_flex().gap_0p5().children(lines.iter().map(|l| {
-        let (word, color) = if l.passed {
-            ("pass", theme::SIG_ONE)
-        } else {
-            ("fail", theme::SIG_X)
-        };
-        div()
-            .h_flex()
-            .items_start()
-            .gap_2()
-            .text_size(px(theme::T13))
-            .child(
-                div()
-                    .w(px(56.0))
-                    .flex_shrink_0()
-                    .font(theme::mono_font(FontWeight::NORMAL))
-                    .text_color(rgb(theme::INK_2))
-                    .child(l.group),
-            )
-            .child(
-                div()
-                    .w(px(32.0))
-                    .flex_shrink_0()
-                    .text_color(rgb(color))
-                    .child(word),
-            )
-            .when_some(l.why.clone(), |row, why| {
-                row.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(rgb(theme::INK_2))
-                        .child(why),
-                )
-            })
-    })))
+    })
 }
 
 #[cfg(test)]
@@ -1165,14 +1182,87 @@ mod tests {
         }
         // The whole system fits a 1440×900 window (parts tray folded, 52 px top bar) at a zoom
         // where node titles still draw (0.6).
-        let vp = crate::schematic_canvas::compute_fit_viewport(
+        let vp = crate::schematic_canvas::open_fit_viewport(
+            &c,
+            None,
+            size(px(1440.0 - 14.0), px(900.0 - 52.0)),
+        );
+        assert!(vp.zoom >= 0.6, "fit zoom {}", vp.zoom);
+        assert_eq!(vp, crate::schematic_canvas::compute_fit_viewport(
             board,
             None,
             size(px(1440.0 - 14.0), px(900.0 - 52.0)),
             1.0,
-        );
-        assert!(vp.zoom >= 0.6, "fit zoom {}", vp.zoom);
+        ), "the starter system opens whole, CPU included");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The main play path (`--sandbox 4 --solved`): the reference CPU is a huge circuit, but the
+    /// machine doesn't move and the board opens on it with its buttons drawn.
+    #[::core::prelude::v1::test]
+    fn doom_preset_is_prewired_with_the_reference_cpu() {
+        let (mut c, dir) = doom("prewired_solved");
+        let before: Vec<_> = c.layer.nodes.iter().map(|n| n.position).collect();
+        c.load_reference_solution();
+        assert!(c.synth_error.is_none(), "{:?}", c.synth_error);
+        let after: Vec<_> = c.layer.nodes.iter().map(|n| n.position).collect();
+        assert_eq!(after, before, "circuit growth never moves the machine");
+        assert_eq!(device_map(c.board_graph()), Ok(DeviceMap::reference()));
+        let (lo, hi) = c.circuit_rect().unwrap();
+        for n in &c.layer.nodes {
+            let clear = n.position.x + n.size.x <= lo.x || n.position.y >= hi.y || n.position.x >= hi.x;
+            assert!(clear, "{} overlaps the CPU", n.label);
+        }
+        let (w, h) = (1440.0 - 14.0, 900.0 - 52.0);
+        let vp = crate::schematic_canvas::open_fit_viewport(&c, None, size(px(w), px(h)));
+        assert!(vp.zoom >= BUTTONS_MIN_ZOOM, "opens at zoom {}", vp.zoom);
+        for n in c.layer.nodes.iter().filter(|n| matches!(n.kind, SchematicNodeKind::Device(_))) {
+            let (x, y, nw, nh) = node_rect(vp, n);
+            assert!(x >= 0.0 && y >= 0.0 && x + nw <= w && y + nh <= h, "{} off screen", n.label);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn no_machine_left_says_what_is_missing() {
+        let (mut c, dir) = doom("no_machine");
+        let hub = node_of(&c, |k| matches!(k, SchematicNodeKind::Device(DeviceKind::MemoryBus)));
+        let ctrl = node_of(&c, |k| matches!(k, SchematicNodeKind::Device(DeviceKind::Control { .. })));
+        c.delete_nodes(&[hub, ctrl]);
+        assert!(!has_machine(c.board_graph()));
+        assert_eq!(no_machine_sentence(c.board_graph()), "Place a Memory bus and wire the CPU to it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn ram_program_comes_from_its_file_or_the_preset() {
+        let dir = std::env::temp_dir().join(format!("bitlevel_ram_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prog.bin");
+        std::fs::write(&file, [1u8, 2, 3]).unwrap();
+        assert_eq!(machine_program(Some(&file), true), vec![1, 2, 3]);
+        assert_eq!(machine_program(None, true), doom_cartridge().to_vec());
+        assert!(machine_program(None, false).is_empty());
+        assert!(machine_program(Some(&dir.join("missing.bin")), true).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn control_and_cartridge_stay_inside_their_nodes() {
+        let line = |group, passed, why: Option<&str>| KitLine { group, passed, why: why.map(Into::into) };
+        let (s, all, fail) = kit_summary(&[line("alu", true, None), line("branch", true, None)]);
+        assert_eq!((s.as_str(), all, fail), ("All 2 test groups pass", true, None));
+        let (s, all, fail) = kit_summary(&[
+            line("alu", true, None),
+            line("load", false, Some("At store #1, …")),
+            line("mul", false, None),
+        ]);
+        assert_eq!(s, "1 of 3 test groups pass");
+        assert!(!all);
+        assert_eq!(fail.as_deref(), Some("load: At store #1, …"));
+        // Cartridge 208×80 world units: the button shows at the fitted zoom, not when tiny.
+        assert!(cartridge_button_fits(208.0 * 0.8, 80.0 * 0.8));
+        assert!(!cartridge_button_fits(208.0 * 0.45, 80.0 * 0.45));
     }
 
     #[::core::prelude::v1::test]

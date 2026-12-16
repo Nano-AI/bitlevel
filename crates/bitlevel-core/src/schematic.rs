@@ -222,8 +222,9 @@ impl DeviceKind {
         !matches!(self, Self::Keyboard { .. } | Self::Terminal { .. })
     }
 
-    /// Size and pins. Bus devices carry one `bus` pin that wires to the Memory bus hub's
-    /// `devices` pin; Keyboard and Terminal also have gate-level pins (and their `bus` pin on top).
+    /// Size and pins. Machines read left to right: devices, then the Memory bus hub, then the
+    /// CPU. So a device's `bus` pin is on its right edge, and the hub has its `devices` pin on
+    /// the left and its CPU pins on the right. Keyboard and Terminal also have gate-level pins.
     pub fn geometry(&self) -> (Vec2, Vec<PinLayout>) {
         use PortDir::{InOut, Input, Output};
         let pin = |name: &str, dir, width, x, y| PinLayout {
@@ -232,15 +233,15 @@ impl DeviceKind {
             width,
             offset: Vec2::new(x, y),
         };
-        let bus = |w: f32, h: f32| (Vec2::new(w, h), vec![pin("bus", InOut, 32, 0.0, 32.0)]);
+        let bus = |w: f32, h: f32| (Vec2::new(w, h), vec![pin("bus", InOut, 32, w, 32.0)]);
         match self {
             Self::MemoryBus => {
                 let mut pins: Vec<PinLayout> = MEMORY_BUS_CPU_PINS
                     .iter()
                     .enumerate()
-                    .map(|(i, &(n, d, w))| pin(n, d, w, 0.0, 32.0 + 16.0 * i as f32))
+                    .map(|(i, &(n, d, w))| pin(n, d, w, 160.0, 32.0 + 16.0 * i as f32))
                     .collect();
-                pins.push(pin("devices", InOut, 32, 160.0, 80.0));
+                pins.push(pin("devices", InOut, 32, 0.0, 32.0));
                 (Vec2::new(160.0, 160.0), pins)
             }
             Self::Ram { .. } | Self::Cartridge { .. } => bus(208.0, 80.0),
@@ -250,14 +251,14 @@ impl DeviceKind {
             Self::Control { .. } => bus(352.0, 320.0),
             Self::Keyboard { .. } => (
                 Vec2::new(208.0, 80.0),
-                vec![pin("key", Output, 8, 208.0, 48.0), pin("bus", InOut, 32, 96.0, 0.0)],
+                vec![pin("key", Output, 8, 208.0, 56.0), pin("bus", InOut, 32, 208.0, 24.0)],
             ),
             Self::Terminal { .. } => (
                 Vec2::new(352.0, 176.0),
                 vec![
                     pin("data", Input, 8, 0.0, 64.0),
                     pin("we", Input, 1, 0.0, 96.0),
-                    pin("bus", InOut, 32, 176.0, 0.0),
+                    pin("bus", InOut, 32, 352.0, 32.0),
                 ],
             ),
         }

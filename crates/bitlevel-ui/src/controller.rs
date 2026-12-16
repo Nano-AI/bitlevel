@@ -1645,9 +1645,9 @@ impl GameController {
         let id = self.selected_node.filter(|_| self.selected.len() == 1)?;
         let kind = &self.board_graph().node(id)?.kind;
         if self.is_layered() && self.layer.node(id).is_none() {
-            // Synthesized hardware isn't the player's to configure, except a key for a 1-bit
-            // input the code declares (kept by port name, not on the node).
-            return is_bindable_port(kind).then_some(id);
+            // Synthesized hardware isn't the player's to configure, except, in a sandbox, a key
+            // for a 1-bit input of the player's own (kept by port name, not on the node).
+            return self.binds_port_keys(kind).then_some(id);
         }
         if !self.board_takes_edits() {
             return None;
@@ -1695,8 +1695,9 @@ impl GameController {
     /// Bind (or with `None` unbind) a key to a 1-bit input node.
     pub fn set_input_key(&mut self, id: NodeId, binding: Option<String>) {
         if self.is_layered() && self.layer.node(id).is_none() {
+            let kind = self.board_graph().node(id).map(|n| n.kind.clone());
             let Some(SchematicNodeKind::InputPort { name, .. }) =
-                self.board_graph().node(id).map(|n| n.kind.clone())
+                kind.filter(|k| self.binds_port_keys(k))
             else {
                 return;
             };
@@ -2173,6 +2174,13 @@ impl GameController {
                             | SchematicNodeKind::InOutPort { .. }
                     )
                 }))
+    }
+
+    /// A synthesized node whose key the player may bind: a 1-bit input of their own (not the
+    /// machine's `clk` / `rst`) on a sandbox board (Run Doom, Verilog studio). Missions' ports
+    /// and gates never are.
+    fn binds_port_keys(&self, kind: &SchematicNodeKind) -> bool {
+        self.screen == AppScreen::Sandbox && is_bindable_port(kind)
     }
 
     /// The graph edits go to.
@@ -4690,17 +4698,39 @@ endmodule
     #[test]
     fn no_properties_card_on_synthesized_hardware() {
         let (mut c, dir) = temp_controller("card_vhw");
+        let first = |c: &GameController, is: fn(&SchematicNodeKind) -> bool| {
+            c.board_graph().nodes.iter().find(|n| is(&n.kind)).map(|n| n.id)
+        };
         c.select_verilog_studio();
         assert_eq!(c.bench_mode, BenchMode::VerilogHw);
-        let input = c
-            .board_graph()
-            .nodes
-            .iter()
-            .find(|n| matches!(n.kind, SchematicNodeKind::InputPort { width: 1, .. }))
-            .map(|n| n.id)
+        let input = first(&c, |k| matches!(k, SchematicNodeKind::InputPort { width: 1, .. }))
             .expect("the studio starter has a 1-bit input");
         c.click_node(input, false);
+        assert_eq!(c.properties_card(), None, "clk is the machine's");
+        let gate = first(&c, |k| matches!(k, SchematicNodeKind::Primitive(_))).expect("a gate");
+        c.click_node(gate, false);
+        assert_eq!(c.properties_card(), None, "synthesized gates have no settings");
+
+        // The player's own 1-bit input in a sandbox can take a key.
+        let code = c.verilog_source.replacen("  input clk,", "  input go,\n  input clk,", 1);
+        assert_ne!(code, c.verilog_source);
+        c.set_code_for_tab(EditorTab::Verilog, code);
+        c.verilog_dirty_at = Some(Instant::now() - Duration::from_secs(1));
+        assert!(c.poll_debounced_compile());
+        let go = first(&c, |k| matches!(k, SchematicNodeKind::InputPort { name, .. } if name == "go"))
+            .expect("go drawn");
+        c.click_node(go, false);
+        assert_eq!(c.properties_card(), Some(go));
+
+        // A mission's synthesized ports are the mission's: no card, no binding.
+        c.select_level(LevelId::new("1.01"));
+        c.set_bench_mode(BenchMode::VerilogHw);
+        let a = first(&c, |k| matches!(k, SchematicNodeKind::InputPort { name, width: 1, .. } if name == "a"))
+            .expect("mission input a");
+        c.click_node(a, false);
         assert_eq!(c.properties_card(), None);
+        c.set_input_key(a, Some("space".into()));
+        assert!(c.port_keys.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
