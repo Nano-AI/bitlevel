@@ -23,6 +23,9 @@ Nothing here is being worked on. Branch: `feat/doom` (not merged, not pushed).
 9. **Control node** has a lot of empty space; "Check my CPU" sits alone on its own row.
 10. The status line says **"Free bench: build anything."** in the Doom sandbox (wrong copy).
 11. The "Reference CPU loaded. Press Run." toast overlaps the bottom toolbar.
+12. **Keyboard node should show the key being pressed**: today it shows "–". Show the key name
+    and its code (e.g. `A · 0x61`, and the Doom key code when wired to the machine).
+13. Keyboard node shows both a bus pin and a gate-level `key[8]` pin — confusing which to use.
 
 ## Not done (stopped by the user)
 
