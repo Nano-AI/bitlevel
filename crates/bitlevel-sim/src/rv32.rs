@@ -11,6 +11,15 @@ pub struct Rv32 {
     pub pc: u32,
     pub x: [u32; 32],
     pub retired: u64,
+    #[cfg(test)]
+    pub(crate) bug: Option<Bug>,
+}
+
+/// Deliberate model faults, to prove the test kit notices them.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum Bug {
+    DivuByZero,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +39,13 @@ impl Rv32 {
     pub fn new() -> Self {
         let mut x = [0; 32];
         x[2] = 0x0100_0000;
-        Self { pc: 0, x, retired: 0 }
+        Self {
+            pc: 0,
+            x,
+            retired: 0,
+            #[cfg(test)]
+            bug: None,
+        }
     }
 
     pub fn step<B: MemoryBus>(&mut self, bus: &mut B) -> Result<(), Rv32Stop> {
@@ -142,7 +157,12 @@ impl Rv32 {
                             (a as i32).wrapping_div(b as i32) as u32
                         }
                     }
-                    (1, 5) => a.checked_div(b).unwrap_or(u32::MAX),
+                    (1, 5) => {
+                        let q = a.checked_div(b).unwrap_or(u32::MAX);
+                        #[cfg(test)]
+                        let q = if b == 0 && matches!(self.bug, Some(Bug::DivuByZero)) { 0 } else { q };
+                        q
+                    }
                     (1, 6) => {
                         if b == 0 {
                             a

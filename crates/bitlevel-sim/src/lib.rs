@@ -6,6 +6,7 @@ pub mod doom_machine;
 pub mod engine;
 pub mod pio;
 pub mod rv32;
+pub mod rv32_kit;
 pub mod protocols;
 pub mod schematic_compile;
 pub mod timing;

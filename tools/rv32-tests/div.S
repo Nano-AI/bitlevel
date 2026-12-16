@@ -1,0 +1,34 @@
+#include "t.h"
+    OP2 div,  20,         6,          3,          1
+    OP2 div,  -20,        6,          0xfffffffd, 2
+    OP2 div,  20,         -6,         0xfffffffd, 3
+    OP2 div,  -20,        -6,         3,          4
+    OP2 div,  7,          0,          0xffffffff, 5
+    OP2 div,  0,          0,          0xffffffff, 6
+    OP2 div,  0x80000000, -1,         0x80000000, 7
+    OP2 div,  0x80000000, 1,          0x80000000, 8
+    OP2 div,  0x80000000, 2,          0xc0000000, 9
+    OP2 div,  5,          7,          0,          10
+    OP2 divu, 20,         6,          3,          11
+    OP2 divu, 0xffffffff, 2,          0x7fffffff, 12
+    OP2 divu, 0x80000000, 0xffffffff, 0,          13
+    OP2 divu, 7,          0,          0xffffffff, 14
+    OP2 divu, 0,          0,          0xffffffff, 15
+    OP2 divu, 0xffffffff, 0xffffffff, 1,          16
+    OP2 rem,  20,         6,          2,          18
+    OP2 rem,  -20,        6,          0xfffffffe, 19
+    OP2 rem,  20,         -6,         2,          20
+    OP2 rem,  -20,        -6,         0xfffffffe, 21
+    OP2 rem,  7,          0,          7,          22
+    OP2 rem,  -7,         0,          0xfffffff9, 23
+    OP2 rem,  0x80000000, -1,         0,          24
+    OP2 rem,  0x80000000, 7,          0xfffffffe, 25
+    OP2 rem,  5,          7,          5,          26
+    OP2 remu, 20,         6,          2,          27
+    OP2 remu, 0xffffffff, 7,          3,          28
+    OP2 remu, 7,          0,          7,          29
+    OP2 remu, 0,          0,          0,          30
+    OP2 remu, 0xffffffff, 0,          0xffffffff, 31
+    OP2 remu, 0x80000000, 0xffffffff, 0x80000000, 32
+    OP2 remu, 0xffffffff, 0x80000000, 0x7fffffff, 33
+    DONE

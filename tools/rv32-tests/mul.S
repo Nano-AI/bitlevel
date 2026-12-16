@@ -1,0 +1,30 @@
+#include "t.h"
+    OP2 mul,    3,          7,          21,         1
+    OP2 mul,    0xffffffff, 0xffffffff, 1,          2
+    OP2 mul,    0x80000000, 2,          0,          3
+    OP2 mul,    0x12345678, 0x10,       0x23456780, 4
+    OP2 mul,    -3,         7,          0xffffffeb, 5
+    OP2 mul,    0x10000,    0x10000,    0,          6
+    OP2 mulh,   -1,         -1,         0,          7
+    OP2 mulh,   -1,         1,          0xffffffff, 8
+    OP2 mulh,   0x80000000, 0x80000000, 0x40000000, 9
+    OP2 mulh,   0x7fffffff, 0x7fffffff, 0x3fffffff, 10
+    OP2 mulh,   0x80000000, -1,         0,          11
+    OP2 mulh,   0x80000000, 2,          0xffffffff, 12
+    OP2 mulh,   0x12345678, 0x10000,    0x1234,     13
+    OP2 mulhsu, -1,         0xffffffff, 0xffffffff, 14
+    OP2 mulhsu, 1,          0xffffffff, 0,          15
+    OP2 mulhsu, 0x80000000, 0x80000000, 0xc0000000, 16
+    OP2 mulhsu, 0x7fffffff, 0xffffffff, 0x7ffffffe, 17
+    OP2 mulhsu, -2,         3,          0xffffffff, 18
+    OP2 mulhsu, 0,          0xffffffff, 0,          19
+    OP2 mulhsu, -1,         2,          0xffffffff, 20
+    OP2 mulhsu, 2,          0xffffffff, 1,          21
+    OP2 mulhsu, -1,         1,          0xffffffff, 22
+    OP2 mulhu,  0xffffffff, 0xffffffff, 0xfffffffe, 23
+    OP2 mulhu,  0x80000000, 2,          1,          24
+    OP2 mulhu,  0x80000000, 0x80000000, 0x40000000, 25
+    OP2 mulhu,  0xffffffff, 1,          0,          26
+    OP2 mulhu,  0x12345678, 0x10000,    0x1234,     27
+    OP2 mulhu,  0xffffffff, 2,          1,          28
+    DONE

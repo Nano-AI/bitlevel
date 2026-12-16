@@ -28,3 +28,7 @@
 .env.local
 *.log
 .claude/
+
+# Game data (never committed)
+*.wad
+*.WAD
