@@ -254,6 +254,12 @@ so you can just hook up a keyboard emulator."
   Works on gate-level boards (teaching sim) and on CPU extra ports (turbo). Bound keys show on
   the node as a key cap.
 
+### 8f. Comments on the board (user request 2026-12-15)
+
+A **Note** node: free text placed anywhere on the grid (any sandbox or level), draggable and
+resizable, edited in place (double-click), Markdown-free plain text, flat style. Saved in projects
+and share codes. Not part of the circuit (ignored by compile/synthesis).
+
 ### 9. Tier 7 — "The 32-bit Machine" (campaign finale, after 6.10)
 
 Guided like Tier 1: debrief, plain objective, steps, concept card, checks via turbo + test kit.
