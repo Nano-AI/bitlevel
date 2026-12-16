@@ -233,6 +233,27 @@ and turn it into a node. Doom machine or not, I want all of this to be turned in
 - Keyboard and Terminal also work on gate-level boards: Keyboard = 8-bit source (held key
   ASCII, §8b); Terminal = sink `data[7:0]` + `we` appending a character per clock with `we = 1`.
 
+### 8e. Configurable devices, any-file cartridge, key-bound inputs (user request 2026-12-15)
+
+"The terminal, the screen, the cartridge (you can load in files and whatnot and define how that
+works)… You can also bind buttons to keyboard actions, e.g. it becomes 1 when you press a key,
+so you can just hook up a keyboard emulator."
+
+- **Device settings**: each device node has a base address (and size where it applies) edited in
+  its inspector; the node shows its range. The machine's memory map is built from the placed,
+  wired devices. The Doom preset uses the reference map from §3 (changing it breaks the
+  compiled cartridge, which is the player's choice).
+- **Cartridge** loads *any* file (Load file…, or drop), mapped read-only at its base; its size is
+  readable at a size-register address the node shows (`size @ addr`), default for the Doom
+  preset = `0x3000_0010`. The file path is remembered per project; the bytes
+  are never stored in projects or share codes.
+- **RAM** has "Load program…" to put any flat `.bin` at its base (default: the Doom cartridge
+  program in the Doom preset; empty elsewhere).
+- **Key-bound inputs**: any 1-bit input (button/switch port node, or a 1-bit extra CPU input) can
+  be bound to a key in its inspector; while the board has focus, holding that key drives it to 1.
+  Works on gate-level boards (teaching sim) and on CPU extra ports (turbo). Bound keys show on
+  the node as a key cap.
+
 ### 9. Tier 7 — "The 32-bit Machine" (campaign finale, after 6.10)
 
 Guided like Tier 1: debrief, plain objective, steps, concept card, checks via turbo + test kit.
