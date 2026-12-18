@@ -128,6 +128,29 @@ impl ProtocolTestSpec {
     }
 }
 
+/// Targeted RV32IM program or suite verification for Tier 7 ("The 32-bit Machine").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rv32CheckKind {
+    /// Run a small inline flat RV32 binary in lockstep (`check_cpu`) and optionally assert console text.
+    InlineProgram {
+        name: String,
+        /// Little-endian RV32IM machine-code image loaded at address `0`.
+        program: Vec<u8>,
+        /// If `Some(expected)`, the machine console output must equal `expected`.
+        expected_console: Option<String>,
+        max_cycles: u64,
+    },
+    /// Run named groups from `bitlevel_sim::rv32_kit::test_kit()` in lockstep (`check_cpu`).
+    KitGroups {
+        groups: Vec<String>,
+        max_cycles: u64,
+    },
+    /// Boot `doom_cartridge()` on the player's CPU via `TurboSim::run_cpu(&mut DoomMachine)`.
+    /// Succeeds when Doom presents >= 1 frame (if WAD is loaded) or completes startup to
+    /// `"IWAD file 'doom1.wad' not found!"` with zero unmapped writes (without WAD).
+    DoomBoot { max_cycles: u64 },
+}
+
 /// Concrete executable verification contract evaluated by `bitlevel-sim` / `bitlevel-hdl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerificationSpec {
@@ -162,6 +185,8 @@ pub enum VerificationSpec {
         suites: Vec<ProtocolTestSpec>,
         require_single_netlist: bool,
     },
+    /// Tier 7 RV32IM CPU verification (lockstep test kit, inline binary, or Doom cartridge boot).
+    Rv32Core { checks: Vec<Rv32CheckKind> },
 }
 
 impl VerificationSpec {
@@ -173,6 +198,7 @@ impl VerificationSpec {
             Self::VerilogRtl { vectors, .. } => !vectors.is_empty(),
             Self::Bl16Program { expectations, .. } => !expectations.is_empty(),
             Self::ProtocolAsic { suites, .. } => !suites.is_empty(),
+            Self::Rv32Core { checks } => !checks.is_empty(),
         }
     }
 }

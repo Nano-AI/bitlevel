@@ -47,4 +47,27 @@
     .space 3000
     li    t2, 99
 1:  EXP   t2, 0, 24
+    # backward branch: bge (signed countdown through 0 to -1)
+    li    t0, 3
+1:  addi  t0, t0, -1
+    bge   t0, x0, 1b
+    EXP   t0, -1, 25
+    # backward branch: bltu (unsigned near UINT32_MAX)
+    li    t0, 0xfffffffc
+    li    t1, 0xffffffff
+1:  addi  t0, t0, 1
+    bltu  t0, t1, 1b
+    EXP   t0, 0xffffffff, 26
+    # backward branch: bgeu (unsigned with MSB=1)
+    li    t0, 0x80000002
+    li    t1, 0x80000000
+1:  addi  t0, t0, -1
+    bgeu  t0, t1, 1b
+    EXP   t0, 0x7fffffff, 27
+    # backward branch: beq (taken once, then falls through)
+    li    t0, 0
+    li    t1, 1
+1:  addi  t0, t0, 1
+    beq   t0, t1, 1b
+    EXP   t0, 2, 28
     DONE

@@ -1218,7 +1218,7 @@ fn eval_combinational_cell(
             let b = get_b().resize_zero(w);
             let signed = matches!(cell.kind, CellKind::Div | CellKind::Rem);
             let is_div = matches!(cell.kind, CellKind::Div | CellKind::DivU);
-            let res = if w > 64 {
+            let res = if w == 0 || w > 64 {
                 LogicVec::unknown(w)
             } else {
                 match (a.to_u64(), b.to_u64()) {
@@ -1425,14 +1425,18 @@ mod div_tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn run(kind: CellKind, a: LogicVec, b: LogicVec) -> LogicVec {
+    fn run_w(kind: CellKind, w: usize, a: LogicVec, b: LogicVec) -> LogicVec {
         let mut nl = bitlevel_core::Netlist::new("t");
-        let (na, nb, ny) = (nl.add_net("a", 32), nl.add_net("b", 32), nl.add_net("y", 32));
+        let (na, nb, ny) = (nl.add_net("a", w), nl.add_net("b", w), nl.add_net("y", w));
         let ins = BTreeMap::from([("a".to_string(), na), ("b".to_string(), nb)]);
         let outs = BTreeMap::from([("y".to_string(), ny)]);
-        nl.add_cell("c", kind, 32, ins, outs);
-        let nets = vec![a, b, LogicVec::unknown(32)];
+        nl.add_cell("c", kind, w, ins, outs);
+        let nets = vec![a, b, LogicVec::unknown(w.max(1))];
         eval_combinational_cell(&nl.cells[0], &nets).remove(0).1
+    }
+
+    fn run(kind: CellKind, a: LogicVec, b: LogicVec) -> LogicVec {
+        run_w(kind, 32, a, b)
     }
 
     #[test]
@@ -1442,6 +1446,7 @@ mod div_tests {
         assert_eq!(run(CellKind::DivU, u(7), u(2)).to_u64(), Some(3));
         assert_eq!(run(CellKind::DivU, u(5), u(0)).to_u64(), Some(0xFFFF_FFFF));
         assert_eq!(run(CellKind::Div, s(-7), s(2)).to_i64(), Some(-3));
+        assert_eq!(run(CellKind::Div, s(-7), s(0)).to_i64(), Some(-1));
         assert_eq!(run(CellKind::Div, s(5), s(0)).to_i64(), Some(-1));
         assert_eq!(run(CellKind::Div, s(i32::MIN as i64), s(-1)).to_i64(), Some(i32::MIN as i64));
         assert_eq!(run(CellKind::Rem, s(-7), s(2)).to_i64(), Some(-1));
@@ -1449,5 +1454,29 @@ mod div_tests {
         assert_eq!(run(CellKind::RemU, u(5), u(0)).to_u64(), Some(5));
         assert_eq!(run(CellKind::Rem, s(i32::MIN as i64), s(-1)).to_i64(), Some(0));
         assert!(run(CellKind::DivU, LogicVec::unknown(32), u(2)).has_unknown());
+        assert!(run(CellKind::DivU, u(7), LogicVec::unknown(32)).has_unknown());
+        assert!(run(CellKind::Div, s(-7), LogicVec::unknown(32)).has_unknown());
+        assert!(run(CellKind::Rem, s(-7), LogicVec::unknown(32)).has_unknown());
+    }
+
+    #[test]
+    fn div_rem_cells_handle_8bit_16bit_and_zero_width() {
+        for w in [8usize, 16] {
+            let u = |v: u64| LogicVec::from_u64(v, w);
+            let s = |v: i64| LogicVec::from_i64(v, w);
+            let mask = (1u64 << w) - 1;
+            let min = -(1i64 << (w - 1));
+            assert_eq!(run_w(CellKind::DivU, w, u(200), u(7)).to_u64(), Some(200 / 7));
+            assert_eq!(run_w(CellKind::DivU, w, u(5), u(0)).to_u64(), Some(mask));
+            assert_eq!(run_w(CellKind::RemU, w, u(200), u(0)).to_u64(), Some(200));
+            assert_eq!(run_w(CellKind::Div, w, s(-20), s(6)).to_i64(), Some(-3));
+            assert_eq!(run_w(CellKind::Div, w, s(-7), s(0)).to_i64(), Some(-1));
+            assert_eq!(run_w(CellKind::Rem, w, s(-7), s(0)).to_i64(), Some(-7));
+            assert_eq!(run_w(CellKind::Div, w, s(min), s(-1)).to_i64(), Some(min));
+            assert_eq!(run_w(CellKind::Rem, w, s(min), s(-1)).to_i64(), Some(0));
+        }
+        // Width 0 cell clamps cleanly to 1 bit without shift-overflow panic.
+        let r0 = run_w(CellKind::Div, 0, LogicVec::zeros(1), LogicVec::zeros(1));
+        assert_eq!(r0.to_i64(), Some(-1));
     }
 }

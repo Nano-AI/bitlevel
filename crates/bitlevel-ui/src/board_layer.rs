@@ -91,6 +91,18 @@ pub fn merge(
         }
     }
     board.tunnels.clear();
+    append_layer(&mut board, port_to_node, layer);
+    board
+}
+
+/// Append `layer`'s nodes, wires, and port-link wires onto a `board` whose prefix already holds
+/// the translated synthesized circuit. Used by [`merge`] and by incremental layer-only updates
+/// (so dragging a device or note never clones the synthesized CPU circuit).
+pub fn append_layer(
+    board: &mut SchematicGraph,
+    port_to_node: &BTreeMap<String, NodeId>,
+    layer: &SchematicGraph,
+) {
     board.nodes.extend(layer.nodes.iter().cloned());
     board.wires.extend(layer.wires.iter().cloned());
     for t in &layer.tunnels {
@@ -113,7 +125,6 @@ pub fn merge(
             net_name: Some(t.net_name.clone()),
         });
     }
-    board
 }
 
 fn overlaps(n: &SchematicNode, lo: Vec2, hi: Vec2) -> bool {
@@ -205,5 +216,31 @@ mod tests {
         // A link to a port the code no longer has is simply not drawn.
         let board = merge(&circuit, &BTreeMap::new(), &layer, &keys);
         assert!(board.wires.iter().all(|w| w.id != link_wire_id(t)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn incremental_append_matches_full_merge() {
+        let mut circuit = SchematicGraph::new("c");
+        let go = port(&mut circuit, "go", 40.0);
+        let ports = BTreeMap::from([("go".to_string(), go)]);
+        let mut layer = empty_layer("l");
+        layer.add_node(
+            "ED1",
+            SchematicNodeKind::Editor { language: EditorLanguage::Verilog },
+            Vec2::new(0.0, 0.0),
+            Vec2::new(480.0, 320.0),
+            Vec::new(),
+        );
+        let (size, pins) = DeviceKind::Timer { base: 8 }.geometry();
+        let timer = layer.add_node("TMR1", SchematicNodeKind::Device(DeviceKind::Timer { base: 8 }), Vec2::new(600.0, 0.0), size, pins);
+        layer.add_tunnel("go", 1, Vec2::default(), Some(PinId { node: timer, index: 0 }));
+
+        let mut cached = merge(&circuit, &ports, &layer, &BTreeMap::new());
+        // Drag the timer without moving the Editor: incremental update matches full merge.
+        layer.nodes[1].position = Vec2::new(680.0, 64.0);
+        cached.nodes.truncate(circuit.nodes.len());
+        cached.wires.truncate(circuit.wires.len());
+        append_layer(&mut cached, &ports, &layer);
+        assert_eq!(cached, merge(&circuit, &ports, &layer, &BTreeMap::new()));
     }
 }

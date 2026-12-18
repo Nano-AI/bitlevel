@@ -1,6 +1,6 @@
 //! Player-facing mission layer (codename, goal, machine, payoff script) keyed by level id.
 //!
-//! Supplies concrete avionics and flight-bench framing for all 88 campaign levels without
+//! Supplies concrete avionics and flight-bench framing for all 99 campaign levels without
 //! modifying the underlying `LevelSpec` catalog definitions.
 
 use bitlevel_core::LevelId;
@@ -106,6 +106,7 @@ pub fn mission_for(id: &LevelId) -> Option<MissionBrief> {
         .or_else(|| tier4_mission(key))
         .or_else(|| tier5_mission(key))
         .or_else(|| tier6_mission(key))
+        .or_else(|| tier7_mission(key))
 }
 
 fn pl(port: &str, label: &str, role: PortRole, lamp: Option<LampColor>) -> PortLabel {
@@ -1908,6 +1909,210 @@ fn tier6_mission(id: &str) -> Option<MissionBrief> {
     })
 }
 
+fn rv32_core_ports() -> Vec<PortLabel> {
+    use LampColor::*;
+    use PortRole::*;
+    vec![
+        pl("clk", "CLOCK", Clock, None),
+        pl("rst", "RESET", Button, None),
+        pl("imem_data", "INSTR IN", DipBank, None),
+        pl("dmem_rdata", "DMEM IN", DipBank, None),
+        pl("imem_addr", "PC ADDR", Display, None),
+        pl("dmem_addr", "DMEM ADDR", Display, None),
+        pl("dmem_wdata", "DMEM WDATA", Display, None),
+        pl("dmem_wmask", "BYTE MASK", Display, None),
+        pl("dmem_we", "MEM WRITE", Lamp, Some(Amber)),
+    ]
+}
+
+fn tier7_mission(id: &str) -> Option<MissionBrief> {
+    use ContraptionKind::*;
+    use PortRole::*;
+    Some(match id {
+        "7.01" => brief(
+            "7.01",
+            "ALU 32",
+            "Compute all ten 32-bit RV32I ALU operations selected by funct3 and sub_sra.",
+            "A 32-bit RISC-V processor relies on one arithmetic logic unit for sums, shifts, bitwise masks, and signed/unsigned comparisons.",
+            vec![
+                pl("a", "OPERAND A", DipBank, None),
+                pl("b", "OPERAND B", DipBank, None),
+                pl("funct3", "FUNCT3", DipBank, None),
+                pl("sub_sra", "SUB/SRA", Switch, None),
+                pl("y", "RESULT", Display, None),
+            ],
+            PocketCalculator,
+            vec![
+                step(&[("a", 15), ("b", 27), ("funct3", 0), ("sub_sra", 0)], 0, 900, "ADD: 15 + 27 = 42."),
+                step(&[("a", 0x8000_0000), ("b", 4), ("funct3", 5), ("sub_sra", 1)], 0, 900, "SRA preserves the sign bit."),
+                step(&[("a", 0xFFFF_FFFF), ("b", 1), ("funct3", 2), ("sub_sra", 0)], 0, 900, "SLT treats 0xFFFFFFFF as -1 < 1."),
+            ],
+            Some("7.02 builds the 32x32-bit register bank with hardwired x0."),
+        ),
+        "7.02" => brief(
+            "7.02",
+            "REGISTER BANK",
+            "Read rs1 and rs2 combinationally while ignoring all writes to register x0.",
+            "RISC-V reads two 32-bit source registers every cycle and commits one destination on the rising clock, locking x0 permanently to zero.",
+            vec![
+                pl("clk", "CLOCK", Clock, None),
+                pl("we", "WRITE EN", Switch, None),
+                pl("rs1", "RS1 ADDR", DipBank, None),
+                pl("rs2", "RS2 ADDR", DipBank, None),
+                pl("rd", "RD ADDR", DipBank, None),
+                pl("wdata", "WRITE DATA", DipBank, None),
+                pl("rs1_val", "RS1 OUT", Display, None),
+                pl("rs2_val", "RS2 OUT", Display, None),
+            ],
+            CargoLockers,
+            vec![
+                step(&[("we", 1), ("rd", 0), ("wdata", 0xDEAD_BEEF), ("rs1", 0), ("rs2", 0)], 1, 900, "Writes to x0 stay zero."),
+                step(&[("we", 1), ("rd", 1), ("wdata", 0x1234_5678), ("rs1", 0), ("rs2", 0)], 1, 900, "Latches 0x12345678 into x1."),
+                step(&[("we", 0), ("rs1", 1), ("rs2", 0)], 0, 900, "Reads x1 and x0 simultaneously."),
+            ],
+            Some("7.03 slices every RV32 instruction field and immediate format."),
+        ),
+        "7.03" => brief(
+            "7.03",
+            "RV32 DECODER",
+            "Extract all RV32 instruction fields and reconstruct sign-extended I/S/B/U/J immediates.",
+            "Every RV32 instruction keeps opcode, registers, and funct fields in fixed bit positions while scattering signed immediates across five layouts.",
+            vec![
+                pl("instr", "INSTRUCTION", DipBank, None),
+                pl("opcode", "OPCODE", Display, None),
+                pl("rd", "RD", Display, None),
+                pl("funct3", "FUNCT3", Display, None),
+                pl("rs1", "RS1", Display, None),
+                pl("rs2", "RS2", Display, None),
+                pl("funct7", "FUNCT7", Display, None),
+                pl("imm_i", "IMM I", Display, None),
+                pl("imm_s", "IMM S", Display, None),
+                pl("imm_b", "IMM B", Display, None),
+                pl("imm_u", "IMM U", Display, None),
+                pl("imm_j", "IMM J", Display, None),
+            ],
+            Generic,
+            vec![
+                step(&[("instr", 0xFFF3_0293)], 0, 900, "ADDI x5, x6, -1 sign-extends imm_i."),
+                step(&[("instr", 0x3000_02B7)], 0, 900, "LUI x5, 0x30000 builds upper 20 bits."),
+                step(&[("instr", 0xFF1F_F0EF)], 0, 900, "JAL x1, -16 reconstructs imm_j."),
+            ],
+            Some("7.04 connects your parts onto the bus for First Light."),
+        ),
+        "7.04" => brief(
+            "7.04",
+            "FIRST LIGHT",
+            "Boot your single-cycle RV32 core on LUI, ADDI, ADD, and SW in lockstep.",
+            "Wire fetch, decode, and registers to the 9-port memory bus so your CPU adds constants, ignores writes to x0, prints OK, and halts cleanly.",
+            rv32_core_ports(),
+            FlightComputer,
+            vec![
+                step(&[("rst", 1)], 1, 900, "Reset anchors PC at 0x00000000."),
+                step(&[("rst", 0)], 1, 900, "Executes ADDI/ADD/LUI/SW and halts."),
+            ],
+            Some("7.05 adds conditional branches and JAL/JALR control flow."),
+        ),
+        "7.05" => brief(
+            "7.05",
+            "BRANCH LOGIC",
+            "Add full RV32I ALU ops, all six branches, AUIPC, JAL, and JALR.",
+            "Loops and calls need signed and unsigned branch comparisons alongside PC-relative jumps and JALR bit-0 masking.",
+            rv32_core_ports(),
+            FlightComputer,
+            vec![
+                step(&[("rst", 1)], 1, 900, "Reset clears PC for compliance tests."),
+                step(&[("rst", 0)], 1, 900, "Runs imm, alu, shift, branch, jump suites."),
+            ],
+            Some("7.06 wires sub-word byte lanes for loads and stores."),
+        ),
+        "7.06" => brief(
+            "7.06",
+            "MEMORY LANES",
+            "Support LB, LH, LW, LBU, LHU, SB, SH, and SW across byte lanes.",
+            "The 32-bit data bus transfers aligned words. Shift incoming reads by addr[1:0] and drive byte-lane write masks on stores.",
+            rv32_core_ports(),
+            FlightComputer,
+            vec![
+                step(&[("rst", 1)], 1, 900, "Reset prepares memory lane verification."),
+                step(&[("rst", 0)], 1, 900, "Passes x0, load, and store test suites."),
+            ],
+            Some("7.07 adds RV32M multiply and hardware divide."),
+        ),
+        "7.07" => brief(
+            "7.07",
+            "MULDIV UNIT",
+            "Compute MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM, and REMU with RISC-V corner cases.",
+            "Doom's fixed-point renderer depends on 64-bit upper products and non-trapping RISC-V divide-by-zero and overflow rules.",
+            vec![
+                pl("rs1_val", "OPERAND A", DipBank, None),
+                pl("rs2_val", "OPERAND B", DipBank, None),
+                pl("funct3", "FUNCT3", DipBank, None),
+                pl("muldiv_out", "RESULT", Display, None),
+            ],
+            PocketCalculator,
+            vec![
+                step(&[("rs1_val", 0x8000_0000), ("rs2_val", 0x8000_0000), ("funct3", 1)], 0, 900, "MULH computes upper 32 bits."),
+                step(&[("rs1_val", 0xFFFF_FFF9), ("rs2_val", 0), ("funct3", 4)], 0, 900, "DIV(-7, 0) yields -1 per RISC-V."),
+                step(&[("rs1_val", 100), ("rs2_val", 7), ("funct3", 7)], 0, 900, "REMU: 100 % 7 = 2."),
+            ],
+            Some("7.08 certifies the full RV32IM CPU against all 10 kit suites."),
+        ),
+        "7.08" => brief(
+            "7.08",
+            "KIT CHECK",
+            "Integrate RV32M and pass all ten RV32IM lockstep compliance programs.",
+            "Every instruction in the RV32IM architecture is verified in lockstep against the reference ISA model, naming the exact PC on any divergence.",
+            rv32_core_ports(),
+            FlightComputer,
+            vec![
+                step(&[("rst", 1)], 1, 900, "Reset anchors PC before compliance run."),
+                step(&[("rst", 0)], 1, 900, "Passes all 10 RV32IM lockstep tests."),
+            ],
+            Some("7.09 runs a compiled C program printing to the console."),
+        ),
+        "7.09" => brief(
+            "7.09",
+            "HELLO C",
+            "Execute a compiled C-ABI program with stack frames and print Hello from C!.",
+            "Real C code relies on stack frames, PC-relative string pointers, and byte-lane console stores. Watch your CPU execute compiled C and halt cleanly.",
+            rv32_core_ports(),
+            SerialTerminal,
+            vec![
+                step(&[("rst", 1)], 1, 900, "Reset initializes stack and PC."),
+                step(&[("rst", 0)], 1, 900, "Prints \"Hello from C!\" and halts."),
+            ],
+            Some("7.10 boots 1993 DOOM on the processor you designed."),
+        ),
+        "7.10" => brief(
+            "7.10",
+            "DOOM CORE",
+            "Pass the RV32IM kit and boot 1993 Doom on your CPU in the Cranelift JIT bench.",
+            "The campaign finale: your 32-bit processor drives the Doom framebuffer, console, keyboard, and timer across hundreds of thousands of instructions.",
+            rv32_core_ports(),
+            FlightComputer,
+            vec![
+                step(&[("rst", 1)], 1, 900, "Reset powers on rv32_core on Doom bus."),
+                step(&[("rst", 0)], 1, 900, "Boots doomgeneric through Turbo JIT."),
+            ],
+            None,
+        ),
+        "T7-SKIP" => brief(
+            "T7-SKIP",
+            "RV32IM TRIAL",
+            "Pass all ten RV32IM compliance suites to unlock every Tier 7 level including DOOM.",
+            "Already built a 32-bit RISC-V core? Clear the complete RV32IM compliance suite in lockstep to open all Tier 7 missions.",
+            rv32_core_ports(),
+            FlightComputer,
+            vec![
+                step(&[("rst", 1)], 1, 900, "Reset clears PC for RV32IM trial."),
+                step(&[("rst", 0)], 1, 900, "Clears all 10 compliance binaries."),
+            ],
+            None,
+        ),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1918,7 +2123,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn every_campaign_level_has_an_authored_mission() {
         let levels = default_campaign_levels();
-        assert_eq!(levels.len(), 88);
+        assert_eq!(levels.len(), 99);
         for lvl in &levels {
             let m = mission_for(&lvl.id)
                 .unwrap_or_else(|| panic!("missing mission for level {}", lvl.id));
@@ -2016,7 +2221,9 @@ mod tests {
                 VerificationSpec::TruthTable { .. }
                 | VerificationSpec::Sequential { .. }
                 | VerificationSpec::VerilogRtl { .. } => 3,
-                VerificationSpec::Bl16Program { .. } | VerificationSpec::ProtocolAsic { .. } => 1,
+                VerificationSpec::Bl16Program { .. }
+                | VerificationSpec::ProtocolAsic { .. }
+                | VerificationSpec::Rv32Core { .. } => 1,
             };
             assert!(
                 (min_steps..=8).contains(&m.payoff.len()),

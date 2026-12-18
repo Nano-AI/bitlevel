@@ -1,7 +1,7 @@
-//! Campaign catalog assembly, starter-schematic synthesis, and DAG validation across Tiers 1–6.
+//! Campaign catalog assembly, starter-schematic synthesis, and DAG validation across Tiers 1–7.
 
 use crate::model::{CurriculumError, LevelSpec};
-use crate::{tier1, tier2, tier3, tier4, tier5, tier6};
+use crate::{tier1, tier2, tier3, tier4, tier5, tier6, tier7};
 use bitlevel_core::{
     LevelId, LevelTrack, PinLayout, PortDef, PortDir, SchematicGraph, SchematicNodeKind, TierId,
     Vec2,
@@ -88,18 +88,19 @@ pub fn tiny_tapeout_ports() -> Vec<PortDef> {
     ]
 }
 
-/// Returns the complete 88-level BitLevel campaign catalog across Tiers 1–6:
-/// - **64 Core Spine levels** (`14 + 10 + 10 + 10 + 10 + 10`, Tier 1 counting its two warm-ups)
-/// - **18 Side-Quests & Stretch Bosses** (`3 + 3 + 2 + 2 + 3 + 5`)
-/// - **6 Fast-Track Placement Trials** (`T1-SKIP` .. `T6-SKIP`)
+/// Returns the complete 99-level BitLevel campaign catalog across Tiers 1–7:
+/// - **74 Core Spine levels** (`14 + 10 + 10 + 10 + 10 + 10 + 10`, Tier 1 counting its two warm-ups)
+/// - **18 Side-Quests & Stretch Bosses** (`3 + 3 + 2 + 2 + 3 + 5 + 0`)
+/// - **7 Fast-Track Placement Trials** (`T1-SKIP` .. `T7-SKIP`)
 pub fn default_campaign_levels() -> Vec<LevelSpec> {
-    let mut levels = Vec::with_capacity(88);
+    let mut levels = Vec::with_capacity(99);
     levels.extend(tier1::levels());
     levels.extend(tier2::levels());
     levels.extend(tier3::levels());
     levels.extend(tier4::levels());
     levels.extend(tier5::levels());
     levels.extend(tier6::levels());
+    levels.extend(tier7::levels());
     levels
 }
 

@@ -1,4 +1,4 @@
-//! Campaign progression, 6-tier level metadata, 4-tier hints, medals, test vectors,
+//! Campaign progression, 7-tier level metadata, 4-tier hints, medals, test vectors,
 //! verification reports, and player save progress.
 
 use crate::diagnostics::Diagnostic;
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-/// The six pedagogical campaign tiers of BitLevel.
+/// The seven pedagogical campaign tiers of BitLevel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TierId {
     Tier1Logic = 1,
@@ -19,16 +19,18 @@ pub enum TierId {
     Tier4CpuArch = 4,
     Tier5AssemblyC = 5,
     Tier6ProtocolAsic = 6,
+    Tier7Machine32 = 7,
 }
 
 impl TierId {
-    pub const ALL: [TierId; 6] = [
+    pub const ALL: [TierId; 7] = [
         Self::Tier1Logic,
         Self::Tier2Sequential,
         Self::Tier3HdlBridge,
         Self::Tier4CpuArch,
         Self::Tier5AssemblyC,
         Self::Tier6ProtocolAsic,
+        Self::Tier7Machine32,
     ];
 
     pub const fn title(self) -> &'static str {
@@ -39,6 +41,7 @@ impl TierId {
             Self::Tier4CpuArch => "Tier 4: CPU Architecture & Custom ISA",
             Self::Tier5AssemblyC => "Tier 5: Assembly & Tiny-C Abstraction",
             Self::Tier6ProtocolAsic => "Tier 6: Protocol Emulator ASIC Track",
+            Self::Tier7Machine32 => "Tier 7: The 32-bit Machine",
         }
     }
 }

@@ -5,12 +5,13 @@
 //! Phase 3B UI module contract: keep
 //! `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
 
-use crate::app::BitLevelApp;
+use crate::app::{BitLevelApp, FullscreenTarget};
 use crate::theme;
 use bitlevel_core::{
     LogicBit, LogicVec, ProtocolFrame, ProtocolKind, SignalRadix, WaveformSignal, WaveformTrace,
 };
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -767,6 +768,7 @@ fn render_oscilloscope_toolbar(
     let hovered_cycle = ui_state.read(cx).hovered_cycle;
     let display_cycle = scrub_cycle.unwrap_or_else(|| total_cycles.saturating_sub(1));
 
+    let is_fs = app.is_fullscreen_target(&FullscreenTarget::Waveform);
     let ui_zoom_out = ui_state.clone();
     let ui_zoom_in = ui_state.clone();
     let ui_fit = ui_state.clone();
@@ -777,7 +779,8 @@ fn render_oscilloscope_toolbar(
         .justify_between()
         .gap_2()
         .h(px(TOOLBAR_H + 4.0))
-        .px_2p5()
+        .pl_2p5()
+        .pr(px(if is_fs { 284.0 } else { 10.0 }))
         .min_w_0()
         .overflow_hidden()
         .bg(rgb(theme::STEEL_800))
@@ -967,14 +970,28 @@ fn render_oscilloscope_toolbar(
                 )
                 .child(div().w(px(1.0)).h_3p5().mx_0p5().bg(rgb(theme::BORDER_SUBTLE)))
                 .child(
-                    theme::icon_toggle_btn("wf-close-popout", "×", false)
-                        .h(px(22.0))
-                        .min_w(px(22.0))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.active_popout = None;
-                            cx.notify();
-                        })),
-                ),
+                    theme::icon_toggle_btn(
+                        "wf-fullscreen",
+                        if is_fs { "⤡" } else { "⤢" },
+                        is_fs,
+                    )
+                    .h(px(22.0))
+                    .min_w(px(22.0))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.toggle_fullscreen_target(FullscreenTarget::Waveform, cx);
+                    })),
+                )
+                .when(!is_fs, |bar| {
+                    bar.child(
+                        theme::icon_toggle_btn("wf-close-popout", "×", false)
+                            .h(px(22.0))
+                            .min_w(px(22.0))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.active_popout = None;
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
 }
 

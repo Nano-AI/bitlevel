@@ -6,7 +6,6 @@ use crate::asic_floorplan;
 use crate::campaign_map;
 use crate::coachmarks;
 use crate::guide_steps;
-use crate::schematic_canvas;
 use crate::code_editor;
 use crate::controller::{AppScreen, BenchMode, EditorTab, GameController};
 use crate::external_editor::ExternalEditorBridge;
@@ -21,7 +20,7 @@ use crate::theme;
 use crate::truth_table_strip;
 use crate::vim_editor::VimState;
 use crate::waveform_view;
-use bitlevel_core::{LevelId, LevelMode, SchematicNodeKind, TierId};
+use bitlevel_core::{DeviceKind, LevelId, LevelMode, NodeId, SchematicNodeKind, TierId};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::input::EditorState;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -49,6 +48,8 @@ gpui_kit::actions!(
         OpenProject,
         CopyShareCode,
         PasteShareCode,
+        ToggleFullscreen,
+        ToggleWindowFullscreen,
     ]
 );
 
@@ -73,7 +74,22 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-o", OpenProject, Some("BitLevelApp")),
         KeyBinding::new("cmd-shift-c", CopyShareCode, Some("BitLevelApp")),
         KeyBinding::new("cmd-shift-v", PasteShareCode, Some("BitLevelApp")),
+        KeyBinding::new("cmd-shift-f", ToggleFullscreen, Some("BitLevelApp")),
+        KeyBinding::new("cmd-ctrl-f", ToggleWindowFullscreen, Some("BitLevelApp")),
+        KeyBinding::new("f11", ToggleWindowFullscreen, Some("BitLevelApp")),
     ]);
+}
+
+/// Any panel, modal, or board node that can expand to fill 100% of the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FullscreenTarget {
+    Board,
+    Node(NodeId),
+    CodeEditor,
+    Waveform,
+    Inspector,
+    Lesson,
+    CampaignMap,
 }
 
 /// Optional CLI launch view target (`--view <campaign|workbench|asic>`).
@@ -246,6 +262,12 @@ pub struct BitLevelApp {
     /// Focus handles of text fields drawn on the board (properties card, Note being edited),
     /// refreshed every frame by `board_overlays::render`.
     pub board_text_focus: Vec<FocusHandle>,
+    /// Focus handle of the schematic canvas, refreshed during render so `capture_escape` never
+    /// reads keyed element state from an event handler.
+    pub board_canvas_focus: Option<FocusHandle>,
+    /// Active full-window target (`Board`, `Node(id)`, `CodeEditor`, `Waveform`, `Inspector`,
+    /// `Lesson`, or `CampaignMap`).
+    pub fullscreen_target: Option<FullscreenTarget>,
 }
 
 impl BitLevelApp {
@@ -272,6 +294,9 @@ impl BitLevelApp {
         let verilog_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("verilog")
+                .soft_wrap(false)
+                // Fold icons have a fixed 18 px gutter that doesn't zoom with the board editor node.
+                .folding(false)
                 .default_value(initial_v)
         });
         let asm_editor = cx.new(|cx| {
@@ -355,6 +380,8 @@ impl BitLevelApp {
             focus_handle,
             system: None,
             board_text_focus: Vec::new(),
+            board_canvas_focus: None,
+            fullscreen_target: None,
         };
 
         // Apply optional CLI launch flags (--sandbox, --level, --view)
@@ -414,6 +441,79 @@ impl BitLevelApp {
     pub fn is_text_entry_focused(&self, window: &Window, cx: &App) -> bool {
         self.is_code_editor_focused(window, cx)
             || self.board_text_focus.iter().any(|f| f.is_focused(window))
+    }
+
+    /// Live pressed-key readout for a Keyboard node (bus-wired Doom Keyboard or gate-wired).
+    pub fn keyboard_pressed_key(
+        &self,
+        node_id: bitlevel_core::NodeId,
+    ) -> Option<crate::keys::PressedKeyInfo> {
+        crate::system_board::keyboard_readout(self, node_id)
+    }
+
+    /// Whether Fast run is actively running on the machine (used to freeze the CPU circuit view).
+    pub fn is_fast_run_active(&self) -> bool {
+        crate::system_board::is_fast_run_active(self)
+    }
+
+    /// Active full-window target, if any.
+    pub fn fullscreen_target(&self) -> Option<&FullscreenTarget> {
+        self.fullscreen_target.as_ref()
+    }
+
+    /// Whether `target` is currently expanded to fill the window.
+    pub fn is_fullscreen_target(&self, target: &FullscreenTarget) -> bool {
+        self.fullscreen_target.as_ref() == Some(target)
+    }
+
+    /// Expand `target` to fill 100% of the window.
+    pub fn enter_fullscreen_target(&mut self, target: FullscreenTarget, cx: &mut Context<Self>) {
+        if self.fullscreen_target.as_ref() != Some(&target) {
+            if self.fullscreen_target_is_screen() {
+                crate::system_board::release_held(self);
+            }
+            self.fullscreen_target = Some(target);
+            cx.notify();
+        }
+    }
+
+    /// Toggle `target` between normal bench layout and 100% window fullscreen.
+    pub fn toggle_fullscreen_target(&mut self, target: FullscreenTarget, cx: &mut Context<Self>) {
+        if self.fullscreen_target.as_ref() == Some(&target) {
+            self.exit_fullscreen(cx);
+        } else {
+            self.enter_fullscreen_target(target, cx);
+        }
+    }
+
+    /// Exit any active in-window [`FullscreenTarget`], releasing any held Doom keys if needed.
+    pub fn exit_fullscreen(&mut self, cx: &mut Context<Self>) {
+        if self.fullscreen_target.take().is_some() {
+            crate::system_board::release_held(self);
+            cx.notify();
+        }
+    }
+
+    /// Whether `fullscreen_target` currently shows a Doom/machine `Screen` node (where unmodified
+    /// `Escape` belongs to Doom's in-game menu and `Shift+Esc` / `⌘⇧F` exits fullscreen).
+    pub fn fullscreen_target_is_screen(&self) -> bool {
+        let Some(FullscreenTarget::Node(id)) = self.fullscreen_target else {
+            return false;
+        };
+        self.controller
+            .board_graph()
+            .node(id)
+            .is_some_and(|n| matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Screen { .. })))
+    }
+
+    /// Clear `FullscreenTarget::Node(id)` if that node no longer exists on the board.
+    pub fn prune_fullscreen_target(&mut self) {
+        if let Some(FullscreenTarget::Node(id)) = self.fullscreen_target
+            && self.controller.board_graph().node(id).is_none()
+        {
+            self.fullscreen_target = None;
+            crate::system_board::release_held(self);
+        }
     }
 
     /// Return the embedded [`EditorState`] entity corresponding to `tab`.
@@ -495,6 +595,9 @@ impl BitLevelApp {
 
         self.pull_active_editor_into_controller(cx);
         self.controller.set_bench_mode(mode);
+        if !self.controller.hosts_system_machine() {
+            crate::system_board::clear_system(self, window);
+        }
         self.checks_cache = None;
         self.apply_bench_layout(mode);
         self.sync_editors_from_controller(window, cx);
@@ -552,7 +655,8 @@ impl BitLevelApp {
     pub fn select_level(&mut self, id: LevelId, window: &mut Window, cx: &mut Context<Self>) {
         let is_tier6 = id.0.starts_with("6.") || id.0 == "T6-SKIP";
         self.controller.select_level(id);
-        self.system = None;
+        crate::system_board::clear_system(self, window);
+        self.fullscreen_target = None;
         self.active_popout = None;
         self.brief_open = false;
         self.dock_drag = None;
@@ -591,7 +695,8 @@ impl BitLevelApp {
         cx: &mut Context<Self>,
     ) {
         self.controller.select_sandbox(preset_idx);
-        self.system = None;
+        crate::system_board::clear_system(self, window);
+        self.fullscreen_target = None;
         self.active_popout = None;
         self.brief_open = false;
         self.dock_drag = None;
@@ -674,6 +779,7 @@ impl BitLevelApp {
 
     /// Reset the active level back to its starter schematic and code templates.
     pub fn reset_current_level_starter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.controller.cancel_edit_component_definition();
         self.controller.load_starter_for_level();
         self.controller.last_verification = None;
         self.show_victory_stamp = false;
@@ -686,6 +792,7 @@ impl BitLevelApp {
 
     /// Apply the level's worked reference skeleton/solution so learners can inspect working code.
     pub fn apply_reference_solution(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.controller.cancel_edit_component_definition();
         self.controller.load_reference_solution();
         self.checks_cache = None;
         if self.controller.active_tab.is_code_tab() && self.code_layout == CodeSplitMode::Hidden {
@@ -703,6 +810,14 @@ impl BitLevelApp {
 
     /// Pull code edits, execute full verification on the active level, and run payoff or status toast.
     pub fn run_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.controller.editing_component().is_some() {
+            self.set_status(
+                "Finish editing this component (Save & Return or Cancel) before verifying.",
+                true,
+                cx,
+            );
+            return;
+        }
         // Run Doom has no level to verify: Test means the RV32IM kit (Check my CPU).
         if self.controller.is_doom_sandbox() {
             crate::system_board::check_my_cpu(self, window, cx);
@@ -943,7 +1058,26 @@ impl BitLevelApp {
     /// Escape closes the topmost overlay (payoff, brief, pop-out, floating code) before anything
     /// underneath sees the key, then hands keyboard focus back to the board.
     fn capture_escape(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if ev.keystroke.key != "escape" || self.is_text_entry_focused(window, cx) {
+        if ev.keystroke.key != "escape" {
+            return;
+        }
+        let text_focused = self.is_text_entry_focused(window, cx);
+        if should_exit_fullscreen_on_escape(
+            self.fullscreen_target.as_ref(),
+            self.fullscreen_target_is_screen(),
+            &ev.keystroke.modifiers,
+            text_focused,
+        ) {
+            self.exit_fullscreen(cx);
+            let target = self
+                .board_canvas_focus
+                .as_ref()
+                .unwrap_or(&self.focus_handle);
+            window.focus(target, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.fullscreen_target_is_screen() || text_focused {
             return;
         }
         let closed = if payoff::handle_escape(self, cx) {
@@ -961,14 +1095,29 @@ impl BitLevelApp {
             false
         };
         if closed {
-            let board = schematic_canvas::ui_state(window, cx).read(cx).canvas_focus.clone();
-            window.focus(&board, cx);
+            let target = self
+                .board_canvas_focus
+                .as_ref()
+                .unwrap_or(&self.focus_handle);
+            window.focus(target, cx);
             cx.stop_propagation();
             cx.notify();
         }
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fullscreen_target_is_screen()
+            && crate::system_board::fullscreen_screen_key(
+                self,
+                ev.keystroke.key.as_str(),
+                ev.keystroke.modifiers,
+                true,
+            )
+        {
+            cx.stop_propagation();
+            return;
+        }
+
         // Never intercept typing while a code editor or a board text field holds focus.
         if self.is_text_entry_focused(window, cx) {
             return;
@@ -1026,6 +1175,32 @@ impl BitLevelApp {
                 cx.notify();
             }
             return;
+        }
+
+        if (mods.platform || mods.control)
+            && !mods.shift
+            && !mods.alt
+            && self.active_popout.is_none()
+            && !self.brief_open
+            && self.payoff.is_none()
+            && self.code_layout != CodeSplitMode::Full
+            && self.controller.screen != AppScreen::TechTree
+        {
+            if key.eq_ignore_ascii_case("c") {
+                let count = self.controller.copy_selected_group();
+                if count > 0 {
+                    let noun = if count == 1 { "part" } else { "parts" };
+                    self.set_status(format!("Copied {count} {noun}."), false, cx);
+                }
+                return;
+            }
+            if key.eq_ignore_ascii_case("v") && self.controller.board_takes_edits() {
+                let pasted = self.controller.paste_group();
+                if !pasted.is_empty() {
+                    cx.notify();
+                }
+                return;
+            }
         }
 
         if (mods.platform || mods.control)
@@ -1123,9 +1298,10 @@ impl BitLevelApp {
         };
         let status_toast = self.render_status_toast(cx);
 
+        let edit_banner = self.render_edit_definition_banner(cx);
         // Fixed slots: mission bar / [rail+bay | mode selector over board | machine bay] /
         // docked test panel, with overlays anchored below the mission bar.
-        let board_area = div()
+        let canvas_stack = div()
             .relative()
             .flex_1()
             .min_w_0()
@@ -1135,6 +1311,18 @@ impl BitLevelApp {
             .child(main_stage)
             .children(guide_steps::render(self, window, cx))
             .children(status_toast);
+
+        let board_area = div()
+            .v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(theme::MASK_DEEP))
+            .when_some(edit_banner, |col, banner| {
+                col.child(div().flex_shrink_0().w_full().child(banner))
+            })
+            .child(canvas_stack);
 
         let middle_row = div()
             .relative()
@@ -1179,6 +1367,232 @@ impl BitLevelApp {
             .into_any_element()
     }
 
+    /// Top banner shown while editing a reusable component definition on the canvas.
+    fn render_edit_definition_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let name = self.controller.editing_component_name()?;
+        let label = format!("Editing function: {name}");
+        Some(
+            div()
+                .id("edit-fn-banner")
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .h(px(38.0))
+                .px(px(14.0))
+                .bg(rgb(theme::STEEL_900))
+                .border_b_1()
+                .border_color(rgb(theme::AMBER))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(theme::AMBER)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::T13))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::INK))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::T11))
+                                .text_color(rgb(theme::INK_3))
+                                .child("Changes update all instances on Save"),
+                        ),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            materials::plate_button(
+                                "edit-fn-cancel",
+                                "Cancel",
+                                PlateKind::Secondary,
+                                false,
+                            )
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .text_size(px(theme::T13))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.controller.cancel_edit_component_definition();
+                                app.set_status("Discarded component edits.", false, cx);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            materials::plate_button(
+                                "edit-fn-save",
+                                "Save & Return",
+                                PlateKind::Primary,
+                                false,
+                            )
+                            .h(px(26.0))
+                            .px(px(12.0))
+                            .text_size(px(theme::T13))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                let name = app
+                                    .controller
+                                    .editing_component_name()
+                                    .unwrap_or_else(|| "component".into());
+                                match app.controller.save_component_definition() {
+                                    Ok(()) => app.set_status(
+                                        format!("Saved {name} and updated live instances."),
+                                        false,
+                                        cx,
+                                    ),
+                                    Err(err) => app.set_status(err, true, cx),
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Render the active [`FullscreenTarget`] at 100% of the window with a floating exit pill.
+    fn render_fullscreen_host(
+        &mut self,
+        target: FullscreenTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if target != FullscreenTarget::Board
+            && (window.focused(cx).is_none()
+                || self
+                    .board_canvas_focus
+                    .as_ref()
+                    .is_some_and(|f| f.is_focused(window)))
+        {
+            window.focus(&self.focus_handle, cx);
+        }
+        let is_screen = self.fullscreen_target_is_screen();
+        let content: AnyElement = match target {
+            FullscreenTarget::Board => {
+                let edit_banner = self.render_edit_definition_banner(cx);
+                let canvas = crate::schematic_canvas::render(self, window, cx);
+                div()
+                    .v_flex()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .bg(rgb(theme::MASK_DEEP))
+                    .when_some(edit_banner, |col, banner| {
+                        col.child(div().flex_shrink_0().w_full().child(banner))
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(canvas),
+                    )
+                    .into_any_element()
+            }
+            FullscreenTarget::Node(id) => {
+                crate::board_overlays::render_fullscreen_node(self, id, window, cx)
+            }
+            FullscreenTarget::CodeEditor => {
+                crate::code_editor::render_fullscreen(self, window, cx)
+            }
+            FullscreenTarget::Waveform => div()
+                .size_full()
+                .bg(rgb(theme::STEEL_950))
+                .child(crate::waveform_view::render(self, window, cx))
+                .into_any_element(),
+            FullscreenTarget::Inspector => div()
+                .size_full()
+                .bg(rgb(theme::STEEL_950))
+                .child(crate::inspector_panel::render(self, window, cx))
+                .into_any_element(),
+            FullscreenTarget::Lesson => crate::lesson_panel::render_fullscreen(self, window, cx),
+            FullscreenTarget::CampaignMap => {
+                if self.active_popout == Some(PopoutPanel::Map) {
+                    crate::campaign_map::render(self, window, cx)
+                } else {
+                    crate::tech_tree::render(self, window, cx)
+                }
+            }
+        };
+
+        let hint = if is_screen {
+            "Shift+Esc · ⌘⇧F"
+        } else {
+            "Esc · ⌘⇧F"
+        };
+        let exit_pill = div()
+            .id("fullscreen-exit-pill")
+            .absolute()
+            .top(px(12.0))
+            .right(px(12.0))
+            .h_flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .bg(rgba(0x0C1016E0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::INK_3))
+                    .px_1()
+                    .child(hint),
+            )
+            .child(
+                materials::plate_button("fs-win-toggle", "⛶ Window", PlateKind::Ghost, false)
+                    .h(px(26.0))
+                    .px_2()
+                    .text_size(px(theme::T11))
+                    .on_click(|_, window, _| {
+                        window.toggle_fullscreen();
+                    }),
+            )
+            .child(
+                materials::plate_button(
+                    "fs-exit-btn",
+                    "Exit Fullscreen",
+                    PlateKind::Secondary,
+                    false,
+                )
+                .h(px(26.0))
+                .px_2p5()
+                .text_size(px(theme::T11))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.exit_fullscreen(cx);
+                })),
+            );
+
+        let status_toast = self.render_status_toast(cx);
+        div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(theme::STEEL_950))
+            .child(content)
+            .child(exit_pill)
+            .children(status_toast)
+            .into_any_element()
+    }
+
     /// Render the bottom-left floating toast (flat, path-drawn check or cross).
     fn render_status_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let banner = self.status_banner.as_ref()?;
@@ -1218,8 +1632,8 @@ impl BitLevelApp {
             materials::panel(Elevation::Floating)
                 .id("status-toast")
                 .absolute()
-                .left(px(16.0))
-                .bottom(px(54.0))
+                .left(px(12.0))
+                .bottom(px(68.0))
                 .max_w(px(460.0))
                 .h_flex()
                 .items_center()
@@ -1256,19 +1670,24 @@ impl BitLevelApp {
 
 impl Render for BitLevelApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.controller.screen {
-            AppScreen::TechTree => div()
-                .v_flex()
-                .size_full()
-                .child(mission_bar::render(self, window, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(tech_tree::render(self, window, cx)),
-                )
-                .into_any_element(),
-            AppScreen::Workbench | AppScreen::Sandbox => self.render_workbench(window, cx),
+        self.prune_fullscreen_target();
+        let body = if let Some(target) = self.fullscreen_target.clone() {
+            self.render_fullscreen_host(target, window, cx)
+        } else {
+            match self.controller.screen {
+                AppScreen::TechTree => div()
+                    .v_flex()
+                    .size_full()
+                    .child(mission_bar::render(self, window, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(tech_tree::render(self, window, cx)),
+                    )
+                    .into_any_element(),
+                AppScreen::Workbench | AppScreen::Sandbox => self.render_workbench(window, cx),
+            }
         };
 
         div()
@@ -1336,6 +1755,22 @@ impl Render for BitLevelApp {
             .on_action(cx.listener(|app, _: &PasteShareCode, window, cx| {
                 app.paste_share_code(window, cx);
             }))
+            .on_action(cx.listener(|app, _: &ToggleFullscreen, _, cx| {
+                if app.fullscreen_target.is_some() {
+                    app.exit_fullscreen(cx);
+                } else {
+                    let target = default_fullscreen_target_for_context(
+                        app.controller.screen,
+                        app.active_popout,
+                        app.brief_open,
+                        app.controller.selected_node,
+                    );
+                    app.enter_fullscreen_target(target, cx);
+                }
+            }))
+            .on_action(cx.listener(|_, _: &ToggleWindowFullscreen, window, _| {
+                window.toggle_fullscreen();
+            }))
             .on_drop(cx.listener(|app, paths: &ExternalPaths, window, cx| {
                 let project = paths.paths().iter().find(|p| {
                     p.extension().is_some_and(|e| e == project_file::EXTENSION)
@@ -1350,6 +1785,23 @@ impl Render for BitLevelApp {
             }))
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 app.handle_key_down(ev, window, cx);
+            }))
+            .on_key_up(cx.listener(|app, ev: &KeyUpEvent, _window, cx| {
+                if app.fullscreen_target_is_screen()
+                    && crate::system_board::fullscreen_screen_key(
+                        app,
+                        ev.keystroke.key.as_str(),
+                        ev.keystroke.modifiers,
+                        false,
+                    )
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|app, ev: &ModifiersChangedEvent, _window, _cx| {
+                if app.fullscreen_target_is_screen() {
+                    crate::system_board::fullscreen_screen_modifiers(app, ev.modifiers);
+                }
             }))
             .child(
                 div()
@@ -1382,6 +1834,45 @@ fn default_code_layout_for_mode(mode: LevelMode) -> CodeSplitMode {
     }
 }
 
+fn default_fullscreen_target_for_context(
+    screen: AppScreen,
+    popout: Option<PopoutPanel>,
+    brief_open: bool,
+    selected_node: Option<NodeId>,
+) -> FullscreenTarget {
+    if screen == AppScreen::TechTree || popout == Some(PopoutPanel::Map) {
+        return FullscreenTarget::CampaignMap;
+    }
+    match popout {
+        Some(PopoutPanel::Waveform) => return FullscreenTarget::Waveform,
+        Some(PopoutPanel::Inspector) => return FullscreenTarget::Inspector,
+        Some(PopoutPanel::Guide) => return FullscreenTarget::Lesson,
+        _ => {}
+    }
+    if brief_open {
+        return FullscreenTarget::Lesson;
+    }
+    if let Some(id) = selected_node {
+        return FullscreenTarget::Node(id);
+    }
+    FullscreenTarget::Board
+}
+
+fn should_exit_fullscreen_on_escape(
+    target: Option<&FullscreenTarget>,
+    is_screen_node: bool,
+    mods: &Modifiers,
+    text_focused: bool,
+) -> bool {
+    if target.is_none() || text_focused {
+        return false;
+    }
+    if is_screen_node {
+        return mods.shift;
+    }
+    true
+}
+
 fn default_center_mode(mode: LevelMode) -> CenterViewMode {
     match mode {
         LevelMode::Schematic | LevelMode::Sandbox => CenterViewMode::Schematic,
@@ -1391,5 +1882,106 @@ fn default_center_mode(mode: LevelMode) -> CenterViewMode {
         | LevelMode::TinyC
         | LevelMode::AsicProtocol
         | LevelMode::FastTrackTrial => CenterViewMode::Code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn doom_screen_fullscreen_preserves_plain_escape_and_exits_on_shift_escape() {
+        let screen = FullscreenTarget::Node(NodeId(42));
+        let board = FullscreenTarget::Board;
+        let plain = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        assert!(!should_exit_fullscreen_on_escape(
+            Some(&screen),
+            true,
+            &plain,
+            false
+        ));
+        assert!(should_exit_fullscreen_on_escape(
+            Some(&screen),
+            true,
+            &shift,
+            false
+        ));
+        assert!(should_exit_fullscreen_on_escape(
+            Some(&board),
+            false,
+            &plain,
+            false
+        ));
+        assert!(!should_exit_fullscreen_on_escape(
+            Some(&FullscreenTarget::CodeEditor),
+            false,
+            &plain,
+            true
+        ));
+        assert!(!should_exit_fullscreen_on_escape(None, false, &plain, false));
+
+        assert_eq!(
+            default_fullscreen_target_for_context(
+                AppScreen::Workbench,
+                Some(PopoutPanel::Waveform),
+                false,
+                Some(NodeId(7))
+            ),
+            FullscreenTarget::Waveform
+        );
+        assert_eq!(
+            default_fullscreen_target_for_context(
+                AppScreen::Workbench,
+                Some(PopoutPanel::Inspector),
+                false,
+                Some(NodeId(7))
+            ),
+            FullscreenTarget::Inspector
+        );
+        assert_eq!(
+            default_fullscreen_target_for_context(
+                AppScreen::Workbench,
+                Some(PopoutPanel::Guide),
+                false,
+                Some(NodeId(7))
+            ),
+            FullscreenTarget::Lesson
+        );
+        assert_eq!(
+            default_fullscreen_target_for_context(
+                AppScreen::Workbench,
+                None,
+                true,
+                Some(NodeId(7))
+            ),
+            FullscreenTarget::Lesson
+        );
+        assert_eq!(
+            default_fullscreen_target_for_context(
+                AppScreen::TechTree,
+                None,
+                false,
+                Some(NodeId(7))
+            ),
+            FullscreenTarget::CampaignMap
+        );
+        assert_eq!(
+            default_fullscreen_target_for_context(
+                AppScreen::Workbench,
+                None,
+                false,
+                Some(NodeId(7))
+            ),
+            FullscreenTarget::Node(NodeId(7))
+        );
+        assert_eq!(
+            default_fullscreen_target_for_context(AppScreen::Workbench, None, false, None),
+            FullscreenTarget::Board
+        );
     }
 }

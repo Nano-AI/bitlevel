@@ -311,9 +311,9 @@ int fclose(FILE *f) {
 }
 
 size_t fread(void *p, size_t size, size_t n, FILE *f) {
-    if (f->kind != ROM_FILE || size == 0) return 0;
-    size_t want = size * n, left = f->size - f->pos;
-    if (want > left) want = left - left % size;
+    if (f->kind != ROM_FILE || size == 0 || n == 0 || f->pos >= f->size) return 0;
+    size_t left = f->size - f->pos;
+    size_t want = n > left / size ? left - left % size : size * n;
     memcpy(p, ROM_BASE + f->pos, want);
     f->pos += want;
     return want / size;
@@ -343,9 +343,14 @@ int puts(const char *s) {
 }
 
 int fseek(FILE *f, long off, int whence) {
-    long base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? (long)f->pos : (long)f->size;
-    if (base + off < 0) return -1;
-    f->pos = base + off;
+    long long base;
+    if (whence == SEEK_SET) base = 0;
+    else if (whence == SEEK_CUR) base = (long long)f->pos;
+    else if (whence == SEEK_END) base = (long long)f->size;
+    else return -1;
+    long long target = base + (long long)off;
+    if (target < 0 || target > (long long)UINT32_MAX) return -1;
+    f->pos = (uint32_t)target;
     return 0;
 }
 
@@ -399,8 +404,8 @@ static int format(Out *o, const char *fmt, va_list ap) {
         }
         for (; *fmt == 'l' || *fmt == 'h' || *fmt == 'z'; fmt++) longs += *fmt == 'l';
 
-        char tmp[24], *s = tmp;
-        int n = 0, neg = 0;
+        char tmp[32], *s = tmp;
+        int n = 0, neg = 0, is_ptr = 0;
         unsigned long long u = 0;
         unsigned base = 10;
         switch (*fmt) {
@@ -428,7 +433,7 @@ static int format(Out *o, const char *fmt, va_list ap) {
             break;
         }
         case 'p':
-            u = (uintptr_t)va_arg(ap, void *), base = 16, put(o, '0'), put(o, 'x');
+            u = (uintptr_t)va_arg(ap, void *), base = 16, is_ptr = 1;
             break;
         case 'x': case 'X': case 'o': case 'u':
             u = longs >= 2 ? va_arg(ap, unsigned long long) : va_arg(ap, unsigned);
@@ -444,14 +449,20 @@ static int format(Out *o, const char *fmt, va_list ap) {
         {
             const char *digits = *fmt == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
             char *e = tmp + sizeof tmp;
+            int max_prec = (int)sizeof tmp - 4;
+            int clamped_prec = prec > max_prec ? max_prec : prec;
             do *--e = digits[u % base]; while ((u /= base));
-            while (tmp + sizeof tmp - e < prec) *--e = '0';
+            while (tmp + sizeof tmp - e < clamped_prec) *--e = '0';
             if (neg) *--e = '-';
             else if (plus) *--e = '+';
             else if (space) *--e = ' ';
-            s = e, n = tmp + sizeof tmp - e;
+            if (is_ptr) { *--e = 'x'; *--e = '0'; }
+            s = e, n = (int)(tmp + sizeof tmp - e);
             if (prec >= 0) zero = 0;
-            if (zero && (neg || plus || space) && n < width) put(o, *s++), n--, width--;
+            if (zero && n < width) {
+                if (is_ptr) { put(o, *s++); put(o, *s++); n -= 2; width -= 2; }
+                else if (neg || plus || space) { put(o, *s++); n--; width--; }
+            }
         }
     emit:
         if (!left) pad(o, zero ? '0' : ' ', width - n);

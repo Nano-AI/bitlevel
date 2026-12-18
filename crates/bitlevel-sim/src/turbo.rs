@@ -14,19 +14,21 @@
 //! reads are levelized like cells, so one settle per cycle fetches, decodes and loads.
 
 use crate::doom_machine::MemoryBus;
+use crate::schematic_compile::ComponentLibrary;
 use bitlevel_core::{
     Cell, CellKind, Diagnostic, LogicBit, LogicVec, NetId, Netlist, PortDir, SourceKind,
 };
-use std::collections::{HashMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Slot that always reads 0: absent input pins (X/Z in 2-state).
-const ZERO: u32 = 0;
+pub(crate) const ZERO: u32 = 0;
 /// Slot that always reads 1: absent active-high enables and active-low resets.
-const ONE: u32 = 1;
+pub(crate) const ONE: u32 = 1;
 /// Write-only slot for outputs that aren't connected.
-const SINK: u32 = 2;
+pub(crate) const SINK: u32 = 2;
 /// Net `n` lives in slot `n + FIRST_NET`.
-const FIRST_NET: u32 = 3;
+pub(crate) const FIRST_NET: u32 = 3;
 
 fn mask(width: usize) -> u64 {
     if width >= 64 {
@@ -75,7 +77,7 @@ fn div_rem(a: u64, b: u64, w: u32, signed: bool, div: bool) -> u64 {
 /// One levelized combinational step. Slot fields are indices into `TurboSim::slots`; `om` masks
 /// the result to the narrower of the cell's result width and the output net's width.
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Buf {
         a: u32,
         out: u32,
@@ -274,9 +276,93 @@ enum Op {
 }
 
 impl Op {
+    /// Read-only visit of every slot field (outputs first), for bounds validation.
+    #[cfg(feature = "jit")]
+    pub(crate) fn visit_slots_ref(&self, f: &mut impl FnMut(u32, bool)) {
+        match *self {
+            Op::Buf { a, out, .. }
+            | Op::Not { a, out, .. }
+            | Op::Slice { a, out, .. }
+            | Op::Qn { q: a, out, .. } => {
+                f(out, true);
+                f(a, false);
+            }
+            Op::And { a, b, out, .. }
+            | Op::Or { a, b, out, .. }
+            | Op::Xor { a, b, out, .. }
+            | Op::Nand { a, b, out, .. }
+            | Op::Nor { a, b, out, .. }
+            | Op::Xnor { a, b, out, .. }
+            | Op::Sub { a, b, out, .. }
+            | Op::Add2 { a, b, out, .. }
+            | Op::Mul { a, b, out, .. }
+            | Op::DivRem { a, b, out, .. }
+            | Op::Shl { a, b, out, .. }
+            | Op::Shr { a, b, out, .. }
+            | Op::Sar { a, b, out, .. }
+            | Op::Eq { a, b, out, .. }
+            | Op::Lt { a, b, out, .. }
+            | Op::Ltu { a, b, out, .. } => {
+                f(out, true);
+                f(a, false);
+                f(b, false);
+            }
+            Op::TriBuf { a, en, out, .. } | Op::Latch { en, d: a, out, .. } => {
+                f(out, true);
+                f(a, false);
+                f(en, false);
+            }
+            Op::Mux2 { sel, a, b, out, .. } => {
+                f(out, true);
+                f(sel, false);
+                f(a, false);
+                f(b, false);
+            }
+            Op::Mux {
+                sel,
+                ref table,
+                out,
+                ..
+            } => {
+                f(out, true);
+                f(sel, false);
+                table.iter().for_each(|&t| f(t, false));
+            }
+            Op::Add {
+                a,
+                b,
+                cin,
+                out,
+                cout,
+                ..
+            } => {
+                f(out, true);
+                f(cout, true);
+                f(a, false);
+                f(b, false);
+                f(cin, false);
+            }
+            Op::Concat { ref parts, out, .. } => {
+                f(out, true);
+                parts.iter().for_each(|&(p, _)| f(p, false));
+            }
+            Op::Rom { addr, out, .. }
+            | Op::SramRead { addr, out, .. }
+            | Op::BusRead { addr, out } => {
+                f(out, true);
+                f(addr, false);
+            }
+            Op::AsyncReset { rst, rst_n, q, .. } => {
+                f(q, true);
+                f(rst, false);
+                f(rst_n, false);
+            }
+        }
+    }
+
     /// Calls `f(slot, is_output)` on every slot field (outputs first), for validation and the
     /// compile-time optimizations.
-    fn visit_slots(&mut self, f: &mut impl FnMut(&mut u32, bool)) {
+    pub(crate) fn visit_slots(&mut self, f: &mut impl FnMut(&mut u32, bool)) {
         match self {
             Op::Buf { a, out, .. }
             | Op::Not { a, out, .. }
@@ -371,54 +457,73 @@ const BUS_PORTS: [(&str, PortDir, usize); 9] = [
 
 /// Slots of the bus ports the run loop touches.
 #[derive(Debug, Clone, Copy)]
-struct BusSlots {
-    imem_data: u32,
-    dmem_rdata: u32,
-    imem_addr: u32,
-    dmem_addr: u32,
-    dmem_wdata: u32,
-    dmem_wmask: u32,
-    dmem_we: u32,
+pub(crate) struct BusSlots {
+    pub(crate) imem_data: u32,
+    pub(crate) dmem_rdata: u32,
+    pub(crate) imem_addr: u32,
+    pub(crate) dmem_addr: u32,
+    pub(crate) dmem_wdata: u32,
+    pub(crate) dmem_wmask: u32,
+    pub(crate) dmem_we: u32,
 }
 
 #[derive(Debug, Clone)]
-struct DffCommit {
-    d: u32,
-    en: u32,
-    rst: u32,
-    rst_n: u32,
-    q: u32,
-    om: u64,
-    reset: u64,
+pub(crate) struct DffCommit {
+    pub(crate) d: u32,
+    pub(crate) en: u32,
+    pub(crate) rst: u32,
+    pub(crate) rst_n: u32,
+    pub(crate) q: u32,
+    pub(crate) om: u64,
+    pub(crate) reset: u64,
 }
 
 #[derive(Debug, Clone)]
-struct SramWrite {
-    we: u32,
-    addr: u32,
-    din: u32,
-    mem: u32,
-    wm: u64,
+pub(crate) struct SramWrite {
+    pub(crate) we: u32,
+    pub(crate) addr: u32,
+    pub(crate) din: u32,
+    pub(crate) mem: u32,
+    pub(crate) wm: u64,
 }
 
 /// 2-state compiled simulator. See the module docs.
 #[derive(Debug, Clone)]
 pub struct TurboSim {
-    slots: Vec<u64>,
-    ops: Vec<Op>,
-    dffs: Vec<DffCommit>,
+    pub(crate) slots: Vec<u64>,
+    pub(crate) ops: Vec<Op>,
+    pub(crate) dffs: Vec<DffCommit>,
     dff_next: Vec<u64>,
-    sram_writes: Vec<SramWrite>,
-    mems: Vec<Vec<u64>>,
+    pub(crate) sram_writes: Vec<SramWrite>,
+    pub(crate) mems: Vec<Vec<u64>>,
     /// Input/inout port name -> (slot, width mask).
     inputs: HashMap<String, (u32, u64)>,
     /// Port and net names -> slot (ports win over nets of the same name).
-    names: HashMap<String, u32>,
+    pub(crate) names: HashMap<String, u32>,
     cycle: u64,
     /// Power-on slot values (constants, Dff reset values, pulls), restored by `reset_cpu`.
     init: Vec<u64>,
     /// Set by `compile_cpu`.
-    bus: Option<BusSlots>,
+    pub(crate) bus: Option<BusSlots>,
+    /// Non-fatal compile warnings (e.g. `TURBO-W1` for undriven active-low reset).
+    warnings: Vec<Diagnostic>,
+    /// Optional Cranelift JIT compiled program; falls back to interpreter when `None`.
+    #[cfg(feature = "jit")]
+    jit: Option<std::sync::Arc<crate::turbo_jit::JitProgram>>,
+}
+
+#[cfg(feature = "jit")]
+fn with_mem_ptrs<R>(mems: &mut [Vec<u64>], f: impl FnOnce(&mut [*mut u64]) -> R) -> R {
+    if mems.len() <= 16 {
+        let mut buf = [std::ptr::null_mut(); 16];
+        for (dst, src) in buf.iter_mut().zip(mems.iter_mut()) {
+            *dst = src.as_mut_ptr();
+        }
+        f(&mut buf[..mems.len()])
+    } else {
+        let mut buf: Vec<*mut u64> = mems.iter_mut().map(Vec::as_mut_ptr).collect();
+        f(&mut buf)
+    }
 }
 
 fn reset_asserted(s: &[u64], rst: u32, rst_n: u32) -> bool {
@@ -451,19 +556,51 @@ fn err(code: &str, msg: String) -> Diagnostic {
 impl TurboSim {
     /// Compile `netlist`, or explain (codes `TURBO-E1`..`TURBO-E5`) why turbo can't run it.
     pub fn compile(netlist: &Netlist) -> Result<TurboSim, Vec<Diagnostic>> {
-        Self::build(netlist, None)
+        Self::compile_with_library(netlist, &ComponentLibrary::new())
+    }
+
+    /// Compile `netlist` resolving any [`CellKind::CustomInst`] cells against `library`.
+    pub fn compile_with_library(
+        netlist: &Netlist,
+        library: &ComponentLibrary,
+    ) -> Result<TurboSim, Vec<Diagnostic>> {
+        let flat = flatten_custom_insts(netlist, library)?;
+        Self::build(&flat, None, true)
     }
 
     /// Compile a CPU with the exact bus ports (`clk rst imem_data dmem_rdata` in, `imem_addr
     /// dmem_addr dmem_wdata dmem_wmask dmem_we` out). Every missing, misdirected or wrong-width
     /// port is listed in one `TURBO-E10`; otherwise as [`compile`](Self::compile).
     pub fn compile_cpu(netlist: &Netlist) -> Result<TurboSim, Vec<Diagnostic>> {
+        Self::compile_cpu_with_library(netlist, &ComponentLibrary::new())
+    }
+
+    /// Compile a CPU resolving any [`CellKind::CustomInst`] cells against `library`.
+    pub fn compile_cpu_with_library(
+        netlist: &Netlist,
+        library: &ComponentLibrary,
+    ) -> Result<TurboSim, Vec<Diagnostic>> {
+        Self::compile_cpu_inner(netlist, library, true)
+    }
+
+    /// [`compile_cpu`](Self::compile_cpu) without the JIT: for short runs (lockstep checks)
+    /// where the Cranelift compile costs more than it saves.
+    pub(crate) fn compile_cpu_interpreted(netlist: &Netlist) -> Result<TurboSim, Vec<Diagnostic>> {
+        Self::compile_cpu_inner(netlist, &ComponentLibrary::new(), false)
+    }
+
+    fn compile_cpu_inner(
+        netlist: &Netlist,
+        library: &ComponentLibrary,
+        jit: bool,
+    ) -> Result<TurboSim, Vec<Diagnostic>> {
+        let flat = flatten_custom_insts(netlist, library)?;
         let mut slots = [0u32; 9];
         let mut problems = Vec::new();
         let dir_name = |d: PortDir| format!("{d:?}").to_lowercase();
         for (i, &(name, dir, width)) in BUS_PORTS.iter().enumerate() {
-            let port = netlist.ports.iter().find(|p| p.name == name);
-            match (port, netlist.port_nets.get(name)) {
+            let port = flat.ports.iter().find(|p| p.name == name);
+            match (port, flat.port_nets.get(name)) {
                 (Some(p), Some(&id)) if p.dir == dir && p.width == width => {
                     slots[i] = id.0 + FIRST_NET;
                 }
@@ -500,7 +637,7 @@ impl TurboSim {
             dmem_we,
         ] = slots;
         Self::build(
-            netlist,
+            &flat,
             Some(BusSlots {
                 imem_data,
                 dmem_rdata,
@@ -510,12 +647,23 @@ impl TurboSim {
                 dmem_wmask,
                 dmem_we,
             }),
+            jit,
         )
     }
 
-    fn build(netlist: &Netlist, bus: Option<BusSlots>) -> Result<TurboSim, Vec<Diagnostic>> {
+    /// Non-fatal diagnostics emitted while compiling this netlist (e.g. `TURBO-W1`).
+    pub fn warnings(&self) -> &[Diagnostic] {
+        &self.warnings
+    }
+
+    fn build(
+        netlist: &Netlist,
+        bus: Option<BusSlots>,
+        jit: bool,
+    ) -> Result<TurboSim, Vec<Diagnostic>> {
         let nets = &netlist.nets;
         let mut errs = Vec::new();
+        let mut warnings = Vec::new();
 
         for net in nets.iter().filter(|n| n.width > 64) {
             errs.push(err(
@@ -537,12 +685,17 @@ impl TurboSim {
         }
 
         let mut drivers = vec![0usize; nets.len()];
+        let mut is_inout_port = vec![false; nets.len()];
+        let mut has_tribuf_driver = vec![false; nets.len()];
         for port in &netlist.ports {
             if matches!(port.dir, PortDir::Input | PortDir::InOut)
                 && let Some(&id) = netlist.port_nets.get(&port.name)
                 && let Some(d) = drivers.get_mut(id.0 as usize)
             {
                 *d += 1;
+                if port.dir == PortDir::InOut {
+                    is_inout_port[id.0 as usize] = true;
+                }
             }
         }
         for cell in netlist
@@ -553,35 +706,58 @@ impl TurboSim {
             for id in cell.outputs.values() {
                 if let Some(d) = drivers.get_mut(id.0 as usize) {
                     *d += 1;
+                    if cell.kind == CellKind::TriBuf {
+                        has_tribuf_driver[id.0 as usize] = true;
+                    }
                 }
             }
         }
-        for (net, &n) in nets.iter().zip(&drivers).filter(|&(_, &n)| n > 1) {
-            errs.push(
-                err("TURBO-E4", format!("net `{}` has {n} drivers; turbo is 2-state and can't resolve shared or tri-state nets", net.name))
-                    .with_hint("Use a mux instead of several drivers on one wire."),
-            );
+        for (i, (net, &n)) in nets.iter().zip(&drivers).enumerate().filter(|&(_, (_, &n))| n > 1) {
+            let (msg, hint) = if is_inout_port[i] {
+                (
+                    format!(
+                        "net `{}` is a bidirectional `inout` port with {n} drivers; turbo is 2-state and can't resolve shared or tri-state nets",
+                        net.name
+                    ),
+                    "Split bidirectional `inout` ports into separate `input`, `output`, and enable signals, or replace tri-state (`TriBuf`) buses with a mux.",
+                )
+            } else if has_tribuf_driver[i] {
+                (
+                    format!(
+                        "net `{}` has {n} drivers (including `TriBuf`); turbo is 2-state and can't resolve tri-state buses",
+                        net.name
+                    ),
+                    "Replace tri-state (`TriBuf`) buses with a mux, or split bidirectional I/O into separate `input` and `output` ports.",
+                )
+            } else {
+                (
+                    format!(
+                        "net `{}` has {n} drivers; turbo is 2-state and can't resolve shared or tri-state nets",
+                        net.name
+                    ),
+                    "Use a mux instead of several drivers on one wire.",
+                )
+            };
+            errs.push(err("TURBO-E4", msg).with_hint(hint));
         }
 
         let clk_port = netlist.port_nets.get("clk").copied();
-        // A submodule's `clk` is the top `clk` through plain copies (`Buf`): follow them back.
+        // A submodule or CustomInst port is wired through plain copies (`Buf`): follow them back
+        // to the original source net for clock and undriven-reset checks.
         let copy_of: HashMap<NetId, NetId> = netlist
             .cells
             .iter()
             .filter(|c| c.kind == CellKind::Buf)
             .filter_map(|c| Some((*c.outputs.values().next()?, *c.inputs.get("a")?)))
             .collect();
-        let is_top_clk = |mut net: NetId| {
+        let root_of = |mut net: NetId| -> NetId {
             for _ in 0..=copy_of.len() {
-                if Some(net) == clk_port {
-                    return true;
-                }
                 match copy_of.get(&net) {
                     Some(&src) => net = src,
-                    None => return false,
+                    None => return net,
                 }
             }
-            false
+            net
         };
         for cell in &netlist.cells {
             match &cell.kind {
@@ -597,16 +773,40 @@ impl TurboSim {
                     ));
                 }
                 CellKind::Dff { .. } | CellKind::Sram { .. } => {
-                    let clk = cell.inputs.get("clk").or_else(|| cell.inputs.get("clock"));
-                    if let Some(&clk) = clk
-                        && !is_top_clk(clk)
-                        && drivers.get(clk.0 as usize).is_some_and(|&n| n > 0)
+                    if matches!(cell.kind, CellKind::Dff { .. })
+                        && let Some(&rst_n) =
+                            cell.inputs.get("rst_n").or_else(|| cell.inputs.get("reset_n"))
                     {
-                        let name = nets.get(clk.0 as usize).map_or("?", |n| n.name.as_str());
-                        errs.push(
-                            err("TURBO-E5", format!("`{}` is clocked by `{name}`; turbo only runs logic clocked by the top-level `clk` port", cell.name))
-                                .with_hint("Clock every register from `clk` (use an enable instead of a gated or inverted clock)."),
-                        );
+                        let root = root_of(rst_n);
+                        if drivers.get(root.0 as usize) == Some(&0)
+                            && let Some(net) = nets.get(root.0 as usize)
+                            && !(net.pullup && !net.pulldown)
+                        {
+                            warnings.push(
+                                Diagnostic::warning(
+                                    SourceKind::Simulation,
+                                    "TURBO-W1",
+                                    format!(
+                                        "`{}` has an undriven active-low reset net `{}`; in 2-state turbo it reads 0 and holds the register in reset",
+                                        cell.name, net.name
+                                    ),
+                                )
+                                .with_hint("Drive the reset signal, add a pull-up, or disconnect `rst_n`."),
+                            );
+                        }
+                    }
+                    let clk = cell.inputs.get("clk").or_else(|| cell.inputs.get("clock"));
+                    if let Some(&clk) = clk {
+                        let root = root_of(clk);
+                        if Some(root) != clk_port
+                            && drivers.get(root.0 as usize).is_some_and(|&n| n > 0)
+                        {
+                            let name = nets.get(clk.0 as usize).map_or("?", |n| n.name.as_str());
+                            errs.push(
+                                err("TURBO-E5", format!("`{}` is clocked by `{name}`; turbo only runs logic clocked by the top-level `clk` port", cell.name))
+                                    .with_hint("Clock every register from `clk` (use an enable instead of a gated or inverted clock)."),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -632,6 +832,7 @@ impl TurboSim {
             dff_next: vec![0; b.dffs.len()],
             init: b.slots.clone(),
             bus,
+            warnings,
             slots: b.slots,
             ops,
             dffs: b.dffs,
@@ -640,6 +841,8 @@ impl TurboSim {
             inputs: HashMap::new(),
             names: HashMap::new(),
             cycle: 0,
+            #[cfg(feature = "jit")]
+            jit: None,
         };
         // Synthesizer temporaries (`__…`) aren't readable, so they may be optimized away.
         for (i, net) in nets.iter().enumerate() {
@@ -664,22 +867,68 @@ impl TurboSim {
         sim.optimize(netlist);
         // Again: fusion adds slots and ops. This check is what `settle`'s unchecked reads rely on.
         check_slots(&mut sim.ops, sim.slots.len())?;
+        #[cfg(feature = "jit")]
+        if jit {
+            sim.jit = crate::turbo_jit::JitProgram::compile(&sim).map(std::sync::Arc::new);
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = jit;
         sim.eval();
         Ok(sim)
     }
 
-    /// Compile-time rewrites on the levelized ops: turn wide-enough `Buf`s into slot aliases
-    /// and drop ops nothing observable reads (ports, named nets, Dff/SRAM inputs, the bus).
-    fn optimize(&mut self, netlist: &Netlist) {
-        let n = self.slots.len();
-        let mut width = vec![1usize, 1, 64];
-        width.extend(netlist.nets.iter().map(|net| net.width.max(1)));
-        let mut kept = std::mem::take(&mut self.ops);
+    /// Returns `true` when this simulator is running native code compiled via Cranelift JIT.
+    pub fn is_jit(&self) -> bool {
+        #[cfg(feature = "jit")]
+        {
+            self.jit.is_some()
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            false
+        }
+    }
 
-        // 1. Aliasing. Slot values never exceed their net's width, so a `Buf` whose mask covers
-        // its input is a copy: readers of `out` read `a` instead.
-        let mut alias: Vec<u32> = (0..n as u32).collect();
-        kept.retain(|op| match *op {
+    /// Name of the active execution backend (`"cranelift-jit"` or `"interpreter"`).
+    pub fn backend_name(&self) -> &'static str {
+        if self.is_jit() {
+            "cranelift-jit"
+        } else {
+            "interpreter"
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_interpreter(self) -> Self {
+        #[cfg(feature = "jit")]
+        {
+            let mut s = self;
+            s.jit = None;
+            s
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            self
+        }
+    }
+
+    /// Compile-time rewrites on the levelized ops: alias propagation, mux-tree fusion, and
+    /// dead-logic elimination.
+    fn optimize(&mut self, netlist: &Netlist) {
+        let mut width = Vec::with_capacity(FIRST_NET as usize + netlist.nets.len());
+        width.extend([1usize, 1, 64]);
+        width.extend(netlist.nets.iter().map(|net| net.width.max(1)));
+        let mut ops = std::mem::take(&mut self.ops);
+        self.propagate_aliases(&mut ops, &width);
+        let ops = self.fuse_mux_trees(ops, &width);
+        self.ops = self.eliminate_dead_logic(ops);
+    }
+
+    /// Turn wide-enough `Buf`s into slot aliases and rewrite every slot reference in ops,
+    /// registers, SRAMs, the CPU bus, and observable names.
+    fn propagate_aliases(&mut self, ops: &mut Vec<Op>, width: &[usize]) {
+        let mut alias: Vec<u32> = (0..self.slots.len() as u32).collect();
+        ops.retain(|op| match *op {
             Op::Buf { a, out, om } if om & mask(width[a as usize]) == mask(width[a as usize]) => {
                 alias[out as usize] = alias[a as usize];
                 false
@@ -687,7 +936,7 @@ impl TurboSim {
             _ => true,
         });
         let remap = |s: &mut u32| *s = alias[*s as usize];
-        for op in &mut kept {
+        for op in ops {
             op.visit_slots(&mut |s, _| remap(s));
         }
         for d in &mut self.dffs {
@@ -712,12 +961,14 @@ impl TurboSim {
             .for_each(remap);
         }
         self.names.values_mut().for_each(remap);
+    }
 
-        // 2. Mux trees. A tree of 2-way muxes, each selected by one bit of the same net (as in a
-        // register-file read), becomes one table lookup indexed by those bits. The tree's inner
-        // muxes stay for any other reader; dead-logic removal drops them otherwise.
-        let mut producer = vec![usize::MAX; n];
-        for (i, op) in kept.iter_mut().enumerate() {
+    /// Fuse trees of 2-way muxes selected by bits of the same net (such as register-file reads)
+    /// into a single table-lookup [`Op::Mux`]. Inner muxes stay if another op reads them;
+    /// [`Self::eliminate_dead_logic`] drops unused ones afterwards.
+    fn fuse_mux_trees(&mut self, mut ops: Vec<Op>, width: &[usize]) -> Vec<Op> {
+        let mut producer = vec![usize::MAX; self.slots.len()];
+        for (i, op) in ops.iter_mut().enumerate() {
             op.visit_slots(&mut |s, is_out| {
                 if is_out {
                     producer[*s as usize] = i;
@@ -725,21 +976,21 @@ impl TurboSim {
             });
         }
         // `(base, k)` when `sel` is bit `k` of net `base`.
-        let bit_of = |sel: u32| match kept.get(producer[sel as usize])? {
+        let bit_of = |sel: u32| match ops.get(producer[sel as usize])? {
             Op::Slice { a, lo, om: 1, .. } => Some((*a, *lo)),
             _ => None,
         };
-        let mut absorbed = vec![false; kept.len()];
-        let mut fused: Vec<Option<(Option<Op>, Op)>> = vec![None; kept.len()];
-        for r in (0..kept.len()).rev() {
-            let Op::Mux2 { sel, out, om, .. } = kept[r] else {
+        let mut absorbed = vec![false; ops.len()];
+        let mut fused: Vec<Option<(Option<Op>, Op)>> = vec![None; ops.len()];
+        for r in (0..ops.len()).rev() {
+            let Op::Mux2 { sel, out, om, .. } = ops[r] else {
                 continue;
             };
             let Some((base, _)) = bit_of(sel).filter(|_| !absorbed[r]) else {
                 continue;
             };
             // A tree node: (op index, select bit, slot when 0, slot when 1).
-            let node = |slot: u32| match kept.get(producer[slot as usize])? {
+            let node = |slot: u32| match ops.get(producer[slot as usize])? {
                 &Op::Mux2 {
                     sel, a, b, om: o, ..
                 } if o == om => {
@@ -798,19 +1049,20 @@ impl TurboSim {
             };
             fused[r] = Some((slice, mux));
         }
-        let kept: Vec<Op> = kept
-            .into_iter()
+        ops.into_iter()
             .zip(fused)
             .flat_map(|(op, f)| match f {
-                Some((slice, mux)) => vec![slice, Some(mux)],
-                None => vec![Some(op)],
+                Some((slice, mux)) => [slice, Some(mux)],
+                None => [None, Some(op)],
             })
             .flatten()
-            .collect();
+            .collect()
+    }
 
-        // 3. Dead logic: walking backwards, keep an op only if something live reads an output.
-        let n = self.slots.len();
-        let mut live = vec![false; n];
+    /// Walk ops backwards and keep only those whose outputs feed observable names, Dffs,
+    /// SRAM writes, or the CPU bus.
+    fn eliminate_dead_logic(&self, ops: Vec<Op>) -> Vec<Op> {
+        let mut live = vec![false; self.slots.len()];
         let mut mark = |s: u32| live[s as usize] = true;
         self.names.values().for_each(|&s| mark(s));
         for d in &self.dffs {
@@ -830,8 +1082,8 @@ impl TurboSim {
             .into_iter()
             .for_each(&mut mark);
         }
-        let mut ops: Vec<Op> = Vec::with_capacity(kept.len());
-        for mut op in kept.into_iter().rev() {
+        let mut kept: Vec<Op> = Vec::with_capacity(ops.len());
+        for mut op in ops.into_iter().rev() {
             let mut used = false;
             op.visit_slots(&mut |s, is_out| used |= is_out && live[*s as usize]);
             if used {
@@ -840,11 +1092,11 @@ impl TurboSim {
                         live[*s as usize] = true;
                     }
                 });
-                ops.push(op);
+                kept.push(op);
             }
         }
-        ops.reverse();
-        self.ops = ops;
+        kept.reverse();
+        kept
     }
 
     /// Drive an input (or inout) port; the value is truncated to the port width. Returns `false`
@@ -874,6 +1126,12 @@ impl TurboSim {
     /// Settle combinational logic: one pass over the levelized ops. In CPU mode the bus inputs
     /// keep their last values (no bus is attached).
     pub fn eval(&mut self) {
+        #[cfg(feature = "jit")]
+        if let Some(jit) = &self.jit {
+            let slots = &mut self.slots;
+            with_mem_ptrs(&mut self.mems, |ptrs| jit.eval(slots, ptrs));
+            return;
+        }
         self.settle::<dyn MemoryBus>(None);
     }
 
@@ -887,6 +1145,16 @@ impl TurboSim {
         let Some(p) = self.bus else {
             return 0;
         };
+        #[cfg(feature = "jit")]
+        if let Some(jit) = &self.jit {
+            if cycles == 0 || bus.halted().is_some() {
+                return 0;
+            }
+            let slots = &mut self.slots;
+            let ran = with_mem_ptrs(&mut self.mems, |ptrs| jit.run_cpu(slots, ptrs, bus, cycles));
+            self.cycle += ran;
+            return ran;
+        }
         for n in 0..cycles {
             if bus.halted().is_some() {
                 return n;
@@ -1094,6 +1362,13 @@ impl TurboSim {
 
     /// The clock edge on already-settled values.
     fn commit(&mut self) {
+        #[cfg(feature = "jit")]
+        if let Some(jit) = &self.jit {
+            let slots = &mut self.slots;
+            with_mem_ptrs(&mut self.mems, |ptrs| jit.commit(slots, ptrs));
+            self.cycle += 1;
+            return;
+        }
         let s = &self.slots;
         for w in &self.sram_writes {
             if s[w.we as usize] & 1 == 1 {
@@ -1595,26 +1870,21 @@ impl<'a> Builder<'a> {
             }
         }
         if order.len() < n {
-            let mut names: Vec<&str> = (0..n)
-                .filter(|&i| indeg[i] > 0)
-                .flat_map(|i| self.pending[i].outs.iter().filter(|&&o| o >= FIRST_NET))
-                .map(|&o| self.netlist.nets[(o - FIRST_NET) as usize].name.as_str())
-                .collect();
-            names.dedup();
-            names.truncate(5);
-            return Err(vec![
-                err(
-                    "TURBO-E1",
-                    format!(
-                        "combinational loop through {}",
-                        names
-                            .iter()
-                            .map(|n| format!("`{n}`"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
+            let names = self.find_cycle_nets(&indeg, &producer);
+            let msg = if names.is_empty() {
+                "combinational loop detected".to_string()
+            } else {
+                format!(
+                    "combinational loop through {}",
+                    names
+                        .iter()
+                        .map(|n| format!("`{n}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )
-                .with_hint("Break the loop with a register (Dff)."),
+            };
+            return Err(vec![
+                err("TURBO-E1", msg).with_hint("Break the loop with a register (Dff)."),
             ]);
         }
         let mut pending: Vec<Option<Op>> = std::mem::take(&mut self.pending)
@@ -1625,6 +1895,221 @@ impl<'a> Builder<'a> {
             .into_iter()
             .filter_map(|i| pending[i].take())
             .collect())
+    }
+
+    /// Walk backwards through unscheduled ops (`indeg > 0`) to isolate an elementary cycle,
+    /// returning the net names on that cycle rather than downstream dependents.
+    fn find_cycle_nets(&self, indeg: &[usize], producer: &[usize]) -> Vec<&str> {
+        let Some(mut cur) = (0..self.pending.len()).find(|&i| indeg[i] > 0) else {
+            return Vec::new();
+        };
+        let mut pos: HashMap<usize, usize> = HashMap::new();
+        let mut path: Vec<(usize, u32)> = Vec::new();
+        let cycle_start = loop {
+            if let Some(&idx) = pos.get(&cur) {
+                break idx;
+            }
+            pos.insert(cur, path.len());
+            let next = self.pending[cur]
+                .ins
+                .iter()
+                .copied()
+                .find_map(|x| {
+                    let src = producer[x as usize];
+                    (src != usize::MAX && indeg[src] > 0).then_some((src, x))
+                });
+            let Some((src, slot)) = next else {
+                break 0;
+            };
+            path.push((cur, slot));
+            cur = src;
+        };
+        let mut all_names: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
+        for &(_, slot) in &path[cycle_start..] {
+            if let Some(idx) = slot.checked_sub(FIRST_NET)
+                && let Some(net) = self.netlist.nets.get(idx as usize)
+            {
+                let name = net.name.as_str();
+                if seen.insert(name) {
+                    all_names.push(name);
+                }
+            }
+        }
+        let named: Vec<&str> = all_names
+            .iter()
+            .copied()
+            .filter(|n| !n.starts_with("__"))
+            .collect();
+        let mut out = if named.is_empty() { all_names } else { named };
+        out.truncate(5);
+        out
+    }
+}
+
+/// Flatten [`CellKind::CustomInst`] cells by inlining each referenced component's netlist
+/// against `library`. Preserves top-level `ports`, `port_nets`, and original net indices.
+fn flatten_custom_insts<'a>(
+    netlist: &'a Netlist,
+    library: &ComponentLibrary,
+) -> Result<Cow<'a, Netlist>, Vec<Diagnostic>> {
+    if !netlist
+        .cells
+        .iter()
+        .any(|c| matches!(c.kind, CellKind::CustomInst { .. }))
+    {
+        return Ok(Cow::Borrowed(netlist));
+    }
+    let mut visiting = Vec::new();
+    flatten_inner(netlist, library, &mut visiting).map(Cow::Owned)
+}
+
+fn flatten_inner(
+    netlist: &Netlist,
+    library: &ComponentLibrary,
+    visiting: &mut Vec<(String, u32)>,
+) -> Result<Netlist, Vec<Diagnostic>> {
+    let mut flat = Netlist {
+        module_name: netlist.module_name.clone(),
+        ports: netlist.ports.clone(),
+        nets: netlist.nets.clone(),
+        port_nets: netlist.port_nets.clone(),
+        cells: Vec::new(),
+    };
+    let mut used_names: HashSet<String> = netlist.cells.iter().map(|c| c.name.clone()).collect();
+    let mut errs = Vec::new();
+
+    for (idx, cell) in netlist.cells.iter().enumerate() {
+        let CellKind::CustomInst {
+            component_id,
+            version,
+        } = &cell.kind
+        else {
+            flat.add_cell(
+                cell.name.clone(),
+                cell.kind.clone(),
+                cell.width,
+                cell.inputs.clone(),
+                cell.outputs.clone(),
+            );
+            continue;
+        };
+
+        let Some(def) = library.get_by_id(component_id, *version) else {
+            errs.push(err(
+                "TURBO-E3",
+                format!(
+                    "cell `{}` ({:?}) isn't supported by turbo",
+                    cell.name, cell.kind
+                ),
+            ));
+            continue;
+        };
+        let key = (component_id.clone(), *version);
+        if visiting.contains(&key) {
+            errs.push(err(
+                "TURBO-E3",
+                format!(
+                    "recursive custom component `{}@v{}` on cell `{}`",
+                    component_id, version, cell.name
+                ),
+            ));
+            continue;
+        }
+
+        visiting.push(key);
+        let sub = match flatten_inner(&def.netlist, library, visiting) {
+            Ok(s) => s,
+            Err(mut sub_errs) => {
+                visiting.pop();
+                errs.append(&mut sub_errs);
+                continue;
+            }
+        };
+        visiting.pop();
+
+        let prefix = if used_names.insert(format!("{}/", cell.name)) {
+            cell.name.clone()
+        } else {
+            format!("{}_{idx}", cell.name)
+        };
+
+        let mut sub_net_map = Vec::with_capacity(sub.nets.len());
+        for sub_net in &sub.nets {
+            let name = if let Some(rest) = sub_net.name.strip_prefix("__") {
+                format!("__{prefix}_{rest}")
+            } else {
+                format!("{prefix}/{}", sub_net.name)
+            };
+            let new_id = flat.add_net(name, sub_net.width);
+            if let Some(dst) = flat.nets.get_mut(new_id.0 as usize) {
+                dst.pullup = sub_net.pullup;
+                dst.pulldown = sub_net.pulldown;
+                dst.is_clock = sub_net.is_clock;
+            }
+            sub_net_map.push(new_id);
+        }
+
+        let mut sub_driven = vec![false; sub.nets.len()];
+        for sub_cell in &sub.cells {
+            if !matches!(sub_cell.kind, CellKind::PullUp | CellKind::PullDown) {
+                for &nid in sub_cell.outputs.values() {
+                    if let Some(d) = sub_driven.get_mut(nid.0 as usize) {
+                        *d = true;
+                    }
+                }
+            }
+            let remap_map = |m: &std::collections::BTreeMap<String, NetId>| {
+                m.iter()
+                    .filter_map(|(k, &v)| sub_net_map.get(v.0 as usize).map(|&n| (k.clone(), n)))
+                    .collect()
+            };
+            flat.add_cell(
+                format!("{prefix}/{}", sub_cell.name),
+                sub_cell.kind.clone(),
+                sub_cell.width,
+                remap_map(&sub_cell.inputs),
+                remap_map(&sub_cell.outputs),
+            );
+        }
+
+        for port in &sub.ports {
+            let Some(&sub_net) = sub.port_nets.get(&port.name) else {
+                continue;
+            };
+            let Some(&mapped_sub) = sub_net_map.get(sub_net.0 as usize) else {
+                continue;
+            };
+            let w = port.width.max(1);
+            let drive_in = matches!(port.dir, PortDir::Input)
+                || (matches!(port.dir, PortDir::InOut) && !sub_driven[sub_net.0 as usize]);
+            let drive_out = matches!(port.dir, PortDir::Output)
+                || (matches!(port.dir, PortDir::InOut) && sub_driven[sub_net.0 as usize]);
+            if drive_in && let Some(&parent_in) = cell.inputs.get(&port.name) {
+                flat.add_cell(
+                    format!("{prefix}/__in_{}", port.name),
+                    CellKind::Buf,
+                    w,
+                    std::collections::BTreeMap::from([("a".into(), parent_in)]),
+                    std::collections::BTreeMap::from([("y".into(), mapped_sub)]),
+                );
+            }
+            if drive_out && let Some(&parent_out) = cell.outputs.get(&port.name) {
+                flat.add_cell(
+                    format!("{prefix}/__out_{}", port.name),
+                    CellKind::Buf,
+                    w,
+                    std::collections::BTreeMap::from([("a".into(), mapped_sub)]),
+                    std::collections::BTreeMap::from([("y".into(), parent_out)]),
+                );
+            }
+        }
+    }
+
+    if errs.is_empty() {
+        Ok(flat)
+    } else {
+        Err(errs)
     }
 }
 
@@ -2102,6 +2587,275 @@ pub(crate) mod tests {
         assert!(compared > 1000, "only {compared} known values compared");
     }
 
+    #[test]
+    fn comb_loop_reports_cycle_nets_not_downstream_nets() {
+        let mut nl = Netlist::new("loop_with_downstream");
+        let x = nl.add_port(PortDef::input("x", 1));
+        let downstream = nl.add_port(PortDef::output("downstream", 1));
+        let a = nl.add_net("loop_a", 1);
+        let b = nl.add_net("loop_b", 1);
+        // Downstream cell added before the loop cells to ensure Kahn's order would otherwise list it.
+        cell(&mut nl, CellKind::And, 1, &[("a", a), ("b", x)], &[("y", downstream)]);
+        cell(&mut nl, CellKind::Not, 1, &[("a", b)], &[("y", a)]);
+        cell(&mut nl, CellKind::Not, 1, &[("a", a)], &[("y", b)]);
+        let errs = TurboSim::compile(&nl).expect_err("loop must fail");
+        assert_eq!(errs[0].code, "TURBO-E1");
+        assert!(errs[0].message.contains("loop_a") && errs[0].message.contains("loop_b"), "{}", errs[0].message);
+        assert!(!errs[0].message.contains("downstream"), "{}", errs[0].message);
+    }
+
+    #[test]
+    fn e4_hint_mentions_inout_and_tribuf_when_applicable() {
+        let mut inout_nl = Netlist::new("inout_bus");
+        let io = inout_nl.add_port(PortDef::inout("io", 1, false, false));
+        let a = inout_nl.add_port(PortDef::input("a", 1));
+        let en = inout_nl.add_port(PortDef::input("en", 1));
+        cell(&mut inout_nl, CellKind::TriBuf, 1, &[("a", a), ("en", en)], &[("y", io)]);
+        let errs = TurboSim::compile(&inout_nl).expect_err("inout + TriBuf rejected");
+        assert_eq!(errs[0].code, "TURBO-E4");
+        assert!(errs[0].message.contains("inout"), "{}", errs[0].message);
+        assert!(errs[0].hint.as_deref().unwrap_or("").contains("inout"), "{:?}", errs[0].hint);
+
+        let mut tri_nl = Netlist::new("tri_bus");
+        let a = tri_nl.add_port(PortDef::input("a", 1));
+        let b = tri_nl.add_port(PortDef::input("b", 1));
+        let en = tri_nl.add_port(PortDef::input("en", 1));
+        let y = tri_nl.add_port(PortDef::output("y", 1));
+        cell(&mut tri_nl, CellKind::TriBuf, 1, &[("a", a), ("en", en)], &[("y", y)]);
+        cell(&mut tri_nl, CellKind::TriBuf, 1, &[("a", b), ("en", en)], &[("y", y)]);
+        let errs = TurboSim::compile(&tri_nl).expect_err("shared TriBuf rejected");
+        assert_eq!(errs[0].code, "TURBO-E4");
+        assert!(errs[0].hint.as_deref().unwrap_or("").contains("TriBuf"), "{:?}", errs[0].hint);
+    }
+
+    #[test]
+    fn undriven_rst_n_emits_warning_while_driven_or_pulled_up_does_not() {
+        let mut nl = Netlist::new("undriven_rst_n");
+        let clk = nl.add_port(PortDef::input("clk", 1));
+        let d = nl.add_port(PortDef::input("d", 1));
+        let rst_n = nl.add_net("rst_n", 1);
+        let q = nl.add_port(PortDef::output("q", 1));
+        let dff = CellKind::Dff {
+            async_reset: true,
+            reset_value: LogicVec::zeros(1),
+        };
+        cell(&mut nl, dff.clone(), 1, &[("clk", clk), ("d", d), ("rst_n", rst_n)], &[("q", q)]);
+        let sim = TurboSim::compile(&nl).unwrap();
+        assert_eq!(sim.warnings().len(), 1);
+        assert_eq!(sim.warnings()[0].code, "TURBO-W1");
+
+        // Adding a pull-up suppresses the warning.
+        nl.nets[rst_n.0 as usize].pullup = true;
+        let sim_pu = TurboSim::compile(&nl).unwrap();
+        assert!(sim_pu.warnings().is_empty(), "{:?}", sim_pu.warnings());
+    }
+
+    #[test]
+    fn custom_inst_flattening_matches_engine_comb_seq_and_nested() {
+        use bitlevel_core::{CellMetrics, ComponentRef, CustomComponentDef};
+        use std::collections::BTreeMap;
+
+        // Leaf component 1: combinational 8-bit adder with passthrough `a_copy = a`.
+        let adder_nl = synth(
+            "module leaf_add(input [7:0] a, input [7:0] b, output [7:0] sum, output [7:0] a_copy);
+                 assign sum = a + b;
+                 assign a_copy = a;
+             endmodule",
+        );
+        // Leaf component 2: sequential 8-bit accumulator with reset and enable.
+        let acc_nl = synth(
+            "module leaf_acc(input clk, input rst, input en, input [7:0] d, output reg [7:0] q);
+                 always @(posedge clk) begin
+                     if (rst) q <= 8'd0;
+                     else if (en) q <= q + d;
+                 end
+             endmodule",
+        );
+        // Mid component: nests leaf_add + leaf_acc.
+        let mut mid_nl = Netlist::new("mid_stage");
+        let m_clk = mid_nl.add_port(PortDef::input("clk", 1));
+        let m_rst = mid_nl.add_port(PortDef::input("rst", 1));
+        let m_en = mid_nl.add_port(PortDef::input("en", 1));
+        let m_a = mid_nl.add_port(PortDef::input("a", 8));
+        let m_b = mid_nl.add_port(PortDef::input("b", 8));
+        let m_q = mid_nl.add_port(PortDef::output("q", 8));
+        let m_s = mid_nl.add_net("sum_net", 8);
+        let m_copy = mid_nl.add_net("copy_net", 8);
+        mid_nl.add_cell(
+            "u_add",
+            CellKind::CustomInst { component_id: "LEAF_ADD".into(), version: 1 },
+            8,
+            BTreeMap::from([("a".into(), m_a), ("b".into(), m_b)]),
+            BTreeMap::from([("sum".into(), m_s), ("a_copy".into(), m_copy)]),
+        );
+        mid_nl.add_cell(
+            "u_acc",
+            CellKind::CustomInst { component_id: "LEAF_ACC".into(), version: 1 },
+            8,
+            BTreeMap::from([("clk".into(), m_clk), ("rst".into(), m_rst), ("en".into(), m_en), ("d".into(), m_s)]),
+            BTreeMap::from([("q".into(), m_q)]),
+        );
+
+        let mut lib = ComponentLibrary::new();
+        for (id, nl) in [("LEAF_ADD", adder_nl), ("LEAF_ACC", acc_nl), ("MID_STAGE", mid_nl)] {
+            lib.register(CustomComponentDef {
+                component_ref: ComponentRef::new(id, 1),
+                display_name: id.into(),
+                description: id.into(),
+                is_reference_library: false,
+                ports: nl.ports.clone(),
+                metrics: CellMetrics::estimate_from_netlist(&nl),
+                netlist: nl,
+                schematic: None,
+            });
+        }
+
+        // Top-level circuit instantiating two MID_STAGE@v1 blocks in series.
+        let mut top = Netlist::new("top_hier");
+        let clk = top.add_port(PortDef::input("clk", 1));
+        let rst = top.add_port(PortDef::input("rst", 1));
+        let en = top.add_port(PortDef::input("en", 1));
+        let a = top.add_port(PortDef::input("a", 8));
+        let b = top.add_port(PortDef::input("b", 8));
+        let q0 = top.add_port(PortDef::output("q0", 8));
+        let q1 = top.add_port(PortDef::output("q1", 8));
+        top.add_cell(
+            "s0",
+            CellKind::CustomInst { component_id: "MID_STAGE".into(), version: 1 },
+            8,
+            BTreeMap::from([("clk".into(), clk), ("rst".into(), rst), ("en".into(), en), ("a".into(), a), ("b".into(), b)]),
+            BTreeMap::from([("q".into(), q0)]),
+        );
+        top.add_cell(
+            "s1",
+            CellKind::CustomInst { component_id: "MID_STAGE".into(), version: 1 },
+            8,
+            BTreeMap::from([("clk".into(), clk), ("rst".into(), rst), ("en".into(), en), ("a".into(), q0), ("b".into(), b)]),
+            BTreeMap::from([("q".into(), q1)]),
+        );
+
+        let mut turbo = TurboSim::compile_with_library(&top, &lib).unwrap_or_else(|d| panic!("{d:#?}"));
+        let mut engine = SimEngine::with_library(top.clone(), &lib, crate::SimConfig::default());
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for cyc in 0..100 {
+            for p in top.ports.iter().filter(|p| p.dir == PortDir::Input && p.name != "clk") {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = if cyc == 0 && p.name == "rst" {
+                    1
+                } else if cyc > 0 && p.name == "rst" {
+                    0
+                } else {
+                    seed & mask(p.width)
+                };
+                engine.set_input(&p.name, LogicVec::from_u64(v, p.width));
+                assert!(turbo.set_input(&p.name, v));
+            }
+            engine.set_input("clk", LogicVec::from_bit(LogicBit::Zero));
+            engine.tick();
+            engine.set_input("clk", LogicVec::from_bit(LogicBit::One));
+            engine.tick();
+            turbo.tick();
+            turbo.eval();
+            for (name, ev) in engine.outputs_map() {
+                if let Some(ev) = ev.to_u64() {
+                    assert_eq!(turbo.get(&name), Some(ev), "cycle {cyc} port `{name}`");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_custom_inst_is_rejected_cleanly() {
+        use bitlevel_core::{CellMetrics, ComponentRef, CustomComponentDef};
+        use std::collections::BTreeMap;
+
+        let mut self_nl = Netlist::new("rec");
+        let a = self_nl.add_port(PortDef::input("a", 1));
+        let y = self_nl.add_port(PortDef::output("y", 1));
+        self_nl.add_cell(
+            "inner",
+            CellKind::CustomInst { component_id: "REC".into(), version: 1 },
+            1,
+            BTreeMap::from([("a".into(), a)]),
+            BTreeMap::from([("y".into(), y)]),
+        );
+        let mut lib = ComponentLibrary::new();
+        lib.register(CustomComponentDef {
+            component_ref: ComponentRef::new("REC", 1),
+            display_name: "REC".into(),
+            description: "recursive".into(),
+            is_reference_library: false,
+            ports: self_nl.ports.clone(),
+            metrics: CellMetrics::estimate_from_netlist(&self_nl),
+            netlist: self_nl.clone(),
+            schematic: None,
+        });
+        let errs = TurboSim::compile_with_library(&self_nl, &lib).expect_err("recursion must error");
+        assert_eq!(errs[0].code, "TURBO-E3");
+        assert!(errs[0].message.contains("recursive"), "{}", errs[0].message);
+    }
+
+    #[test]
+    fn custom_inst_propagates_undriven_clk_and_rst_n_through_bufs() {
+        use bitlevel_core::{CellMetrics, ComponentRef, CustomComponentDef};
+        use std::collections::BTreeMap;
+
+        let mut leaf = Netlist::new("leaf_dff");
+        let l_clk = leaf.add_port(PortDef::input("clk", 1));
+        let l_rst_n = leaf.add_port(PortDef::input("rst_n", 1));
+        let l_d = leaf.add_port(PortDef::input("d", 1));
+        let l_q = leaf.add_port(PortDef::output("q", 1));
+        cell(
+            &mut leaf,
+            CellKind::Dff {
+                async_reset: true,
+                reset_value: LogicVec::zeros(1),
+            },
+            1,
+            &[("clk", l_clk), ("rst_n", l_rst_n), ("d", l_d)],
+            &[("q", l_q)],
+        );
+
+        let mut lib = ComponentLibrary::new();
+        lib.register(CustomComponentDef {
+            component_ref: ComponentRef::new("LEAF_DFF", 1),
+            display_name: "LEAF_DFF".into(),
+            description: "leaf".into(),
+            is_reference_library: false,
+            ports: leaf.ports.clone(),
+            metrics: CellMetrics::estimate_from_netlist(&leaf),
+            netlist: leaf,
+            schematic: None,
+        });
+
+        // Wire CustomInst clk and rst_n to undriven top-level nets:
+        // - undriven clk must NOT emit TURBO-E5 (consistent with top-level undriven clk),
+        // - undriven rst_n MUST emit TURBO-W1 (not masked by flattening Buf).
+        let mut top = Netlist::new("top_undriven");
+        let u_clk = top.add_net("u_clk", 1);
+        let u_rst_n = top.add_net("u_rst_n", 1);
+        let d = top.add_port(PortDef::input("d", 1));
+        let q = top.add_port(PortDef::output("q", 1));
+        top.add_cell(
+            "inst0",
+            CellKind::CustomInst {
+                component_id: "LEAF_DFF".into(),
+                version: 1,
+            },
+            1,
+            BTreeMap::from([("clk".into(), u_clk), ("rst_n".into(), u_rst_n), ("d".into(), d)]),
+            BTreeMap::from([("q".into(), q)]),
+        );
+        let sim = TurboSim::compile_with_library(&top, &lib).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(
+            sim.warnings().iter().any(|w| w.code == "TURBO-W1" && w.message.contains("u_rst_n")),
+            "{:?}",
+            sim.warnings()
+        );
+    }
+
     /// Drive both simulators with the same seeded 2-state inputs (never `clk`: the engine then
     /// ticks every cycle, like turbo) and compare every output the engine knows fully.
     /// Returns how many values were compared.
@@ -2146,5 +2900,406 @@ pub(crate) mod tests {
         }
         assert_eq!(turbo.cycle(), cycles as u64);
         compared
+    }
+
+    fn assert_jit_matches_interpreter(
+        jit: &mut TurboSim,
+        interp: &mut TurboSim,
+        inputs: &[(&str, usize)],
+        cycles: usize,
+        mut seed: u64,
+    ) {
+        let mut names: Vec<String> = jit.names.keys().cloned().collect();
+        names.sort();
+        for cyc in 0..cycles {
+            for &(port, w) in inputs {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // Occasionally force edge values (0, 1, all-ones, MIN_SIGNED) to hit div/shift corners.
+                let v = match cyc % 11 {
+                    0 => 0,
+                    1 => 1,
+                    2 => mask(w),
+                    3 => 1u64 << (w - 1),
+                    _ => seed & mask(w),
+                };
+                assert!(jit.set_input(port, v));
+                assert!(interp.set_input(port, v));
+            }
+            jit.eval();
+            interp.eval();
+            for name in &names {
+                assert_eq!(
+                    jit.get(name),
+                    interp.get(name),
+                    "eval mismatch on `{name}` at cycle {cyc}"
+                );
+            }
+            jit.tick();
+            interp.tick();
+            for name in &names {
+                assert_eq!(
+                    jit.get(name),
+                    interp.get(name),
+                    "tick mismatch on `{name}` at cycle {cyc}"
+                );
+            }
+        }
+        assert_eq!(jit.cycle(), interp.cycle());
+    }
+
+    #[test]
+    fn jit_matches_interpreter_on_all_ops_and_widths() {
+        for w in [1usize, 8, 16, 32, 64] {
+            let mut nl = Netlist::new(format!("all_ops_{w}"));
+            let clk = nl.add_port(PortDef::input("clk", 1));
+            let a = nl.add_port(PortDef::input("a", w));
+            let b = nl.add_port(PortDef::input("b", w));
+            let sel4 = nl.add_port(PortDef::input("sel4", 4));
+            let en = nl.add_port(PortDef::input("en", 1));
+            let cin = nl.add_port(PortDef::input("cin", 1));
+            let rst = nl.add_port(PortDef::input("rst", 1));
+            let rst_n = nl.add_port(PortDef::input("rst_n", 1));
+
+            let out = |nl: &mut Netlist, name: &str, width| nl.add_port(PortDef::output(name, width));
+            let o_buf = out(&mut nl, "o_buf", w);
+            let o_not = out(&mut nl, "o_not", w);
+            let o_and = out(&mut nl, "o_and", w);
+            let o_or = out(&mut nl, "o_or", w);
+            let o_xor = out(&mut nl, "o_xor", w);
+            let o_nand = out(&mut nl, "o_nand", w);
+            let o_nor = out(&mut nl, "o_nor", w);
+            let o_xnor = out(&mut nl, "o_xnor", w);
+            let o_tri = out(&mut nl, "o_tri", w);
+            let o_mux2 = out(&mut nl, "o_mux2", w);
+            let o_mux3 = out(&mut nl, "o_mux3", w);
+            let o_mux12 = out(&mut nl, "o_mux12", w);
+            let o_add2 = out(&mut nl, "o_add2", w);
+            let o_add = out(&mut nl, "o_add", w);
+            let o_cout = out(&mut nl, "o_cout", 1);
+            let o_sub = out(&mut nl, "o_sub", w);
+            let o_mul = out(&mut nl, "o_mul", w);
+            let o_div = out(&mut nl, "o_div", w);
+            let o_divu = out(&mut nl, "o_divu", w);
+            let o_rem = out(&mut nl, "o_rem", w);
+            let o_remu = out(&mut nl, "o_remu", w);
+            let o_shl = out(&mut nl, "o_shl", w);
+            let o_shr = out(&mut nl, "o_shr", w);
+            let o_sar = out(&mut nl, "o_sar", w);
+            let o_eq = out(&mut nl, "o_eq", 1);
+            let o_lt = out(&mut nl, "o_lt", 1);
+            let o_ltu = out(&mut nl, "o_ltu", 1);
+            let o_slice = out(&mut nl, "o_slice", 1);
+            let o_concat = out(&mut nl, "o_concat", w);
+            let o_rom = out(&mut nl, "o_rom", w);
+            let o_sram_np2 = out(&mut nl, "o_sram_np2", w);
+            let o_sram_p2 = out(&mut nl, "o_sram_p2", w);
+            let o_latch = out(&mut nl, "o_latch", w);
+            let o_dff0 = out(&mut nl, "o_dff0", w);
+            let o_dff0_n = out(&mut nl, "o_dff0_n", w);
+            let o_dff1 = out(&mut nl, "o_dff1", w);
+
+            cell(&mut nl, CellKind::Buf, w, &[("a", a)], &[("y", o_buf)]);
+            cell(&mut nl, CellKind::Not, w, &[("a", a)], &[("y", o_not)]);
+            cell(&mut nl, CellKind::And, w, &[("a", a), ("b", b)], &[("y", o_and)]);
+            cell(&mut nl, CellKind::Or, w, &[("a", a), ("b", b)], &[("y", o_or)]);
+            cell(&mut nl, CellKind::Xor, w, &[("a", a), ("b", b)], &[("y", o_xor)]);
+            cell(&mut nl, CellKind::Nand, w, &[("a", a), ("b", b)], &[("y", o_nand)]);
+            cell(&mut nl, CellKind::Nor, w, &[("a", a), ("b", b)], &[("y", o_nor)]);
+            cell(&mut nl, CellKind::Xnor, w, &[("a", a), ("b", b)], &[("y", o_xnor)]);
+            cell(&mut nl, CellKind::TriBuf, w, &[("a", a), ("en", en)], &[("y", o_tri)]);
+            cell(&mut nl, CellKind::Mux { select_bits: 1 }, w, &[("sel", en), ("a", a), ("b", b)], &[("y", o_mux2)]);
+            cell(&mut nl, CellKind::Mux { select_bits: 2 }, w, &[("sel", sel4), ("d0", a), ("d1", b), ("d2", o_xor)], &[("y", o_mux3)]);
+            cell(
+                &mut nl,
+                CellKind::Mux { select_bits: 4 },
+                w,
+                &[
+                    ("sel", sel4),
+                    ("d0", a), ("d1", b), ("d2", o_and), ("d3", o_or),
+                    ("d4", o_xor), ("d5", o_not), ("d6", o_sub), ("d7", o_add2),
+                    ("d8", o_mul), ("d9", o_nand), ("d10", o_nor), ("d11", o_xnor),
+                ],
+                &[("y", o_mux12)],
+            );
+            cell(&mut nl, CellKind::Add, w, &[("a", a), ("b", b)], &[("sum", o_add2)]);
+            cell(&mut nl, CellKind::Add, w, &[("a", a), ("b", b), ("cin", cin)], &[("sum", o_add), ("cout", o_cout)]);
+            cell(&mut nl, CellKind::Sub, w, &[("a", a), ("b", b)], &[("y", o_sub)]);
+            cell(&mut nl, CellKind::Mul, w, &[("a", a), ("b", b)], &[("y", o_mul)]);
+            cell(&mut nl, CellKind::Div, w, &[("a", a), ("b", b)], &[("y", o_div)]);
+            cell(&mut nl, CellKind::DivU, w, &[("a", a), ("b", b)], &[("y", o_divu)]);
+            cell(&mut nl, CellKind::Rem, w, &[("a", a), ("b", b)], &[("y", o_rem)]);
+            cell(&mut nl, CellKind::RemU, w, &[("a", a), ("b", b)], &[("y", o_remu)]);
+            cell(&mut nl, CellKind::Shl, w, &[("a", a), ("b", b)], &[("y", o_shl)]);
+            cell(&mut nl, CellKind::Shr, w, &[("a", a), ("b", b)], &[("y", o_shr)]);
+            cell(&mut nl, CellKind::Sar, w, &[("a", a), ("b", b)], &[("y", o_sar)]);
+            cell(&mut nl, CellKind::Eq, w, &[("a", a), ("b", b)], &[("y", o_eq)]);
+            cell(&mut nl, CellKind::Lt, w, &[("a", a), ("b", b)], &[("y", o_lt)]);
+            cell(&mut nl, CellKind::Ltu, w, &[("a", a), ("b", b)], &[("y", o_ltu)]);
+            cell(&mut nl, CellKind::Split { ranges: vec![(w - 1, w - 1)] }, w, &[("a", a)], &[("out0", o_slice)]);
+            if w == 1 {
+                cell(&mut nl, CellKind::Concat, 1, &[("in000", o_slice)], &[("y", o_concat)]);
+            } else {
+                // Replicate MSB bit across top half + keep o_slice at bit 0 (tests multi-shift Concat `mul`).
+                let half = w / 2;
+                let mut args: Vec<(&str, NetId)> = Vec::new();
+                let keys: Vec<String> = (0..=half).map(|i| format!("in{i:03}")).collect();
+                for k in &keys[..half] {
+                    args.push((k.as_str(), o_slice));
+                }
+                args.push((keys[half].as_str(), o_slice));
+                cell(&mut nl, CellKind::Concat, w, &args, &[("y", o_concat)]);
+            }
+            let rom_data: Vec<u64> = (0..10u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+            cell(&mut nl, CellKind::Rom { width: w, data: rom_data }, w, &[("addr", sel4)], &[("y", o_rom)]);
+            cell(&mut nl, CellKind::Sram { depth: 5, width: w }, w, &[("clk", clk), ("addr", sel4), ("we", en), ("din", a)], &[("dout", o_sram_np2)]);
+            cell(&mut nl, CellKind::Sram { depth: 8, width: w }, w, &[("clk", clk), ("addr", sel4), ("we", en), ("din", b)], &[("dout", o_sram_p2)]);
+            cell(&mut nl, CellKind::Dlatch, w, &[("en", en), ("d", o_add)], &[("q", o_latch)]);
+            cell(
+                &mut nl,
+                CellKind::Dff { async_reset: true, reset_value: LogicVec::from_u64(0xA5A5_5A5A_1234_5678, w) },
+                w,
+                &[("clk", clk), ("d", o_add), ("en", en), ("rst_n", rst_n)],
+                &[("q", o_dff0), ("q_n", o_dff0_n)],
+            );
+            // Second Dff sampling first Dff's `q` to verify simultaneous non-blocking edge semantics.
+            cell(
+                &mut nl,
+                CellKind::Dff { async_reset: false, reset_value: LogicVec::zeros(w) },
+                w,
+                &[("clk", clk), ("d", o_dff0), ("rst", rst)],
+                &[("q", o_dff1)],
+            );
+
+            let mut jit = TurboSim::compile(&nl).unwrap_or_else(|d| panic!("{d:#?}"));
+            #[cfg(feature = "jit")]
+            assert!(jit.is_jit(), "width {w} should compile to JIT");
+            let mut interp = jit.clone().into_interpreter();
+            assert!(!interp.is_jit());
+            assert_eq!(interp.backend_name(), "interpreter");
+
+            assert_jit_matches_interpreter(
+                &mut jit,
+                &mut interp,
+                &[("a", w), ("b", w), ("sel4", 4), ("en", 1), ("cin", 1), ("rst", 1), ("rst_n", 1)],
+                200,
+                0xBAD_C0FFE_u64 ^ (w as u64),
+            );
+        }
+    }
+
+    #[test]
+    fn jit_handles_width64_signed_div_overflow_and_clone_send() {
+        let mut nl = Netlist::new("div64_edge");
+        let a = nl.add_port(PortDef::input("a", 64));
+        let b = nl.add_port(PortDef::input("b", 64));
+        let q = nl.add_port(PortDef::output("q", 64));
+        let r = nl.add_port(PortDef::output("r", 64));
+        let qu = nl.add_port(PortDef::output("qu", 64));
+        let ru = nl.add_port(PortDef::output("ru", 64));
+        cell(&mut nl, CellKind::Div, 64, &[("a", a), ("b", b)], &[("y", q)]);
+        cell(&mut nl, CellKind::Rem, 64, &[("a", a), ("b", b)], &[("y", r)]);
+        cell(&mut nl, CellKind::DivU, 64, &[("a", a), ("b", b)], &[("y", qu)]);
+        cell(&mut nl, CellKind::RemU, 64, &[("a", a), ("b", b)], &[("y", ru)]);
+
+        let mut jit = TurboSim::compile(&nl).unwrap();
+        let mut interp = jit.clone().into_interpreter();
+        let corners = [
+            (i64::MIN as u64, u64::MAX), // MIN / -1
+            (i64::MIN as u64, 0),        // MIN / 0
+            (0, 0),
+            (u64::MAX, 0),
+            (u64::MAX, 2),
+            ((-123456789i64) as u64, 97),
+        ];
+        for &(av, bv) in &corners {
+            jit.set_input("a", av);
+            jit.set_input("b", bv);
+            interp.set_input("a", av);
+            interp.set_input("b", bv);
+            jit.eval();
+            interp.eval();
+            for p in ["q", "r", "qu", "ru"] {
+                assert_eq!(jit.get(p), interp.get(p), "corner ({av:#x}, {bv:#x}) port {p}");
+            }
+        }
+
+        // Verify Clone independence + Send across threads.
+        let mut clone_b = jit.clone();
+        let handle = std::thread::spawn(move || {
+            clone_b.set_input("a", 100);
+            clone_b.set_input("b", 7);
+            clone_b.eval();
+            (clone_b.get("q"), clone_b.get("r"))
+        });
+        jit.set_input("a", 99);
+        jit.set_input("b", 5);
+        jit.eval();
+        assert_eq!((jit.get("q"), jit.get("r")), (Some(19), Some(4)));
+        assert_eq!(handle.join().unwrap(), (Some(14), Some(2)));
+    }
+
+    #[test]
+    fn jit_matches_interpreter_on_reference_cpu_doom_boot() {
+        const REFERENCE_CPU: &str = include_str!("../../../assets/doom/reference_cpu.v");
+        let opts = bitlevel_hdl::SynthOptions {
+            lower_arithmetic_to_gates: false,
+            run_linter: true,
+        };
+        let nl = bitlevel_hdl::synthesize_verilog_with_options("rv32_core", REFERENCE_CPU, opts)
+            .netlist
+            .unwrap();
+        let mut jit = TurboSim::compile_cpu(&nl).unwrap();
+        let mut interp = jit.clone().into_interpreter();
+
+        let cart = crate::rv32_kit::doom_cartridge();
+        let mut m_jit = DoomMachine::new(cart);
+        let mut m_int = DoomMachine::new(cart);
+        jit.reset_cpu();
+        interp.reset_cpu();
+
+        let c_jit = jit.run_cpu(&mut m_jit, 2_000_000);
+        let c_int = interp.run_cpu(&mut m_int, 2_000_000);
+        assert_eq!(c_jit, c_int);
+        assert_eq!(jit.cycle(), interp.cycle());
+        assert_eq!(m_jit.halted(), m_int.halted());
+        assert_eq!(m_jit.console(), m_int.console());
+        assert_eq!(m_jit.framebuffer(), m_int.framebuffer());
+        assert_eq!(jit.get("pc"), interp.get("pc"));
+        assert_eq!(jit.get("imem_addr"), interp.get("imem_addr"));
+    }
+
+    #[test]
+    fn jit_matches_interpreter_on_sram_custom_inst_cpu_and_edge_cases() {
+        use bitlevel_core::{CellMetrics, ComponentRef, CustomComponentDef};
+        use std::collections::BTreeMap;
+
+        // Custom component: 32-bit saturating/xor combiner used inside a tiny SRAM CPU.
+        let helper_nl = synth(
+            "module mix32(input [31:0] a, input [31:0] b, output [31:0] y);
+                 assign y = (a + b) ^ 32'h0000_0055;
+             endmodule",
+        );
+        let mut lib = ComponentLibrary::new();
+        lib.register(CustomComponentDef {
+            component_ref: ComponentRef::new("MIX32", 1),
+            display_name: "MIX32".into(),
+            description: "mix32".into(),
+            is_reference_library: false,
+            ports: helper_nl.ports.clone(),
+            metrics: CellMetrics::estimate_from_netlist(&helper_nl),
+            netlist: helper_nl,
+            schematic: None,
+        });
+
+        // Build a CPU with SRAM (depth 6) + CustomInst (MIX32@v1) + Dff pc:
+        // Cycle 0..5: reads imem_data, writes mix(imem_data, dmem_rdata) to SRAM[pc>>2] and to bus
+        // (console when imem_data != 0, halt when imem_data == 0), while outputting previous SRAM word.
+        let mut cpu = Netlist::new("sram_custom_cpu");
+        let clk = cpu.add_port(PortDef::input("clk", 1));
+        let rst = cpu.add_port(PortDef::input("rst", 1));
+        let imem_data = cpu.add_port(PortDef::input("imem_data", 32));
+        let dmem_rdata = cpu.add_port(PortDef::input("dmem_rdata", 32));
+        let imem_addr = cpu.add_port(PortDef::output("imem_addr", 32));
+        let dmem_addr = cpu.add_port(PortDef::output("dmem_addr", 32));
+        let dmem_wdata = cpu.add_port(PortDef::output("dmem_wdata", 32));
+        let dmem_wmask = cpu.add_port(PortDef::output("dmem_wmask", 4));
+        let dmem_we = cpu.add_port(PortDef::output("dmem_we", 1));
+
+        let pc = cpu.add_net("pc", 32);
+        let pc_next = cpu.add_net("pc_next", 32);
+        let four = cpu.add_net("four", 32);
+        let zero32 = cpu.add_net("zero32", 32);
+        let is_halt = cpu.add_net("is_halt", 1);
+        let addr_console = cpu.add_net("addr_console", 32);
+        let addr_halt = cpu.add_net("addr_halt", 32);
+        let not_rst = cpu.add_net("not_rst", 1);
+        let mix_out = cpu.add_net("mix_out", 32);
+        let sram_idx = cpu.add_net("sram_idx", 3);
+        let sram_dout = cpu.add_net("sram_dout", 32);
+
+        cell(&mut cpu, CellKind::Const(LogicVec::from_u64(4, 32)), 32, &[], &[("y", four)]);
+        cell(&mut cpu, CellKind::Const(LogicVec::zeros(32)), 32, &[], &[("y", zero32)]);
+        cell(&mut cpu, CellKind::Const(LogicVec::from_u64(0x3000_0000, 32)), 32, &[], &[("y", addr_console)]);
+        cell(&mut cpu, CellKind::Const(LogicVec::from_u64(0x3000_0014, 32)), 32, &[], &[("y", addr_halt)]);
+        cell(&mut cpu, CellKind::Const(LogicVec::from_u64(0xF, 4)), 4, &[], &[("y", dmem_wmask)]);
+        cell(&mut cpu, CellKind::Buf, 32, &[("a", pc)], &[("y", imem_addr)]);
+        cell(&mut cpu, CellKind::Add, 32, &[("a", pc), ("b", four)], &[("sum", pc_next)]);
+        cell(
+            &mut cpu,
+            CellKind::Dff { async_reset: false, reset_value: LogicVec::zeros(32) },
+            32,
+            &[("clk", clk), ("d", pc_next), ("rst", rst)],
+            &[("q", pc)],
+        );
+        cell(&mut cpu, CellKind::Not, 1, &[("a", rst)], &[("y", not_rst)]);
+        cell(&mut cpu, CellKind::Buf, 1, &[("a", not_rst)], &[("y", dmem_we)]);
+        cell(&mut cpu, CellKind::Eq, 32, &[("a", imem_data), ("b", zero32)], &[("y", is_halt)]);
+        cell(
+            &mut cpu,
+            CellKind::Mux { select_bits: 1 },
+            32,
+            &[("sel", is_halt), ("a", addr_console), ("b", addr_halt)],
+            &[("y", dmem_addr)],
+        );
+        cpu.add_cell(
+            "u_mix",
+            CellKind::CustomInst { component_id: "MIX32".into(), version: 1 },
+            32,
+            BTreeMap::from([("a".into(), imem_data), ("b".into(), dmem_rdata)]),
+            BTreeMap::from([("y".into(), mix_out)]),
+        );
+        cell(&mut cpu, CellKind::Split { ranges: vec![(4, 2)] }, 32, &[("a", pc)], &[("out0", sram_idx)]);
+        cell(
+            &mut cpu,
+            CellKind::Sram { depth: 6, width: 32 },
+            32,
+            &[("clk", clk), ("addr", sram_idx), ("we", not_rst), ("din", mix_out)],
+            &[("dout", sram_dout)],
+        );
+        cell(&mut cpu, CellKind::Xor, 32, &[("a", mix_out), ("b", sram_dout)], &[("y", dmem_wdata)]);
+
+        let mut jit = TurboSim::compile_cpu_with_library(&cpu, &lib).unwrap();
+        let mut interp = jit.clone().into_interpreter();
+
+        let prog: Vec<u8> = [0x10u32, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x00]
+            .into_iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let mut m_jit = DoomMachine::new(&prog);
+        let mut m_int = DoomMachine::new(&prog);
+        jit.reset_cpu();
+        interp.reset_cpu();
+
+        // 1. cycles == 0 must return 0 and do nothing.
+        assert_eq!(jit.run_cpu(&mut m_jit, 0), 0);
+        assert_eq!(interp.run_cpu(&mut m_int, 0), 0);
+        assert_eq!(m_jit.cycles(), 0);
+
+        // 2. Step 3 cycles, inspect state, then run to halt.
+        assert_eq!(jit.run_cpu(&mut m_jit, 3), 3);
+        assert_eq!(interp.run_cpu(&mut m_int, 3), 3);
+        assert_eq!(jit.get("pc"), interp.get("pc"));
+        assert_eq!(jit.get("sram_dout"), interp.get("sram_dout"));
+
+        let c_jit = jit.run_cpu(&mut m_jit, 100);
+        let c_int = interp.run_cpu(&mut m_int, 100);
+        assert_eq!(c_jit, c_int);
+        assert_eq!(jit.cycle(), interp.cycle());
+        assert_eq!(m_jit.halted(), m_int.halted());
+        assert_eq!(m_jit.console(), m_int.console());
+
+        // 3. Pre-halted bus returns 0 immediately without advancing cycles.
+        assert_eq!(jit.run_cpu(&mut m_jit, 10), 0);
+        assert_eq!(interp.run_cpu(&mut m_int, 10), 0);
+        assert_eq!(jit.cycle(), interp.cycle());
+
+        // 4. Subsequent eval() settles identically on both backends.
+        jit.eval();
+        interp.eval();
+        for name in ["pc", "imem_addr", "dmem_addr", "dmem_wdata", "sram_dout"] {
+            assert_eq!(jit.get(name), interp.get(name), "post-run eval `{name}`");
+        }
     }
 }

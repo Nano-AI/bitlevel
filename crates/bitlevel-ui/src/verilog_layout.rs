@@ -400,19 +400,16 @@ pub fn netlist_to_schematic(
     // 2c. Grouped submodule blocks (when truncated)
     for (gidx, grp) in grouped_blocks.iter().enumerate() {
         let vidx = vertices.len();
-        let rows = grp.inputs.len().max(grp.outputs.len()).max(2);
-        let h = snap16((rows as f32) * 20.0 + 28.0).max(56.0);
-        let w = 112.0;
         let mut pins = Vec::new();
         let mut pin_orig_nets = Vec::new();
 
-        for (i, &(ref pname, orig_net, width)) in grp.inputs.iter().enumerate() {
+        for &(ref pname, orig_net, width) in &grp.inputs {
             let pidx = pins.len();
             pins.push(PinLayout {
                 name: pname.clone(),
                 dir: PortDir::Input,
                 width: width.max(1),
-                offset: Vec2::new(0.0, 18.0 + (i as f32) * 20.0),
+                offset: Vec2::new(0.0, 0.0),
             });
             pin_orig_nets.push(orig_net);
             net_sinks
@@ -420,19 +417,25 @@ pub fn netlist_to_schematic(
                 .or_default()
                 .push((vidx, pidx, orig_net));
         }
-        for (i, &(ref pname, orig_net, width)) in grp.outputs.iter().enumerate() {
+        for &(ref pname, orig_net, width) in &grp.outputs {
             let pidx = pins.len();
             pins.push(PinLayout {
                 name: pname.clone(),
                 dir: PortDir::Output,
                 width: width.max(1),
-                offset: Vec2::new(w, 18.0 + (i as f32) * 20.0),
+                offset: Vec2::new(0.0, 0.0),
             });
             pin_orig_nets.push(orig_net);
             net_driver
                 .entry(elision.root(orig_net))
                 .or_insert((vidx, pidx));
         }
+        let kind = SchematicNodeKind::Primitive(CellKind::CustomInst {
+            component_id: grp.prefix.clone(),
+            version: 1,
+        });
+        let title = crate::gate_shapes::dip_ic_authoritative_title(&kind, &grp.prefix);
+        let size = layout_dip_ic_geometry(&title, &mut pins);
 
         let skey = hash_port_key("group", &grp.prefix, grp.cell_ids.len());
         vertices.push(LayoutVertex {
@@ -441,11 +444,8 @@ pub fn netlist_to_schematic(
                 order: active_cells.len() + gidx,
             },
             label: grp.prefix.clone(),
-            kind: SchematicNodeKind::Primitive(CellKind::CustomInst {
-                component_id: grp.prefix.clone(),
-                version: 1,
-            }),
-            size: Vec2::new(w, h),
+            kind,
+            size,
             pins,
             pin_orig_nets,
             stable_key: skey,
@@ -568,11 +568,22 @@ pub fn netlist_to_schematic(
         })
         .collect();
 
-    // Count distinct nets crossing each inter-column gap so wide fan-out buses get enough channel width
+    // Count distinct nets using each inter-column gap (adjacent, skip-column, and feedback)
     let mut gap_nets: Vec<HashSet<usize>> = vec![HashSet::new(); total_layers];
     for e in &edges {
-        if !e.is_feedback {
-            let dst_col = layers[e.dst_v];
+        let src_col = layers[e.src_v];
+        let dst_col = layers[e.dst_v];
+        if !e.is_feedback && dst_col > src_col {
+            if src_col < total_layers {
+                gap_nets[src_col].insert(e.canon_net);
+            }
+            if dst_col > src_col + 1 {
+                gap_nets[dst_col - 1].insert(e.canon_net);
+            }
+        } else {
+            if src_col < total_layers {
+                gap_nets[src_col].insert(e.canon_net);
+            }
             if dst_col > 0 {
                 gap_nets[dst_col - 1].insert(e.canon_net);
             }
@@ -581,7 +592,7 @@ pub fn netlist_to_schematic(
 
     let mut col_x = vec![64.0f32; total_layers];
     for c in 1..total_layers {
-        let track_need = (gap_nets[c - 1].len() as f32 + 2.0) * 8.0 + 24.0;
+        let track_need = (gap_nets[c - 1].len() as f32 + 1.0) * TRACK_PITCH + CHANNEL_MARGIN * 2.0;
         let gap = opts.column_gap.max(track_need);
         col_x[c] = ceil16(col_x[c - 1] + col_widths[c - 1] + gap);
     }
@@ -1067,6 +1078,82 @@ fn cell_display_label(cell: &Cell) -> String {
     }
 }
 
+/// Vertical routing track spacing (world units) in inter-column channels.
+const TRACK_PITCH: f32 = 12.0;
+/// Clearance kept between chip edges and the nearest routing track (world units).
+const CHANNEL_MARGIN: f32 = 20.0;
+/// Reserved top header strip height on synthesized DIP ICs (`y = 0..24`).
+const DIP_HEADER_H: f32 = 24.0;
+/// Vertical pitch between consecutive pin rows on synthesized DIP ICs.
+const DIP_PIN_PITCH: f32 = 20.0;
+
+/// Compute pin label display width in world units for DIP IC sizing.
+fn dip_pin_label_width(pin: &PinLayout) -> f32 {
+    let width_chars = if pin.width > 1 {
+        2 + pin.width.to_string().len()
+    } else {
+        0
+    };
+    let chars = pin.name.chars().count() + width_chars;
+    let clk_extra = if pin.name.eq_ignore_ascii_case("clk") {
+        8.0
+    } else {
+        0.0
+    };
+    (chars as f32) * 6.4 + clk_extra
+}
+
+/// Lay out a DIP IC with a dedicated header strip above pin row 0 (`y >= 32`) and compute a
+/// minimum width from `max_left_pin_width + max_right_pin_width + center_gap` and `title_width`.
+fn layout_dip_ic_geometry(title: &str, pins: &mut [PinLayout]) -> Vec2 {
+    let left_indices: Vec<usize> = pins
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.dir != PortDir::Output)
+        .map(|(i, _)| i)
+        .collect();
+    let right_indices: Vec<usize> = pins
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.dir == PortDir::Output)
+        .map(|(i, _)| i)
+        .collect();
+
+    let first_y = DIP_HEADER_H + 8.0; // 32.0: clean gap below 24-unit header
+    let rows = left_indices.len().max(right_indices.len()).max(1);
+    let h = ceil16(first_y + (rows.saturating_sub(1) as f32) * DIP_PIN_PITCH + 16.0);
+
+    let max_left_w = left_indices
+        .iter()
+        .map(|&i| dip_pin_label_width(&pins[i]))
+        .fold(0.0_f32, f32::max);
+    let max_right_w = right_indices
+        .iter()
+        .map(|&i| dip_pin_label_width(&pins[i]))
+        .fold(0.0_f32, f32::max);
+    let title_w = (title.chars().count() as f32) * 7.6 + 22.0;
+    let inset_each_side = 11.0;
+    let center_gap = 12.0;
+    let w = ceil16(
+        (inset_each_side * 2.0 + max_left_w + max_right_w + center_gap)
+            .max(title_w)
+            .max(80.0),
+    );
+
+    for (row, &idx) in left_indices.iter().enumerate() {
+        pins[idx].offset = Vec2::new(0.0, first_y + (row as f32) * DIP_PIN_PITCH);
+    }
+    for (row, &idx) in right_indices.iter().enumerate() {
+        let y = if right_indices.len() == 1 && left_indices.len() >= 2 {
+            first_y + ((left_indices.len() - 1) as f32 * 0.5) * DIP_PIN_PITCH
+        } else {
+            first_y + (row as f32) * DIP_PIN_PITCH
+        };
+        pins[idx].offset = Vec2::new(w, y);
+    }
+    Vec2::new(w, h)
+}
+
 /// Build the schematic node kind, label, size, pin layouts, and matching original `NetId`s for `cell`.
 ///
 /// Uses [`default_geometry_for_kind`] as the canonical baseline and adapts widths/dynamic pin lists
@@ -1222,33 +1309,33 @@ fn build_cell_node(
             | CellKind::BitPioCore { .. }
             | CellKind::CustomInst { .. }
     ) {
-        let rows = norm_in.len().max(norm_out.len()).max(2);
-        let h = (rows as f32) * 20.0 + 24.0;
-        let w = 112.0;
         let mut pins = Vec::new();
         let mut nets = Vec::new();
-        for (i, (pname, &nid)) in norm_in.iter().enumerate() {
+        for (pname, &nid) in &norm_in {
             pins.push(PinLayout {
                 name: pname.clone(),
                 dir: PortDir::Input,
                 width: net_width(nl, nid, 1),
-                offset: Vec2::new(0.0, 16.0 + (i as f32) * 20.0),
+                offset: Vec2::new(0.0, 0.0),
             });
             nets.push(nid);
         }
-        for (i, (pname, &nid)) in norm_out.iter().enumerate() {
+        for (pname, &nid) in &norm_out {
             pins.push(PinLayout {
                 name: pname.clone(),
                 dir: PortDir::Output,
                 width: net_width(nl, nid, 1),
-                offset: Vec2::new(w, 16.0 + (i as f32) * 20.0),
+                offset: Vec2::new(0.0, 0.0),
             });
             nets.push(nid);
         }
+        let kind = SchematicNodeKind::Primitive(cell.kind.clone());
+        let title = crate::gate_shapes::dip_ic_authoritative_title(&kind, &label);
+        let size = layout_dip_ic_geometry(&title, &mut pins);
         return (
-            SchematicNodeKind::Primitive(cell.kind.clone()),
+            kind,
             label,
-            Vec2::new(w, h),
+            size,
             pins,
             nets,
         );
@@ -1334,6 +1421,14 @@ fn build_cell_node(
         }
         pins = kept_pins;
         nets = kept_nets;
+    }
+
+    // Reserve dedicated header strip and pin-label clearance on every synthesized DIP IC.
+    if crate::gate_shapes::classify_silhouette(&kind)
+        == crate::gate_shapes::HardwareSilhouetteKind::DipIc
+    {
+        let title = crate::gate_shapes::dip_ic_authoritative_title(&kind, &label);
+        size = layout_dip_ic_geometry(&title, &mut pins);
     }
 
     (kind, label, size, pins, nets)
@@ -1622,8 +1717,188 @@ fn colliding_bottom(pos: Vec2, size: Vec2, existing: &[(Vec2, Vec2)], pad: f32) 
     None
 }
 
-/// Route all wires using left-edge interval track assignment per inter-column gap for forward
-/// edges, and clean overhead tracks above `y_min` for feedback edges.
+#[derive(Clone, Copy)]
+struct NodeBox {
+    id: NodeId,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+fn horiz_clear(
+    y: f32,
+    x_a: f32,
+    x_b: f32,
+    nodes: &[NodeBox],
+    skip_a: NodeId,
+    skip_b: NodeId,
+    pad: f32,
+) -> bool {
+    let x0 = x_a.min(x_b);
+    let x1 = x_a.max(x_b);
+    if x1 - x0 <= 1.0 {
+        return true;
+    }
+    !nodes.iter().any(|n| {
+        n.id != skip_a
+            && n.id != skip_b
+            && x1 > n.x0 - pad
+            && x0 < n.x1 + pad
+            && y >= n.y0 - pad
+            && y <= n.y1 + pad
+    })
+}
+
+fn vert_clear(
+    x: f32,
+    y_a: f32,
+    y_b: f32,
+    nodes: &[NodeBox],
+    skip_a: NodeId,
+    skip_b: NodeId,
+    pad: f32,
+) -> bool {
+    let y0 = y_a.min(y_b);
+    let y1 = y_a.max(y_b);
+    if y1 - y0 <= 1.0 {
+        return true;
+    }
+    !nodes.iter().any(|n| {
+        n.id != skip_a
+            && n.id != skip_b
+            && x >= n.x0 - pad
+            && x <= n.x1 + pad
+            && y1 > n.y0 - pad
+            && y0 < n.y1 + pad
+    })
+}
+
+/// Choose a clear horizontal channel Y between `x_a` and `x_b` that avoids every node rect and
+/// staggers away from already-used horizontal runs in the same X span.
+#[allow(clippy::too_many_arguments)]
+fn pick_clear_channel_y(
+    x_a: f32,
+    x_b: f32,
+    src_y: f32,
+    dst_y: f32,
+    y_min: f32,
+    y_max: f32,
+    nodes: &[NodeBox],
+    skip_a: NodeId,
+    skip_b: NodeId,
+    used_horiz: &mut Vec<(f32, f32, f32)>,
+    prefer_outer: bool,
+) -> f32 {
+    let x_lo = x_a.min(x_b);
+    let x_hi = x_a.max(x_b);
+
+    let mut intervals: Vec<(f32, f32)> = nodes
+        .iter()
+        .filter(|n| x_hi > n.x0 - 4.0 && x_lo < n.x1 + 4.0)
+        .map(|n| (n.y0 - 8.0, n.y1 + 8.0))
+        .collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for (lo, hi) in intervals {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+            continue;
+        }
+        merged.push((lo, hi));
+    }
+
+    let mut candidates: Vec<f32> = Vec::new();
+    if !prefer_outer {
+        candidates.push(src_y);
+        candidates.push(dst_y);
+        for w in merged.windows(2) {
+            let gap_lo = w[0].1;
+            let gap_hi = w[1].0;
+            if gap_hi >= gap_lo {
+                let mid = (gap_lo + gap_hi) * 0.5;
+                candidates.push(mid);
+                if gap_hi - gap_lo >= 16.0 {
+                    candidates.push(mid - 6.0);
+                    candidates.push(mid + 6.0);
+                }
+            }
+        }
+    }
+    let outer_limit = used_horiz.len() + 24;
+    for k in 0..outer_limit {
+        let offset = 24.0 + (k as f32) * 10.0;
+        candidates.push(y_min - offset);
+        candidates.push(y_max + offset);
+    }
+
+    let mut best_y = y_min - 24.0;
+    let mut best_score = f32::INFINITY;
+    for y in candidates {
+        if !horiz_clear(y, x_lo, x_hi, nodes, skip_a, skip_b, 4.0) {
+            continue;
+        }
+        let overlap_penalty: f32 = used_horiz
+            .iter()
+            .filter(|&&(uy, ux0, ux1)| {
+                (uy - y).abs() < 7.0 && x_hi > ux0 - 4.0 && x_lo < ux1 + 4.0
+            })
+            .count() as f32
+            * 10_000.0;
+        let length_cost = (y - src_y).abs() + (y - dst_y).abs();
+        let score = overlap_penalty + length_cost;
+        if score < best_score {
+            best_score = score;
+            best_y = y;
+            if overlap_penalty == 0.0 && length_cost < 1.0 {
+                break;
+            }
+        }
+    }
+    used_horiz.push((best_y, x_lo, x_hi));
+    best_y
+}
+
+fn push_unique_point(pts: &mut Vec<Vec2>, p: Vec2) {
+    if pts
+        .last()
+        .is_none_or(|last| (last.x - p.x).abs() > 0.5 || (last.y - p.y).abs() > 0.5)
+    {
+        pts.push(p);
+    }
+}
+
+fn simplify_orthogonal(pts: Vec<Vec2>) -> Vec<Vec2> {
+    let mut dedup: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for p in pts {
+        push_unique_point(&mut dedup, p);
+    }
+    let mut out: Vec<Vec2> = Vec::with_capacity(dedup.len());
+    for p in dedup {
+        while out.len() >= 2 {
+            let a = out[out.len() - 2];
+            let b = out[out.len() - 1];
+            let same_x = (a.x - b.x).abs() < 0.5 && (b.x - p.x).abs() < 0.5;
+            let same_y = (a.y - b.y).abs() < 0.5 && (b.y - p.y).abs() < 0.5;
+            if same_x || same_y {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Route all wires using obstacle-avoiding orthogonal channels:
+/// - Adjacent forward edges pack into separated vertical tracks in the inter-column gap;
+/// - Multi-column skip edges jump across clear horizontal inter-row or outer corridors;
+/// - Feedback / reverse edges exit/enter via their local column gaps and route through clear
+///   overhead/underflow channels without ever crossing through chips.
 fn route_wires(
     graph: &mut SchematicGraph,
     nl: &Netlist,
@@ -1638,10 +1913,37 @@ fn route_wires(
         .iter()
         .map(|n| n.position.y)
         .fold(64.0f32, f32::min);
+    let y_max = graph
+        .nodes
+        .iter()
+        .map(|n| n.position.y + n.size.y)
+        .fold(128.0f32, f32::max);
 
-    // Collect intervals per gap `(gap_idx, canon_net) -> (y_lo, y_hi)`
+    let node_boxes: Vec<NodeBox> = graph
+        .nodes
+        .iter()
+        .map(|n| NodeBox {
+            id: n.id,
+            x0: n.position.x,
+            y0: n.position.y,
+            x1: n.position.x + n.size.x,
+            y1: n.position.y + n.size.y,
+        })
+        .collect();
+
+    // Collect vertical intervals per `(gap_idx, canon_net)` across adjacent, skip, and feedback edges.
     let mut gap_net_intervals: BTreeMap<(usize, usize), (f32, f32)> = BTreeMap::new();
-    let mut feedback_nets: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut record_gap_net = |gap_idx: usize, canon_net: usize, y0: f32, y1: f32| {
+        let lo = y0.min(y1);
+        let hi = y0.max(y1);
+        gap_net_intervals
+            .entry((gap_idx, canon_net))
+            .and_modify(|(cur_lo, cur_hi)| {
+                *cur_lo = cur_lo.min(lo);
+                *cur_hi = cur_hi.max(hi);
+            })
+            .or_insert((lo, hi));
+    };
 
     for e in edges {
         let from_pin = PinId {
@@ -1657,26 +1959,27 @@ fn route_wires(
         else {
             continue;
         };
+        let c_src = layers[e.src_v];
+        let c_dst = layers[e.dst_v];
 
-        if e.is_feedback || dst_pos.x <= src_pos.x + 8.0 {
-            let next_fb = feedback_nets.len();
-            feedback_nets.entry(e.canon_net).or_insert(next_fb);
+        if !e.is_feedback && c_dst > c_src && dst_pos.x > src_pos.x + 8.0 {
+            if c_dst == c_src + 1 {
+                record_gap_net(c_src, e.canon_net, src_pos.y, dst_pos.y);
+            } else {
+                record_gap_net(c_src, e.canon_net, src_pos.y, dst_pos.y);
+                record_gap_net(c_dst.saturating_sub(1), e.canon_net, src_pos.y, dst_pos.y);
+            }
         } else {
-            let gap_idx = layers[e.dst_v].saturating_sub(1);
-            let lo = src_pos.y.min(dst_pos.y);
-            let hi = src_pos.y.max(dst_pos.y);
-            gap_net_intervals
-                .entry((gap_idx, e.canon_net))
-                .and_modify(|(cur_lo, cur_hi)| {
-                    *cur_lo = cur_lo.min(lo);
-                    *cur_hi = cur_hi.max(hi);
-                })
-                .or_insert((lo, hi));
+            record_gap_net(c_src, e.canon_net, src_pos.y, y_min);
+            if c_dst > 0 {
+                record_gap_net(c_dst - 1, e.canon_net, dst_pos.y, y_min);
+            }
         }
     }
 
-    // Left-edge interval packing per gap
+    // Left-edge interval packing per vertical gap
     let mut gap_track: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut gap_track_count: HashMap<usize, usize> = HashMap::new();
     let mut by_gap: BTreeMap<usize, Vec<(usize, f32, f32)>> = BTreeMap::new();
     for ((gap_idx, canon_net), (lo, hi)) in gap_net_intervals {
         by_gap.entry(gap_idx).or_default().push((canon_net, lo, hi));
@@ -1693,7 +1996,7 @@ fn route_wires(
         for (canon_net, lo, hi) in intervals {
             let mut chosen = None;
             for (t_idx, end_y) in track_ends.iter_mut().enumerate() {
-                if lo >= *end_y + 8.0 {
+                if lo >= *end_y + 10.0 {
                     *end_y = hi;
                     chosen = Some(t_idx);
                     break;
@@ -1709,16 +2012,46 @@ fn route_wires(
             };
             gap_track.insert((gap_idx, canon_net), track);
         }
+        gap_track_count.insert(gap_idx, track_ends.len().max(1));
     }
+
+    let gap_track_x = |gap_idx: usize, canon_net: usize, fallback_lo: f32, fallback_hi: f32| -> f32 {
+        let gap_left = col_x
+            .get(gap_idx)
+            .copied()
+            .zip(col_widths.get(gap_idx).copied())
+            .map(|(x, w)| x + w)
+            .unwrap_or(fallback_lo);
+        let gap_right = col_x
+            .get(gap_idx + 1)
+            .copied()
+            .unwrap_or(fallback_hi);
+        let lo = (gap_left + CHANNEL_MARGIN).max(fallback_lo);
+        let hi = (gap_right - CHANNEL_MARGIN).min(fallback_hi).max(lo);
+        let track = gap_track.get(&(gap_idx, canon_net)).copied().unwrap_or(0);
+        let count = gap_track_count.get(&gap_idx).copied().unwrap_or(1);
+        let needed = (count.saturating_sub(1) as f32) * TRACK_PITCH;
+        let pitch = if hi - lo > 1.0 && needed > (hi - lo) {
+            (hi - lo) / count.saturating_sub(1).max(1) as f32
+        } else {
+            TRACK_PITCH
+        };
+        (lo + (track as f32) * pitch).clamp(lo, hi)
+    };
+
+    let mut used_horiz: Vec<(f32, f32, f32)> = Vec::new();
+    let mut left_outer_idx = 0usize;
 
     // Emit wires
     for e in edges {
+        let src_node = vertex_to_node[e.src_v];
+        let dst_node = vertex_to_node[e.dst_v];
         let from_pin = PinId {
-            node: vertex_to_node[e.src_v],
+            node: src_node,
             index: e.src_p as u16,
         };
         let to_pin = PinId {
-            node: vertex_to_node[e.dst_v],
+            node: dst_node,
             index: e.dst_p as u16,
         };
         let (Some(src_pos), Some(dst_pos)) =
@@ -1727,39 +2060,114 @@ fn route_wires(
             continue;
         };
 
-        let waypoints = if e.is_feedback || dst_pos.x <= src_pos.x + 8.0 {
-            let k = feedback_nets.get(&e.canon_net).copied().unwrap_or(0);
-            let route_y = y_min - 32.0 - (k as f32) * 12.0;
-            let stub = 16.0 + ((k % 4) as f32) * 8.0;
-            let src_stub_x = src_pos.x + stub;
-            let dst_stub_x = dst_pos.x - stub;
-            vec![
-                Vec2::new(src_stub_x, src_pos.y),
-                Vec2::new(src_stub_x, route_y),
-                Vec2::new(dst_stub_x, route_y),
-                Vec2::new(dst_stub_x, dst_pos.y),
-            ]
-        } else if (src_pos.y - dst_pos.y).abs() < 0.5 {
-            Vec::new()
+        let c_src = layers[e.src_v];
+        let c_dst = layers[e.dst_v];
+        let is_forward = !e.is_feedback && c_dst > c_src && dst_pos.x > src_pos.x + 8.0;
+
+        let waypoints = if is_forward && c_dst == c_src + 1 {
+            // Adjacent column forward wire
+            if (src_pos.y - dst_pos.y).abs() < 0.5
+                && horiz_clear(src_pos.y, src_pos.x + 2.0, dst_pos.x - 2.0, &node_boxes, src_node, dst_node, 2.0)
+            {
+                Vec::new()
+            } else {
+                let track_x = gap_track_x(c_src, e.canon_net, src_pos.x + 12.0, dst_pos.x - 12.0);
+                if vert_clear(track_x, src_pos.y, dst_pos.y, &node_boxes, src_node, dst_node, 3.0) {
+                    simplify_orthogonal(vec![
+                        Vec2::new(track_x, src_pos.y),
+                        Vec2::new(track_x, dst_pos.y),
+                    ])
+                } else {
+                    let tx_a = gap_track_x(c_src, e.canon_net, src_pos.x + 12.0, dst_pos.x - 24.0);
+                    let tx_b = col_x
+                        .get(c_src + 1)
+                        .copied()
+                        .map(|nx| (nx - CHANNEL_MARGIN).clamp(tx_a + 8.0, dst_pos.x - 12.0))
+                        .unwrap_or(dst_pos.x - 12.0);
+                    let ch_y = pick_clear_channel_y(
+                        tx_a,
+                        tx_b,
+                        src_pos.y,
+                        dst_pos.y,
+                        y_min,
+                        y_max,
+                        &node_boxes,
+                        src_node,
+                        dst_node,
+                        &mut used_horiz,
+                        false,
+                    );
+                    simplify_orthogonal(vec![
+                        Vec2::new(tx_a, src_pos.y),
+                        Vec2::new(tx_a, ch_y),
+                        Vec2::new(tx_b, ch_y),
+                        Vec2::new(tx_b, dst_pos.y),
+                    ])
+                }
+            }
+        } else if is_forward {
+            // Multi-column skip forward wire: exit into src gap, ride clear horizontal corridor, enter dst gap
+            let tx_start = gap_track_x(c_src, e.canon_net, src_pos.x + 12.0, dst_pos.x - 24.0);
+            let tx_end = gap_track_x(
+                c_dst.saturating_sub(1),
+                e.canon_net,
+                tx_start + 12.0,
+                dst_pos.x - 12.0,
+            );
+            let ch_y = pick_clear_channel_y(
+                tx_start,
+                tx_end,
+                src_pos.y,
+                dst_pos.y,
+                y_min,
+                y_max,
+                &node_boxes,
+                src_node,
+                dst_node,
+                &mut used_horiz,
+                false,
+            );
+            simplify_orthogonal(vec![
+                Vec2::new(tx_start, src_pos.y),
+                Vec2::new(tx_start, ch_y),
+                Vec2::new(tx_end, ch_y),
+                Vec2::new(tx_end, dst_pos.y),
+            ])
         } else {
-            let gap_idx = layers[e.dst_v].saturating_sub(1);
-            let track = gap_track
-                .get(&(gap_idx, e.canon_net))
-                .copied()
-                .unwrap_or(0);
-            let gap_left = col_x
-                .get(gap_idx)
-                .copied()
-                .unwrap_or(src_pos.x)
-                + col_widths.get(gap_idx).copied().unwrap_or(0.0);
-            let raw_track_x = gap_left + 16.0 + (track as f32) * 8.0;
-            let min_x = src_pos.x + 12.0;
-            let max_x = (dst_pos.x - 12.0).max(min_x);
-            let track_x = raw_track_x.clamp(min_x, max_x);
-            vec![
-                Vec2::new(track_x, src_pos.y),
-                Vec2::new(track_x, dst_pos.y),
-            ]
+            // Feedback or reverse edge: exit into src's right gap, cross clear outer/corridor Y, enter dst's left gap
+            let right_limit = if c_src + 1 < col_x.len() {
+                f32::INFINITY
+            } else {
+                let count = gap_track_count.get(&c_src).copied().unwrap_or(1);
+                src_pos.x + CHANNEL_MARGIN + (count as f32) * TRACK_PITCH + 24.0
+            };
+            let tx_start = gap_track_x(c_src, e.canon_net, src_pos.x + 14.0, right_limit);
+            let tx_end = if c_dst > 0 {
+                gap_track_x(c_dst - 1, e.canon_net, f32::NEG_INFINITY, dst_pos.x - 14.0)
+            } else {
+                let x = col_x[0] - 24.0 - (left_outer_idx as f32) * TRACK_PITCH;
+                left_outer_idx += 1;
+                x.min(dst_pos.x - 14.0)
+            };
+            let ch_y = pick_clear_channel_y(
+                tx_start,
+                tx_end,
+                src_pos.y,
+                dst_pos.y,
+                y_min,
+                y_max,
+                &node_boxes,
+                src_node,
+                dst_node,
+                &mut used_horiz,
+                true,
+            );
+            simplify_orthogonal(vec![
+                Vec2::new(tx_start, src_pos.y),
+                Vec2::new(tx_start, ch_y),
+                Vec2::new(tx_end, ch_y),
+                Vec2::new(tx_end, dst_pos.y),
+            ])
         };
 
         let wid = graph.add_wire(from_pin, to_pin, e.width, waypoints);
@@ -2555,4 +2963,101 @@ endmodule
         }
     }
 
+    #[::core::prelude::v1::test]
+    fn synthesized_32bit_chips_reserve_header_and_route_around_chips() {
+        let lib = ComponentLibrary::new();
+        let opts = LayoutOptions::default();
+        let src = "\
+module alu32(
+    input [31:0] a,
+    input [31:0] b,
+    input [1:0] op,
+    output [31:0] y,
+    output eq_flag
+);
+  wire [31:0] q_u = a / b;
+  wire [31:0] s_q = $signed(a) / $signed(b);
+  wire [31:0] sum = a + b;
+  assign eq_flag = (a == b);
+  assign y = (op == 2'd0) ? q_u : (op == 2'd1) ? s_q : sum;
+endmodule
+";
+        let res = synthesize_verilog_with_options("", src, SynthOptions {
+            lower_arithmetic_to_gates: false,
+            run_linter: false,
+        });
+        let nl = res.netlist.expect("synthesizes");
+        let layout = netlist_to_schematic(&nl, &lib, None, &opts).expect("layout");
+        assert_layout_invariants(&layout, "alu32");
+
+        // Every DIP IC reserves >= 24 units header clearance above pin row 0 and wide enough for pin labels.
+        for n in &layout.graph.nodes {
+            if crate::gate_shapes::classify_silhouette(&n.kind)
+                == crate::gate_shapes::HardwareSilhouetteKind::DipIc
+            {
+                let max_left = n
+                    .pins
+                    .iter()
+                    .filter(|p| p.offset.x <= 1.0)
+                    .map(dip_pin_label_width)
+                    .fold(0.0_f32, f32::max);
+                let max_right = n
+                    .pins
+                    .iter()
+                    .filter(|p| p.offset.x > 1.0)
+                    .map(dip_pin_label_width)
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    n.size.x >= max_left + max_right + 28.0 && n.size.x >= 80.0,
+                    "DIP IC '{}' width {} too narrow for pin labels ({max_left} + {max_right})",
+                    n.label,
+                    n.size.x
+                );
+                for pin in &n.pins {
+                    assert!(
+                        pin.offset.y >= 30.0,
+                        "DIP IC '{}' pin '{}' at y={} collides with header strip",
+                        n.label,
+                        pin.name,
+                        pin.offset.y
+                    );
+                }
+            }
+        }
+
+        // No routed wire segment passes through the interior of any non-endpoint node box.
+        for w in &layout.graph.wires {
+            let Some(p0) = layout.graph.pin_world_pos(w.from) else { continue };
+            let Some(p1) = layout.graph.pin_world_pos(w.to) else { continue };
+            let mut pts = Vec::with_capacity(w.waypoints.len() + 2);
+            pts.push(p0);
+            pts.extend_from_slice(&w.waypoints);
+            pts.push(p1);
+            for seg in pts.windows(2) {
+                let min_x = seg[0].x.min(seg[1].x);
+                let max_x = seg[0].x.max(seg[1].x);
+                let min_y = seg[0].y.min(seg[1].y);
+                let max_y = seg[0].y.max(seg[1].y);
+                for n in &layout.graph.nodes {
+                    if n.id == w.from.node || n.id == w.to.node {
+                        continue;
+                    }
+                    let hits = max_x > n.position.x + 1.0
+                        && min_x < n.position.x + n.size.x - 1.0
+                        && max_y > n.position.y + 1.0
+                        && min_y < n.position.y + n.size.y - 1.0;
+                    assert!(
+                        !hits,
+                        "wire {:?} segment {:?}->{:?} cuts through chip '{}' ({:?}, {:?})",
+                        w.id,
+                        seg[0],
+                        seg[1],
+                        n.label,
+                        n.position,
+                        n.size
+                    );
+                }
+            }
+        }
+    }
 }

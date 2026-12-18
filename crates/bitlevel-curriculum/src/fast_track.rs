@@ -10,7 +10,7 @@ use bitlevel_core::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Outcome of passing a Fast-Track Placement Trial (`T1-SKIP` .. `T6-SKIP`).
+/// Outcome of passing a Fast-Track Placement Trial (`T1-SKIP` .. `T7-SKIP`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastTrackOutcome {
     pub trial_id: LevelId,
@@ -29,6 +29,7 @@ pub fn placement_trial_for_tier(tier: TierId) -> LevelId {
         TierId::Tier4CpuArch => LevelId::new("T4-SKIP"),
         TierId::Tier5AssemblyC => LevelId::new("T5-SKIP"),
         TierId::Tier6ProtocolAsic => LevelId::new("T6-SKIP"),
+        TierId::Tier7Machine32 => LevelId::new("T7-SKIP"),
     }
 }
 
@@ -46,7 +47,10 @@ pub fn next_tier_gate_levels(cleared_tier: TierId) -> Vec<LevelId> {
             LevelId::new("6.S3"),
             LevelId::new("6.S4"),
             LevelId::new("6.S5"),
+            LevelId::new("7.01"),
+            LevelId::new("T7-SKIP"),
         ],
+        TierId::Tier7Machine32 => Vec::new(),
     }
 }
 
@@ -383,6 +387,7 @@ pub fn doom_system_layer() -> SchematicGraph {
         ("CART1", D::Cartridge { base: 0x1000_0000, size_reg: 0x3000_0010 }, -16.0, 656.0),
         ("TMR1", D::Timer { base: 0x3000_0008 }, 32.0, 768.0),
         ("KBD1", D::Keyboard { base: 0x3000_0004 }, -16.0, 864.0),
+        ("SPK1", D::Speaker { base: 0x3000_0100 }, 32.0, 976.0),
     ];
     let pin = |g: &SchematicGraph, node, name: &str| {
         let index = g.node(node)?.pins.iter().position(|p| p.name == name)? as u16;

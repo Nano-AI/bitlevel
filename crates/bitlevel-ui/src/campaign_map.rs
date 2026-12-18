@@ -6,7 +6,7 @@
 //! and optional side missions sit small in a lane under the mission that opens them.
 //! Click a medallion to preview it in the footer; double-click or `Start` to play it.
 
-use crate::app::BitLevelApp;
+use crate::app::{BitLevelApp, FullscreenTarget};
 use crate::theme::{self, FocusRing as _};
 use bitlevel_core::{LevelId, LevelTrack, Medal, PlayMode, TierId};
 use bitlevel_curriculum::{mission_for, LevelSpec};
@@ -893,6 +893,9 @@ pub fn render(
         .gap_3()
         .h(px(56.0))
         .px_3()
+        .when(app.is_fullscreen_target(&FullscreenTarget::CampaignMap), |h| {
+            h.pr(px(284.0))
+        })
         .bg(rgb(theme::STEEL_800))
         .child(tier_tabs)
         .child(
@@ -923,6 +926,30 @@ pub fn render(
                     },
                 )))
                 .child(overflow_btn)
+                .child({
+                    let map_fs = app.is_fullscreen_target(&FullscreenTarget::CampaignMap);
+                    flat_btn(
+                        "map-fullscreen-btn",
+                        if map_fs { "⤡" } else { "⤢" },
+                        Btn::Ghost,
+                        map_fs,
+                    )
+                    .h(px(30.0))
+                    .w(px(34.0))
+                    .px_0()
+                    .text_size(px(theme::T15))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(if map_fs {
+                            "Exit fullscreen map (Esc)"
+                        } else {
+                            "Fullscreen map"
+                        })
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.toggle_fullscreen_target(FullscreenTarget::CampaignMap, cx);
+                    }))
+                })
                 .child(
                     flat_btn("map-close-btn", "×", Btn::Ghost, false)
                         .h(px(30.0))
@@ -931,6 +958,9 @@ pub fn render(
                         .text_size(px(theme::T15))
                         .tooltip(|window, cx| Tooltip::new("Close map (Esc)").build(window, cx))
                         .on_click(cx.listener(|app, _, _, cx| {
+                            if app.is_fullscreen_target(&FullscreenTarget::CampaignMap) {
+                                app.exit_fullscreen(cx);
+                            }
                             app.active_popout = None;
                             cx.notify();
                         })),
@@ -1133,6 +1163,24 @@ pub fn render(
             )
         });
 
+    let card = div()
+        .id("campaign-map-modal")
+        .bg(rgb(theme::STEEL_800))
+        .v_flex()
+        .size_full()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(header_bar)
+        .child(map_canvas)
+        .child(footer_bar)
+        .focus_trap("campaign-map-trap", &trap);
+
+    if app.is_fullscreen_target(&FullscreenTarget::CampaignMap) {
+        return card.into_any_element();
+    }
+
     div()
         .id("campaign-map-backdrop")
         .absolute()
@@ -1150,23 +1198,9 @@ pub fn render(
             }),
         )
         .child(
-            div()
-                .id("campaign-map-modal")
-                .rounded(px(6.0))
-                .bg(rgb(theme::STEEL_800))
-                .v_flex()
-                .w_full()
+            card.rounded(px(6.0))
                 .max_w(px(1120.0))
-                .h_full()
-                .max_h(px(660.0))
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(header_bar)
-                .child(map_canvas)
-                .child(footer_bar)
-                .focus_trap("campaign-map-trap", &trap),
+                .max_h(px(660.0)),
         )
         .into_any_element()
 }
@@ -1179,6 +1213,7 @@ fn tier_label(tier: TierId) -> &'static str {
         TierId::Tier4CpuArch => "CPU",
         TierId::Tier5AssemblyC => "Code",
         TierId::Tier6ProtocolAsic => "ASIC",
+        TierId::Tier7Machine32 => "32-bit",
     }
 }
 

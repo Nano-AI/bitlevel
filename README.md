@@ -41,12 +41,52 @@ engineering and math students, or nobody in particular. No prior hardware knowle
 - **It teaches the translation, not just the answer.** Goals like *"lit unless both keys are turned"*
   are rewritten into `NOT (KEY 1 AND KEY 2)` and then into gates, with a phrasebook for
   *unless*, *either*, *neither*, *only when*.
+- **Build once, reuse everywhere.** Select a group of gates on the board and turn it into a
+  reusable custom IC (`Custom ICs` tray), place as many live instances as you need, and edit its
+  definition once to update every instance on the board.
 - **Help that scales with you.** Four hint levels per mission: the idea, a question, a faded ghost
   of a working circuit on the board, and a full walkthrough. Warm-up missions sit before the big jumps.
 - **Share what you build.** Save any board and its code as a `.bitlevel` file, or copy a share code
   and paste it into a chat. Friends open it with one keystroke.
-- **Real engineering underneath.** A 4-state logic simulator, a Verilog synthesizer, a 16-bit CPU,
-  an assembler and a Tiny-C compiler, all in Rust, with no external EDA tools.
+- **Real engineering underneath.** A 4-state logic simulator with a Cranelift JIT turbo backend
+  (about 20 MHz on the reference RV32IM CPU), a Verilog synthesizer, 16-bit and
+  32-bit CPUs, assemblers, and a Tiny-C compiler — all in Rust, with no external EDA tools.
+
+## It Runs Doom
+
+Build your own 32-bit RISC-V (`RV32IM`) CPU — either in BitLevel's Verilog or wired directly on
+the board using reusable live-instance components — check every instruction in lockstep against the
+built-in RV32IM reference model and 10-program compliance kit, then boot real 1993 **Doom**
+(`doomgeneric`, compiled to a flat RV32IM binary) on a live modular hardware board (`MemoryBus`, `RAM`,
+`Cartridge`, `Screen`, `Terminal`, `Keyboard`, `Timer`, `Speaker`, `Control`, and `Editor`). Under
+the Cranelift JIT turbo simulator (`TurboSim`), the reference CPU circuit runs at about **20 MHz**,
+around 5 frames/s of gameplay.
+
+![Doom's E1M1 demo, drawn by the reference RV32IM CPU circuit on BitLevel's machine](assets/readme/doom.png)
+
+*Frame 320 of Doom's attract demo, rendered by the reference CPU circuit itself (981M simulated
+cycles) and read straight off the machine's `Screen`. By this frame the `Speaker` had already received 276
+sound events.*
+
+- **Sound.** The `Speaker` is an 8-channel sample player on the memory bus. Doom's sound backend
+  hands it each effect from the WAD (8-bit, 11 kHz), and the app mixes the channels in stereo
+  through your speakers. Music isn't supported yet (it needs an FM synth).
+- **Turbo.** Once your CPU passes **Check my CPU**, **Turbo** runs the RV32IM spec it was checked
+  against in its place, paced in real time, so Doom plays at full speed (35+ frames/s). The
+  readout says *Turbo* whenever the spec, not your circuit, is running.
+
+```bash
+# Open the Run Doom sandbox preloaded with the worked RV32IM reference CPU
+cargo run --release -p bitlevel-ui -- --sandbox 4 --solved
+
+# Or open an empty Run Doom bench (or jump straight to mission 7.10) to build your own CPU
+cargo run --release -p bitlevel-ui -- --sandbox 4
+cargo run --release -p bitlevel-ui -- --level 7.10
+```
+
+Click **Load file…** on the `Cartridge` node to point it at your own shareware or retail
+`DOOM1.WAD` (no copyrighted WAD is bundled; without one, the cartridge still boots through
+startup on your CPU and prints its missing-IWAD prompt to the `Terminal` node).
 
 ## The path
 
@@ -58,8 +98,9 @@ engineering and math students, or nobody in particular. No prior hardware knowle
 | 4 · CPU | A 16-bit CPU from your own parts | Datapaths, instruction sets, pipelines |
 | 5 · Code | Programs in your CPU's assembly and C | Assemblers, compilers, stacks, interrupts |
 | 6 · Silicon | A tiny protocol CPU (UART, SPI, I2C) | Chip floorplans, verification, tapeout |
+| 7 · 32-bit Machine | An RV32IM CPU from ALU to multiply/divide, C, and Doom (`7.01`–`7.10`) | 32-bit datapaths, RISC-V ISA, MMIO buses, booting real software |
 
-88 missions, including side quests and skip tests if you already know a tier.
+99 missions across 7 tiers, including side quests and skip tests if you already know a tier.
 
 ## Run it
 
@@ -75,8 +116,10 @@ Jump straight somewhere:
 
 ```bash
 cargo run -p bitlevel-ui -- --level 1.01        # the first mission
+cargo run -p bitlevel-ui -- --level 7.10        # Doom capstone mission
 cargo run -p bitlevel-ui -- --view campaign     # the mission map
-cargo run -p bitlevel-ui -- --sandbox 1         # free build: 0 logic, 1 computer, 2 chip, 3 Verilog studio
+cargo run -p bitlevel-ui -- --sandbox 1         # free build: 0 logic, 1 computer, 2 chip, 3 Verilog studio, 4 Run Doom
+cargo run -p bitlevel-ui -- --sandbox 4 --solved # Run Doom with the worked RV32IM reference CPU
 ```
 
 <details>
@@ -107,7 +150,7 @@ A six-crate Rust workspace. The UI is native [GPUI](https://gpui.rs) via `gpui-k
 | Crate | Job |
 | :--- | :--- |
 | `bitlevel-core` | 4-state logic values, netlists, schematics, ISA encodings |
-| `bitlevel-sim` | Event-driven simulator with time travel, CPU and protocol models |
+| `bitlevel-sim` | Event-driven simulator, Cranelift JIT turbo backend, CPU and protocol models |
 | `bitlevel-hdl` | Verilog lexer, parser, linter and gate-level synthesizer |
 | `bitlevel-asm` | BL-16 and BitPIO assemblers, Tiny-C compiler |
 | `bitlevel-curriculum` | Missions, guided steps, hints, progress saves |
@@ -124,9 +167,8 @@ UI decisions live in [`DESIGN.md`](./DESIGN.md).
 
 ## Roadmap
 
-- Give the CPU and code tiers the same guided treatment as Tier 1.
-- A bigger sandbox computer (more memory, a pixel screen, a keyboard) to write real programs
-  such as chess, and eventually port classic games like the original Doom.
+- Give the CPU and code tiers the same guided step-by-step treatment as Tier 1 and Tier 7.
+- Explore pipelined RV32IM stages, instruction/data caches, and audio peripherals beyond Tier 7.
 
 ## License
 

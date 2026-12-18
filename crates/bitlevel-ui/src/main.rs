@@ -11,6 +11,7 @@ pub mod code_editor;
 pub mod contraptions;
 pub mod controller;
 pub mod doom_runner;
+pub mod sound_out;
 pub mod external_editor;
 pub mod fonts;
 pub mod gate_shapes;

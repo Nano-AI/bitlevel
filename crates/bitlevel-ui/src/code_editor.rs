@@ -3,7 +3,7 @@
 //! clickable diagnostics. [`render_stage`] lays the editor out beside the board (split, resizable),
 //! over it (float, draggable and resizable) or instead of it (full).
 
-use crate::app::{BitLevelApp, CenterViewMode, CodeSplitMode};
+use crate::app::{BitLevelApp, CenterViewMode, CodeSplitMode, FullscreenTarget};
 use crate::controller::{AppScreen, BenchMode, EditorTab};
 use crate::theme::{self, FocusRing as _};
 use crate::vim_editor::{self, VimCommandAction, VimMode};
@@ -100,6 +100,7 @@ struct CodeEditorUiState {
     last_cpu_regs: [u16; 8],
     changed_regs_mask: u8,
     last_synced_selected_node: Option<NodeId>,
+    subscribed_verilog: Option<EntityId>,
     /// `None` until the player first moves or resizes the floating editor.
     float_rect: Option<FloatRect>,
     /// Pointer position (window coords) where the current float drag was pressed.
@@ -350,6 +351,21 @@ fn ensure_initialized(app: &mut BitLevelApp, cx: &mut Context<BitLevelApp>) {
     crate::syntax::apply_editor_theme(cx);
 }
 
+/// Render the code editor at 100% of the window (`FullscreenTarget::CodeEditor`).
+pub fn render_fullscreen(
+    app: &mut BitLevelApp,
+    window: &mut Window,
+    cx: &mut Context<BitLevelApp>,
+) -> AnyElement {
+    div()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .bg(rgb(theme::STEEL_900))
+        .child(render(app, false, window, cx))
+        .into_any_element()
+}
+
 /// Render the editor panel (toolbar, body, status bar) for the active [`EditorTab`].
 /// `floating` turns the toolbar into the drag handle of the pop-out panel.
 fn render(
@@ -368,13 +384,32 @@ fn render(
         other => other,
     };
 
-    // Live Verilog -> Hardware sync: pull edits into controller (triggers 250ms debounce)
+    // Live Verilog -> Hardware sync via InputEvent::Change (zero per-frame 25 KB copies)
     // and keep cursor line <-> board gate highlights synchronized in both directions.
     if effective_tab == EditorTab::Verilog {
-        let current_text = app.verilog_editor.read(cx).value().to_string();
-        if current_text != app.controller.verilog_source {
-            app.controller
-                .set_code_for_tab(EditorTab::Verilog, current_text);
+        let ed_id = app.verilog_editor.entity_id();
+        if ui.subscribed_verilog != Some(ed_id) {
+            mutate_ui_state(|s| s.subscribed_verilog = Some(ed_id));
+            let current_text = app.verilog_editor.read(cx).value().to_string();
+            if current_text != app.controller.verilog_source {
+                app.controller
+                    .set_code_for_tab(EditorTab::Verilog, current_text);
+            }
+            cx.subscribe(
+                &app.verilog_editor,
+                |app: &mut BitLevelApp,
+                 state,
+                 ev: &gpui_kit::component::input::InputEvent,
+                 cx| {
+                    if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
+                        app.controller.set_code_for_tab(
+                            EditorTab::Verilog,
+                            state.read(cx).value().to_string(),
+                        );
+                    }
+                },
+            )
+            .detach();
         }
 
         // Gate -> Line: if player selected a new synthesized gate on the board, jump editor cursor there
@@ -498,6 +533,7 @@ fn visible_lang_tabs(app: &BitLevelApp, effective_tab: EditorTab) -> Vec<EditorT
             _ => vec![EditorTab::Bl16Asm, EditorTab::TinyC],
         },
         TierId::Tier6ProtocolAsic => vec![EditorTab::BitPioAsm, EditorTab::Verilog],
+        TierId::Tier7Machine32 => vec![EditorTab::Verilog],
     };
 
     if !chosen.contains(&effective_tab) {
@@ -807,6 +843,26 @@ fn render_toolbar(
             set_layout!(CodeSplitMode::Full),
         )
     };
+    let is_win_fs = app.is_fullscreen_target(&FullscreenTarget::CodeEditor);
+    let win_fs_btn = if is_win_fs {
+        icon_btn(
+            "ce-fullscreen-btn",
+            IconName::Minimize,
+            true,
+            "Exit window fullscreen (Esc / ⌘⇧F)",
+            cx.listener(|app, _, _, cx| app.exit_fullscreen(cx)),
+        )
+    } else {
+        icon_btn(
+            "ce-fullscreen-btn",
+            IconName::Maximize,
+            false,
+            "Fullscreen code editor (⌘⇧F)",
+            cx.listener(|app, _, _, cx| {
+                app.toggle_fullscreen_target(FullscreenTarget::CodeEditor, cx);
+            }),
+        )
+    };
 
     let vim_on = app.vim_enabled;
     let vim_btn = text_btn(
@@ -892,7 +948,7 @@ fn render_toolbar(
         .h(px(TOOLBAR_H))
         .w_full()
         .pl(px(6.0))
-        .pr(px(4.0))
+        .pr(px(if is_win_fs { 284.0 } else { 4.0 }))
         .gap(px(2.0))
         .bg(rgb(if floating {
             theme::STEEL_700
@@ -903,13 +959,14 @@ fn render_toolbar(
         .children(context_toggle)
         .child(spacer)
         .children(run_btn)
-        .child(split_btn)
-        .child(float_btn)
-        .child(full_btn)
+        .when(!is_win_fs, |bar| {
+            bar.child(split_btn).child(float_btn).child(full_btn)
+        })
+        .child(win_fs_btn)
         .child(divider())
         .child(vim_btn)
         .child(ext_btn)
-        .child(close_btn)
+        .when(!is_win_fs, |bar| bar.child(close_btn))
 }
 
 /// Quiet toggle chip (flat; amber-tinted fill when active).
@@ -1020,7 +1077,42 @@ pub(crate) fn render_vim_wrapped_editor(
     effective_tab: EditorTab,
     cx: &mut Context<BitLevelApp>,
 ) -> Div {
+    render_vim_wrapped_editor_scaled(editor_entity, effective_tab, None, cx)
+}
+
+/// The editor library's fixed (unscaled) gap after the line numbers.
+const GUTTER_FIXED_MARGIN: f32 = 6.0;
+
+/// Proportional `(left, right, vertical)` padding for board-embedded editors. The library adds a
+/// fixed 6 px after the line numbers; the left padding absorbs it so the code column keeps the
+/// same place in the node at every zoom.
+/// ponytail: below zoom ~0.43 the fixed 6 px exceeds the scaled gap, so the code sits slightly right.
+fn scaled_editor_padding(sz: f32) -> (f32, f32, f32) {
+    let scale = sz / theme::T13;
+    let left = ((8.0 + GUTTER_FIXED_MARGIN) * scale - GUTTER_FIXED_MARGIN).max(0.0);
+    (left, 8.0 * scale, 4.0 * scale)
+}
+
+/// Scaled variant of [`render_vim_wrapped_editor`] for board-embedded editor nodes whose text
+/// and padding scale proportionally with canvas zoom.
+pub(crate) fn render_vim_wrapped_editor_scaled(
+    editor_entity: &Entity<EditorState>,
+    effective_tab: EditorTab,
+    font_px: Option<f32>,
+    cx: &mut Context<BitLevelApp>,
+) -> Div {
     let ed_for_keys = editor_entity.clone();
+    let editor = Editor::new(editor_entity)
+        .h_full()
+        .appearance(false)
+        .bordered(false)
+        .font_family(theme::FONT_MONO);
+    let editor = if let Some(sz) = font_px {
+        let (pl, pr, pv) = scaled_editor_padding(sz);
+        editor.text_size(px(sz.max(1.5))).pl(px(pl)).pr(px(pr)).py(px(pv))
+    } else {
+        editor.text_size(px(theme::T13)).px_2().py_1()
+    };
     div()
         .size_full()
         .min_w_0()
@@ -1064,14 +1156,7 @@ pub(crate) fn render_vim_wrapped_editor(
             }
             cx.notify();
         }))
-        .child(
-            Editor::new(editor_entity)
-                .h_full()
-                .appearance(false)
-                .bordered(false)
-                .px_2()
-                .py_1(),
-        )
+        .child(editor)
 }
 
 fn render_editor_body(
@@ -2365,5 +2450,17 @@ mod tests {
             );
             assert!(asm.program.instructions.len() <= MAX_BITPIO_INSTRUCTIONS);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn code_column_offset_scales_exactly_with_zoom() {
+        // Left padding + the library's fixed gutter margin == 14 px × zoom, once zoom ≥ ~0.43.
+        for zoom in [0.5_f32, 1.0, 1.5, 2.75] {
+            let (left, right, v) = scaled_editor_padding(theme::T13 * zoom);
+            assert!((left + GUTTER_FIXED_MARGIN - 14.0 * zoom).abs() < 1e-4, "zoom {zoom}");
+            assert!((right - 8.0 * zoom).abs() < 1e-4 && (v - 4.0 * zoom).abs() < 1e-4);
+        }
+        // Too small to absorb the margin: never negative.
+        assert_eq!(scaled_editor_padding(theme::T13 * 0.2).0, 0.0);
     }
 }

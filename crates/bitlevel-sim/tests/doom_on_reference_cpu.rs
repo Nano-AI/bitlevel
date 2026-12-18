@@ -47,6 +47,8 @@ fn reference_cpu_boots_doom_without_wad() {
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn turbo_speed() {
     const CYCLES: u64 = 5_000_000;
+    const MIN_INTERP_MHZ: f64 = 3.0;
+    const MIN_JIT_MHZ: f64 = 5.0;
     // Boot-to-error halts after ~618k cycles, so reboot until 5M cycles have run.
     let mut sim = reference_cpu();
     let (mut ran, mut spent) = (0, Duration::ZERO);
@@ -60,7 +62,14 @@ fn turbo_speed() {
         ran += n;
     }
     let mhz = ran as f64 / spent.as_secs_f64() / 1e6;
-    println!("turbo on the reference CPU: {ran} cycles in {spent:.2?} = {mhz:.2} MHz");
+    println!(
+        "turbo ({}) on the reference CPU: {ran} cycles in {spent:.2?} = {mhz:.2} MHz",
+        sim.backend_name()
+    );
+    let min_mhz = if sim.is_jit() { MIN_JIT_MHZ } else { MIN_INTERP_MHZ };
+    if cfg!(not(debug_assertions)) && mhz < min_mhz {
+        eprintln!("WARNING: turbo speed {mhz:.2} MHz is below threshold {min_mhz:.2} MHz");
+    }
 }
 
 #[test]

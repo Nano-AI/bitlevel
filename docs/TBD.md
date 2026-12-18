@@ -1,97 +1,55 @@
-# TBD — logged, not scheduled
+# TBD — status after Waves 1–3
 
-Logged 2026-12-15 at the user's request ("just log this for now, we aren't changing this").
-Nothing here is being worked on. Branch: `feat/doom` (not merged, not pushed).
+Branch: `feat/doom` (not committed by swarm agents, not merged, not pushed).
 
-## From the user's screenshots (Doom sandbox built from nodes)
+## Completed in Waves 1–3
 
-1. **Things un-render when zoomed out.** Node contents (buttons, text, port labels, file names)
-   disappear below zoom thresholds (`BUTTONS_MIN_ZOOM`, minimum text sizes). The user wants
-   **everything to stay visible** at every zoom — scale it down, never hide it.
-2. **Inconsistent scale.** Canvas-painted content (Screen framebuffer, wires, node frames) and
-   GPUI overlays (Verilog editor node, Terminal text, properties card, Control buttons) scale
-   differently with zoom. Zoomed in, the Terminal title is huge while its text stays small;
-   zoomed out, the editor text and card stay large. One scale rule for everything on the board.
-3. **Terminal node:** its `data[8]` / `we` pin labels overlap the console text.
-4. **Truncated node titles:** `Cartridge · 0x1000_000`, `Timer · 0x3000_0`,
-   `Keyboard · 0x3000_000` are cut off.
-5. **Wire width labels** (`[32b]`) pile up and overlap each other and wires near the Memory bus.
-6. **Memory bus node** has an empty body; wires enter it awkwardly.
-7. **Properties card** is clipped at the window edge when zoomed in, and covers wires/nodes.
-8. **Editor node** soft-wraps long lines (the dashed section comments break across lines), which
-   makes code hard to read at node width.
-9. **Control node** has a lot of empty space; "Check my CPU" sits alone on its own row.
-10. The status line says **"Free bench: build anything."** in the Doom sandbox (wrong copy).
-11. The "Reference CPU loaded. Press Run." toast overlaps the bottom toolbar.
-12. **Keyboard node should show the key being pressed**: today it shows "–". Show the key name
-    and its code (e.g. `A · 0x61`, and the Doom key code when wired to the machine).
-13. Keyboard node shows both a bus pin and a gate-level `key[8]` pin — confusing which to use.
+### Board visual polish & Doom sandbox UI (`#1`–`#14`)
 
-14. **Synthesized CPU circuit drawing is messy** (screenshot of DIVU/DIV/EQ/MUX chips):
-    - each chip shows its name twice (`DIVU` and `DIVU32`) and the two overlap;
-    - pin labels collide with the title (`y[32]` over `DIVU`, `b[32]` over `DIVU32`);
-    - wires run straight through/under chips and through each other in dense vertical columns;
-    - `[32b]` width labels sit on top of wires and each other.
+- [x] **1. Never un-render when zoomed out**: Removed zoom-hiding cutoffs (`BUTTONS_MIN_ZOOM`, minimum text/label hide thresholds) across `schematic_canvas.rs`, `gate_shapes.rs`, `board_overlays.rs`, and `system_board.rs`; lowered `MIN_ZOOM` to `0.15`.
+- [x] **2. Unified zoom scale**: Scaled canvas-painted geometry, wire widths, DIP ICs, GPUI overlays (`Editor`, `Textarea` notes, `Input` fields, `Control` buttons, `Terminal` text, properties cards), and dock drag ghosts proportionally with `zoom`.
+- [x] **3. Terminal pin/text overlap**: Reserved `TERMINAL_PIN_GUTTER` (`60.0` world units) so `data[8]` / `we` pins stay clear of console output at every zoom.
+- [x] **4. Truncated node titles**: Widened default device geometry (`Cartridge`, `Timer`, `Keyboard`) and fitted titles with breathing room so full names and hex addresses are not cut off.
+- [x] **5. Wire width labels (`[32b]`) piling up**: Added collision-checked placement and staggered offsets along unobstructed wire segments (`place_bus_pills`).
+- [x] **6. Memory bus node**: Replaced the empty body with a vertical 32-bit internal bus backbone bar, lower-left address-map legend, and right-side CPU bus lanes.
+- [x] **7. Properties card positioning & clipping**: Strict viewport-margin clamping (`CARD_EDGE_MARGIN = 8.0`) plus side/wire/sibling overlap scoring (`choose_card_origin`).
+- [x] **8. Editor node soft-wrap**: Disabled soft-wrapping in the board Verilog editor (`render_vim_wrapped_editor_scaled`) so long lines and section dividers stay aligned.
+- [x] **9. Control node layout**: Compacted buttons into balanced rows with `DeviceKind::Control` default world height lowered from `320.0` to `208.0`.
+- [x] **10. Doom sandbox status copy**: Replaced `"Free bench: build anything."` with Doom-specific bench copy in `mission_bar.rs`.
+- [x] **11. Toast overlap**: Moved status toast above the bottom floating toolbar (`bottom: 68.0`).
+- [x] **12. Keyboard node live key readout**: Displays live pressed key name/code and Doom key code when wired to the bus (`–` only when idle).
+- [x] **13. Keyboard pin clarity**: Separated the bus port and gate-level `key[8]` output cleanly inside the Keyboard panel.
+- [x] **14. Synthesized CPU circuit drawing (`verilog_layout.rs` + `gate_shapes.rs`)**: Single authoritative DIP IC title (`dip_ic_authoritative_title`), dedicated 24-unit header strip above pin row 0 (`y >= 30`), pin/title width sizing, orthogonal obstacle-avoiding channel routing, and staggered `[32b]` labels.
 
-## Feature ideas (logged)
+### Reusable components, JIT turbo & Tier 7 campaign
 
-- **Copy-pasteable functions**: select a group of parts/wires and copy-paste it as a unit, so
-  logic is easy to duplicate and tweak.
-- **Reusable references (live instances)**: turn a group into a named "function" (a component);
-  place many instances of it; editing the definition updates every instance. Building block:
-  the existing `CustomComponent` / `CellKind::CustomInst` used by the Reference ICs — this would
-  add user-defined components, an "edit definition" view, and propagation to all instances.
-  (Turbo currently rejects `CustomInst`; it would need flattening there.)
+- [x] **Copy-pasteable subcircuits**: Multi-node box/Shift selection with atomic `Cmd+C` / `Cmd+V` preserving internal wires (`GroupClipboard`).
+- [x] **Reusable live-instance components**: Select gates/chips on the board -> **Make Component** (`extract_selection_to_component`), cataloged in **Custom ICs** (`parts_bay.rs`), **Rename** + **Edit Definition** in the Properties card (`board_overlays.rs`), `"Editing function: <name>"` top banner (`app.rs`), port **Name** / **Bits** editing, recursive cycle guards (`A -> A` and `A -> B -> A`), live propagation across all parent and nested instances, project export/import persistence, and `TurboSim::compile_cpu_with_library`.
+- [x] **Board-built CPUs in Doom sandbox**: Unlocked `BenchMode::Build` in Doom sandbox (`compile_schematic_cpu`, `DoomCommand::StartWithLibrary`, `hosts_system_machine()`, `circuit_rect()`).
+- [x] **Fast run frozen canvas**: Cached `CanvasPaintSnapshot` (`FastFreezeKey`) during Fast run so high-speed CPU execution does not re-evaluate UI circuit visuals every tick.
+- [x] **Cranelift JIT backend (`crates/bitlevel-sim/src/turbo_jit.rs`)**: Default `jit` feature (`cranelift-* 0.138.1`) with `--no-default-features` bytecode interpreter fallback; about 20 MHz on `reference_cpu.v` with a WAD (measured 2026-12-17; the 23 MHz figure was boot-only).
+- [x] **Phase 2 — Tier 7 "The 32-bit Machine" (`crates/bitlevel-core`, `crates/bitlevel-curriculum/src/tier7.rs`)**: `TierId::Tier7Machine32` with 10 guided missions (`7.01` The 32-Bit ALU through `7.10` DOOM) + `T7-SKIP` placement trial (**99** total levels across 7 tiers), full hints, briefs, debriefs, guides, and verified reference solutions.
+- [x] **Task 13 (`README.md`)**: Added `"It Runs Doom"`, Tier 7 path entry, reusable custom ICs, and Cranelift JIT summary.
 
-## Not done (stopped by the user)
+### Review, performance and sound (2026-12-17)
 
-- Task 13: README "it runs Doom" section + screenshot.
-- Final whole-branch review and triage of the minors below; merge to `main`.
-- Cranelift JIT backend for turbo (target ~5–10 MHz, Turing Complete parity).
-- Phase 2: Tier 7 "The 32-bit Machine" campaign (10 guided missions ending in Doom).
-- Building the CPU on the board (not just Verilog) in the Doom sandbox (Tier 7 material).
-- Fast run: fully freeze the CPU circuit view while running (needs the canvas as its own cached view).
+- [x] Code review fixes: Doom-boot check no longer freezes the UI, kit checks skip the JIT compile, editing a nested component republishes its parents.
+- [x] Board perf: snapshot cache hits while panning, one rebuild per drag move, no per-frame wire rescans, shared component library.
+- [x] Doom: frames publish as drawn (was ≤4/s); **Turbo** runs the RV32IM model in real time once the CPU passes the kit (~76 frames/s measured).
+- [x] Screen fills its node at every zoom; editor gutter scales with zoom (code folding off).
+- [x] **Speaker** device (8-channel sample player at `0x3000_0100`), Doom sound backend, `cpal` audio output; README screenshot.
 
-## Known bugs / risks
+### Code quality, reliability & simulator/HDL fixes completed
 
-- `app.rs` `capture_escape` reads board UI state from a key handler → debug-build assertion can
-  panic on Esc.
-- Undo/redo don't reset `setting_edit` in the controller → a stale redo can overwrite a newer
-  device-address edit.
-- Escape action bindings may pre-empt the note/card Escape handlers (check in the app).
-- Projects saved on this branch after Task 12 that contain a Control node no longer load
-  (`Control { halt }` format change; unreleased).
-- `SystemBoard` drop joins the runner thread inside render (up to ~100 ms stall).
-- A gate-wired Keyboard on a board that also has a Memory bus sends keys to the runner.
-- An emptied Doom board reloads the preset layer on reopen.
-- Runner chunks sized in cycles when Fast run is off (slow CPUs delay Pause).
-- Kit results are not cleared when the CPU changes; last `RenderImage` not dropped on leave.
-- Lockstep checker: one `max_cycles` budget for model instructions and CPU cycles (multi-cycle
-  CPUs report a misleading "stopped before storing"); timer drift for multi-cycle CPUs; extra CPU
-  stores after the model halts give no divergence sentence.
-- Test kit `jump.S` assumes `t2 == 0` at start (add `li t2, 0`).
-- Doom libc: `fseek` past EOF underflows `fread`; `%p` padding; `__divdi3` sign for `d == 0`;
-  `tools/doom/build.sh` hard-codes the LLVM path and doesn't record the clang version.
+- [x] **UI & controller architecture**: Extracted `controller_board.rs` and `controller_bus_tests.rs`; deduplicated `is_panel_kind` and `node_label_prefix` into `gate_shapes.rs`; eliminated per-keystroke/per-drag full schematic clones (`edit_setting`, `board_layer::append_layer`).
+- [x] **Board & runner fixes**: Legacy `Control` JSON compatibility (`upgrade_legacy_control_nodes`), legacy `InputPort.key` JSON migration test, non-blocking `DoomRunner::drop`, 16 ms time-budgeted non-fast runner chunks (`SLOW_CHUNK_BUDGET`), clearing kit results on CPU change, `window.drop_image` on leave, `capture_escape` focus restoration (`board_canvas_focus`), `end_setting_edit` on undo/redo, stale card fields (`undo_epoch`), `terminal_text` cleanup on delete, gate-wired Keyboard isolation (`keyboard_wired_to_bus`), and emptied Doom board reopening empty (`emptied_doom_board_reopens_empty`).
+- [x] **Simulator, HDL, lockstep & Doom toolchain**: Lockstep `check_cpu_with_budgets` + timer drift + extra-store diagnostics; `tools/rv32-tests/jump.S` (`li t2, 0`), `div.S` numbering, and backward branch tests; Doom libc (`fseek`/`fread`/`%p`/`__divdi3`) and `tools/doom/build.sh` LLVM auto-detect + compiler version logging; `turbo.rs` `optimize()` pass split + `TURBO-E1`/`E4`/`W1` diagnostics; `DoomMachine::try_with_map`; RV32 misaligned PC trap & strict disassembler; HDL synth non-zero array base, `resize_net` hoisting, `HDL-E232`, `expr_is_signed`, `< 32`-bit div and non-zero-base array tests.
+- [x] **Clippy cleanup**: Cleared all pre-existing clippy warnings across `bitlevel-core`, `bitlevel-sim`, `bitlevel-hdl`, `bitlevel-curriculum`, and `bitlevel-ui` (`--all-targets -- -D warnings`).
 
-## Code quality / cleanup
+## Still open
 
-- `controller.rs` grew ~600 lines (selection, device settings, terminals) → extract a module.
-- Duplicated mappings: device prefix in `place_component` vs `short_dock_glyph`;
-  `is_panel_kind` vs `classify_silhouette`.
-- Stale properties-card fields after undo; `terminal_text` kept for deleted nodes;
-  `edit_setting` clones the schematic per keystroke; `rebuild_board` clones the circuit per drag
-  step.
-- `turbo.rs` `optimize()` is ~175 lines (split into alias / fuse / dead-logic passes).
-- `DoomMachine::with_map` panics on an invalid map (add `try_with_map`).
-- Synth: `resize_net` inside the array write loop; silent `None` on index synth failure; arrays
-  not starting at index 0 mis-index silently; signedness detection is conservative.
-- Turbo diagnostics wording (E4 inout hint, comb-loop message lists downstream nets); undriven
-  `rst_n` warning.
-- RV32 model: misaligned PC silently aligned; disassembler accepts illegal encodings.
-- Pre-existing clippy warnings: `doom_machine.rs:153`, `rv32.rs:181`, `asic_floorplan.rs:282`,
-  `schematic_canvas.rs:762`.
-- Test gaps: div cells only 32-bit; array tests (E231, `[N-1:0]`, const index); backward taken
-  branches only `bne`/`blt`; old-format project JSON with `InputPort.key`; turbo benchmark has no
-  threshold warning.
-
-Full per-task history: `.superpowers/sdd/2026-12-15-doom-phase1/progress.md` (local, git-ignored).
+- **Visual items #1–#14 not yet checked in the running app** (only build/tests verified them).
+- **Doom music**: needs an FM (OPL) synth; sound effects only for now.
+- **Sound level**: a gate-level Speaker input (square-wave tone from a counter + comparator, after Tier 2 PWM).
+- **Opt-in `BITLEVEL_DOOM_WAD` test run**: End-to-end ignored framebuffer test (`BITLEVEL_DOOM_WAD=/path/to/DOOM1.WAD`) requires a user-supplied WAD.
+- **Branch review & merge**: Final whole-branch review and merge `feat/doom` to `main` (and push only when user approves).

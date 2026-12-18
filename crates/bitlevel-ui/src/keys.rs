@@ -1,5 +1,55 @@
 //! Real keyboard → machine key codes (Doom) and ASCII (Keyboard nodes).
 
+/// Live pressed-key snapshot exposed to the Keyboard node UI (TBD #12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PressedKeyInfo {
+    /// Human-readable key cap label (e.g. `"A"`, `"SPACE"`, `"LEFT"`, `"CTRL"`).
+    pub label: String,
+    /// ASCII byte when printable, otherwise the raw/Doom key code.
+    pub ascii_or_code: u8,
+    /// Doom key code (`doomkeys.h`) when the Keyboard node is wired to the Doom memory bus.
+    pub doom_key_code: Option<u8>,
+    /// Optional Doom action name (e.g. `"FIRE"`, `"USE"`, `"RUN"`).
+    pub doom_name: Option<&'static str>,
+}
+
+/// Human-readable display label for a gpui key name.
+pub fn key_display_label(key: &str) -> String {
+    match key {
+        "space" => "SPACE".into(),
+        "enter" => "ENTER".into(),
+        "tab" => "TAB".into(),
+        "escape" => "ESC".into(),
+        "backspace" => "BKSP".into(),
+        "delete" => "DEL".into(),
+        "left" => "LEFT".into(),
+        "right" => "RIGHT".into(),
+        "up" => "UP".into(),
+        "down" => "DOWN".into(),
+        "control" => "CTRL".into(),
+        "shift" => "SHIFT".into(),
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphabetic() => k.to_ascii_uppercase(),
+        k => k.to_string(),
+    }
+}
+
+/// Friendly Doom action name for special `doomkeys.h` codes.
+pub fn doom_key_name(doom_key: u8) -> Option<&'static str> {
+    match doom_key {
+        0xa3 => Some("FIRE"),
+        0xa2 => Some("USE"),
+        0xb6 => Some("RUN"),
+        0xac => Some("LEFT"),
+        0xae => Some("RIGHT"),
+        0xad => Some("UP"),
+        0xaf => Some("DOWN"),
+        13 => Some("ENTER"),
+        27 => Some("ESC"),
+        9 => Some("MAP"),
+        _ => None,
+    }
+}
+
 /// doomgeneric key code (`third_party/doomgeneric/doomgeneric/doomkeys.h`) for a gpui key name.
 /// Ctrl and Shift arrive as modifier changes; pass `"control"` / `"shift"` for them.
 pub fn doom_key_for(key: &str) -> Option<u8> {
@@ -71,5 +121,17 @@ mod tests {
         assert_eq!(doom_key_for("y"), Some(b'y'));
         assert_eq!(doom_key_for("N"), Some(b'n'));
         assert_eq!(doom_key_for("f13"), None);
+    }
+
+    #[test]
+    fn display_labels_and_doom_names_cover_common_keys() {
+        assert_eq!(key_display_label("a"), "A");
+        assert_eq!(key_display_label("space"), "SPACE");
+        assert_eq!(key_display_label("control"), "CTRL");
+        assert_eq!(key_display_label("left"), "LEFT");
+        assert_eq!(doom_key_name(0xa3), Some("FIRE"));
+        assert_eq!(doom_key_name(0xa2), Some("USE"));
+        assert_eq!(doom_key_name(0xb6), Some("RUN"));
+        assert_eq!(doom_key_name(b'a'), None);
     }
 }

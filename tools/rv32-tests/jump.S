@@ -1,5 +1,6 @@
 #include "t.h"
     # jal link = address of the next instruction
+    li    t2, 0
     auipc t4, 0
     jal   t0, 1f
     li    t2, 99
@@ -7,6 +8,7 @@
     EXP   t1, 8, 1
     EXP   t2, 0, 2
     # jalr link, offset 0
+    li    t2, 0
     la    t3, 1f
     auipc t4, 0
     jalr  t0, 0(t3)

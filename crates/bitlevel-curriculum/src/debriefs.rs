@@ -95,6 +95,17 @@ pub fn objective(id: &LevelId) -> Option<&'static str> {
         "6.S4" => "Program the chip to send a slow-speed USB packet, holding each bit for exactly 32 clock ticks and closing with the end-of-packet signal.",
         "6.S5" => "Program the chip to send a wired network frame (10BASE-T Ethernet) at 10 million bits a second, with just two or three clock ticks per half-bit.",
         "T6-SKIP" => "Skip Tier 6 by programming the reference chip to send a short word over a serial line (UART) with every bit landing on the exact tick.",
+        "7.01" => "Build a 32-bit calculator (ALU) that adds, subtracts, shifts, compares signed and unsigned numbers, and handles logic ops.",
+        "7.02" => "Build thirty-two 32-bit registers that read two slots at once while keeping register zero (x0) permanently locked to zero.",
+        "7.03" => "Slice each 32-bit instruction into its fields and rebuild all five sign-extended immediate numbers from its scattered bits.",
+        "7.04" => "Connect your fetch loop, decoder, and registers to the memory bus so your core runs adds, constants, and stores in lockstep.",
+        "7.05" => "Teach your 32-bit core to jump and branch on all six comparisons, clearing the lowest bit of return targets.",
+        "7.06" => "Add byte and halfword memory lanes so your core reads signed or unsigned sub-words and masks single-byte writes.",
+        "7.07" => "Build the multiply and divide unit (RV32M) including full 64-bit products and exact divide-by-zero and overflow edge rules.",
+        "7.08" => "Wire multiply and divide into your 32-bit core and pass all ten instruction compliance tests without a single mismatch.",
+        "7.09" => "Run a real compiled C program with stack frames and byte-by-byte console writes until it prints its greeting and halts.",
+        "7.10" => "Boot 1993 Doom on the 32-bit processor you built yourself, running real compiled game code on the machine board.",
+        "T7-SKIP" => "Skip Tier 7 by submitting a complete 32-bit processor (RV32IM) that passes all ten instruction compliance programs in lockstep.",
         _ => return None,
     })
 }
@@ -125,7 +136,7 @@ mod tests {
     #[test]
     fn every_campaign_level_has_a_plain_objective() {
         let levels = default_campaign_levels();
-        assert_eq!(levels.len(), 88);
+        assert_eq!(levels.len(), 99);
         for level in levels {
             let id = &level.id.0;
             let text = objective(&level.id).unwrap_or_else(|| panic!("{id}: no objective"));

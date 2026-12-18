@@ -116,6 +116,10 @@ pub fn determine_active_modules(
                 mods.serial_crt = has_crt_output;
             }
         }
+        Some(TierId::Tier7Machine32) => {
+            mods.pixel_screen = true;
+            mods.serial_crt = true;
+        }
         None => {}
     }
 

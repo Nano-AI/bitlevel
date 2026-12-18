@@ -1,7 +1,9 @@
 //! Native computer around the player's CPU: RAM, cartridge ROM (WAD), framebuffer, console,
-//! keyboard, timer, frame flip and halt. It only stores bytes and does I/O; it never executes code.
+//! keyboard, timer, frame flip, halt and sound. It only stores bytes and does I/O; it never
+//! executes code.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub trait MemoryBus {
     /// `addr` is word-aligned by the caller. No side effects.
@@ -24,6 +26,19 @@ pub const TIMER_MS_ADDR: u32 = 0x3000_0008;
 pub const FRAME_FLIP_ADDR: u32 = 0x3000_000C;
 pub const WAD_SIZE_ADDR: u32 = 0x3000_0010;
 pub const HALT_ADDR: u32 = 0x3000_0014;
+/// Sound device: [`SOUND_CHANNELS`] channels of [`SOUND_CHANNEL_BYTES`] registers each:
+/// `+0` sample address, `+4` sample count, `+8` rate (Hz), `+12` control. Writing control sets
+/// `vol_l | vol_r << 8`, plus [`SOUND_START`] (copy the 8-bit unsigned samples and play) or
+/// [`SOUND_STOP`]; reading it gives 1 while the sound is still playing (in virtual time).
+pub const SOUND_ADDR: u32 = 0x3000_0100;
+pub const SOUND_CHANNELS: usize = 8;
+pub const SOUND_CHANNEL_BYTES: u32 = 16;
+pub const SOUND_START: u32 = 1 << 16;
+pub const SOUND_STOP: u32 = 1 << 17;
+/// Longest sample a START copies (Doom's longest effect is ~1 s at 11 kHz).
+const SOUND_MAX_SAMPLES: u32 = 1 << 20;
+/// Undrained sound events kept (oldest dropped), so a machine nobody listens to stays bounded.
+const SOUND_EVENT_CAP: usize = 256;
 pub const NOMINAL_HZ: u64 = 1_000_000;
 pub const FB_PIXELS: usize = 320 * 200;
 const KEY_QUEUE_CAP: usize = 64;
@@ -47,6 +62,7 @@ pub struct DeviceMap {
     pub timer: Option<u32>,
     pub frame_flip: Option<u32>,
     pub halt: Option<u32>,
+    pub sound: Option<u32>,
 }
 
 /// Cartridge window (bytes); reads past the file are 0, so this only matters for overlap checks.
@@ -64,6 +80,7 @@ impl DeviceMap {
             timer: Some(TIMER_MS_ADDR),
             frame_flip: Some(FRAME_FLIP_ADDR),
             halt: Some(HALT_ADDR),
+            sound: Some(SOUND_ADDR),
         }
     }
 
@@ -84,6 +101,7 @@ impl DeviceMap {
         add("timer", self.timer, 4);
         add("frame flip", self.frame_flip, 4);
         add("halt", self.halt, 4);
+        add("sound", self.sound, SOUND_CHANNELS as u64 * SOUND_CHANNEL_BYTES as u64);
         for (n, b, _) in &r {
             if b % 4 != 0 {
                 return Err(format!("{n} address {b:#x} is not word-aligned"));
@@ -103,6 +121,24 @@ impl DeviceMap {
     }
 }
 
+/// What the Sound device did, for the host to play in real time (see [`DoomMachine::take_sound_events`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SoundEvent {
+    /// 8-bit unsigned samples at `rate` Hz; volumes 0..=255.
+    Start { channel: usize, samples: Arc<[u8]>, rate: u32, vol_l: u8, vol_r: u8 },
+    Volume { channel: usize, vol_l: u8, vol_r: u8 },
+    Stop { channel: usize },
+}
+
+#[derive(Clone, Copy, Default)]
+struct SoundChannel {
+    addr: u32,
+    len: u32,
+    rate: u32,
+    /// Machine cycle the current sound ends at.
+    until: u64,
+}
+
 pub struct DoomMachine {
     map: DeviceMap,
     ram: Vec<u8>,
@@ -115,6 +151,8 @@ pub struct DoomMachine {
     unmapped: u64,
     halt: Option<u32>,
     nominal_hz: u64,
+    sound: [SoundChannel; SOUND_CHANNELS],
+    sound_events: VecDeque<SoundEvent>,
 }
 
 impl DoomMachine {
@@ -123,9 +161,12 @@ impl DoomMachine {
         Self::with_map(program, DeviceMap::reference())
     }
 
-    /// Panics if `map` is invalid; callers validate first to report the error.
-    pub fn with_map(program: &[u8], map: DeviceMap) -> Self {
-        map.validate().expect("invalid DeviceMap");
+    /// Construct a machine with a custom device layout.
+    ///
+    /// # Errors
+    /// Returns an error if [`DeviceMap::validate`] fails.
+    pub fn try_with_map(program: &[u8], map: DeviceMap) -> Result<Self, String> {
+        map.validate()?;
         let mut m = Self {
             ram: vec![0u8; if map.ram.is_some() { RAM_BYTES } else { 0 }],
             map,
@@ -138,9 +179,16 @@ impl DoomMachine {
             unmapped: 0,
             halt: None,
             nominal_hz: NOMINAL_HZ,
+            sound: [SoundChannel::default(); SOUND_CHANNELS],
+            sound_events: VecDeque::new(),
         };
         m.load_program(program);
-        m
+        Ok(m)
+    }
+
+    /// Panics if `map` is invalid; prefer [`Self::try_with_map`] when validating user input.
+    pub fn with_map(program: &[u8], map: DeviceMap) -> Self {
+        Self::try_with_map(program, map).expect("invalid DeviceMap")
     }
 
     /// Zero RAM, then place `bytes` at the RAM base (no-op without RAM; extra bytes are dropped).
@@ -187,6 +235,72 @@ impl DoomMachine {
     }
     pub fn unmapped_writes(&self) -> u64 {
         self.unmapped
+    }
+
+    /// Sound events since the last call, oldest first.
+    pub fn take_sound_events(&mut self) -> Vec<SoundEvent> {
+        self.sound_events.drain(..).collect()
+    }
+
+    fn push_sound_event(&mut self, e: SoundEvent) {
+        if self.sound_events.len() == SOUND_EVENT_CAP {
+            self.sound_events.pop_front();
+        }
+        self.sound_events.push_back(e);
+    }
+
+    /// One byte of RAM or cartridge (0 elsewhere): where a START copies samples from.
+    fn mem_byte(&self, addr: u32) -> u8 {
+        let o = addr.wrapping_sub(self.map.ram.unwrap_or(0)) as usize;
+        if o < self.ram.len() {
+            return self.ram[o];
+        }
+        match self.map.cartridge {
+            Some((b, _)) => self.wad.get(addr.wrapping_sub(b) as usize).copied().unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// `(channel, register offset)` if `addr` is a Sound register.
+    fn sound_reg(&self, addr: u32) -> Option<(usize, u32)> {
+        let o = addr.wrapping_sub(self.map.sound?);
+        let ch = (o / SOUND_CHANNEL_BYTES) as usize;
+        (ch < SOUND_CHANNELS).then_some((ch, o % SOUND_CHANNEL_BYTES))
+    }
+
+    fn sound_write(&mut self, ch: usize, reg: u32, data: u32) {
+        let c = &mut self.sound[ch];
+        match reg {
+            0 => c.addr = data,
+            4 => c.len = data.min(SOUND_MAX_SAMPLES),
+            8 => c.rate = data,
+            _ => {
+                let (vol_l, vol_r) = (data as u8, (data >> 8) as u8);
+                if data & SOUND_STOP != 0 {
+                    c.until = 0;
+                    self.push_sound_event(SoundEvent::Stop { channel: ch });
+                } else if data & SOUND_START != 0 {
+                    let SoundChannel { addr, len, rate, .. } = *c;
+                    let samples: Arc<[u8]> =
+                        (0..len).map(|i| self.mem_byte(addr.wrapping_add(i))).collect();
+                    self.sound[ch].until = self.cycles
+                        + (len as u64 * self.nominal_hz).checked_div(rate as u64).unwrap_or(0);
+                    self.push_sound_event(SoundEvent::Start { channel: ch, samples, rate, vol_l, vol_r });
+                } else {
+                    self.push_sound_event(SoundEvent::Volume { channel: ch, vol_l, vol_r });
+                }
+            }
+        }
+    }
+
+    fn sound_read(&self, ch: usize, reg: u32) -> u32 {
+        let c = &self.sound[ch];
+        match reg {
+            0 => c.addr,
+            4 => c.len,
+            8 => c.rate,
+            _ => (self.cycles < c.until) as u32,
+        }
     }
 
     /// Last 64 KB of console output.
@@ -246,6 +360,9 @@ impl MemoryBus for DoomMachine {
         if Some(addr) == m.timer {
             return (self.cycles / (self.nominal_hz / 1000)) as u32;
         }
+        if let Some((ch, reg)) = self.sound_reg(addr) {
+            return self.sound_read(ch, reg);
+        }
         0
     }
 
@@ -255,9 +372,9 @@ impl MemoryBus for DoomMachine {
         let m = &self.map;
         let o = addr.wrapping_sub(m.ram.unwrap_or(0)) as usize;
         if o < self.ram.len() {
-            for i in 0..4 {
-                if mask >> i & 1 != 0 {
-                    self.ram[o + i] = bytes[i];
+            for (i, &byte) in bytes.iter().enumerate() {
+                if (mask >> i) & 1 != 0 {
+                    self.ram[o + i] = byte;
                 }
             }
             return;
@@ -265,13 +382,13 @@ impl MemoryBus for DoomMachine {
         if let Some(b) = m.screen {
             let o = addr.wrapping_sub(b) as usize / 4;
             if o < FB_PIXELS {
-                let mut b = self.fb[o].to_le_bytes();
-                for i in 0..4 {
-                    if mask >> i & 1 != 0 {
-                        b[i] = bytes[i];
+                let mut fb_bytes = self.fb[o].to_le_bytes();
+                for (i, (dst, &src)) in fb_bytes.iter_mut().zip(bytes.iter()).enumerate() {
+                    if (mask >> i) & 1 != 0 {
+                        *dst = src;
                     }
                 }
-                self.fb[o] = u32::from_le_bytes(b);
+                self.fb[o] = u32::from_le_bytes(fb_bytes);
                 return;
             }
         }
@@ -284,6 +401,16 @@ impl MemoryBus for DoomMachine {
             self.frames += 1;
         } else if a == m.halt {
             self.halt = Some(data);
+        } else if let Some((ch, reg)) = self.sound_reg(addr) {
+            // A partial store merges into the stored value (control has none: it's a command).
+            let old = if reg < 12 { self.sound_read(ch, reg) } else { 0 };
+            let mut v = old.to_le_bytes();
+            for (i, b) in v.iter_mut().enumerate() {
+                if (mask >> i) & 1 != 0 {
+                    *b = bytes[i];
+                }
+            }
+            self.sound_write(ch, reg, u32::from_le_bytes(v));
         } else {
             self.unmapped += 1;
         }
@@ -304,6 +431,41 @@ mod tests {
 
     fn m() -> DoomMachine {
         DoomMachine::new(&[])
+    }
+
+    #[test]
+    fn sound_start_copies_samples_and_plays_for_their_length() {
+        let mut m = m(); // 1 MHz virtual clock
+        m.write32(0x200, 0x8040_2010, 0xF); // samples 10 20 40 80 in RAM
+        let ch = SOUND_ADDR + 2 * 16;
+        m.write32(ch, 0x200, 0xF);
+        m.write32(ch + 4, 4, 0xF);
+        m.write32(ch + 8, 1000, 0xF); // 4 samples at 1 kHz = 4 ms = 4000 cycles
+        m.write32(ch + 12, 0x40 | 0x80 << 8 | SOUND_START, 0xF);
+        m.write32(0x200, 0, 0xF); // the lump may be freed: the device already copied it
+        assert_eq!(m.read32(ch + 12), 1);
+        for _ in 0..4000 {
+            m.tick();
+        }
+        assert_eq!(m.read32(ch + 12), 0, "done after its length in virtual time");
+        m.write32(ch + 12, 0x10, 0xF);
+        m.write32(ch + 12, SOUND_STOP, 0xF);
+        assert_eq!(
+            m.take_sound_events(),
+            vec![
+                SoundEvent::Start {
+                    channel: 2,
+                    samples: Arc::from(&[0x10u8, 0x20, 0x40, 0x80][..]),
+                    rate: 1000,
+                    vol_l: 0x40,
+                    vol_r: 0x80,
+                },
+                SoundEvent::Volume { channel: 2, vol_l: 0x10, vol_r: 0 },
+                SoundEvent::Stop { channel: 2 },
+            ]
+        );
+        assert!(m.take_sound_events().is_empty());
+        assert_eq!(m.unmapped_writes(), 0);
     }
 
     #[test]
@@ -521,4 +683,19 @@ mod tests {
         assert!(m.framebuffer().iter().all(|&p| p == 0));
     }
 
+    #[test]
+    fn try_with_map_returns_error_on_invalid_map() {
+        let bad = DeviceMap {
+            screen: Some(0x1000_0000),
+            ..DeviceMap::reference()
+        };
+        let err = DoomMachine::try_with_map(&[], bad).err().unwrap();
+        assert!(err.contains("cartridge") && err.contains("screen"), "{err}");
+        let unaligned = DeviceMap {
+            timer: Some(0x3000_0002),
+            ..DeviceMap::reference()
+        };
+        assert!(DoomMachine::try_with_map(&[], unaligned).is_err());
+        assert!(DoomMachine::try_with_map(&[1, 2, 3, 4], DeviceMap::reference()).is_ok());
+    }
 }

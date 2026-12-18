@@ -162,6 +162,7 @@ pub fn infer_contraption_kind(controller: &GameController) -> ContraptionKind {
         "6.06" => ContraptionKind::LedStrip,
         "6.07" => ContraptionKind::SerialTerminal,
         "6.08" => ContraptionKind::OledPanel,
+        "7.09" => ContraptionKind::SerialTerminal,
         _ => match controller.active_level().map(|l| l.tier) {
             Some(TierId::Tier3HdlBridge) => ContraptionKind::SevenSegBench,
             Some(TierId::Tier4CpuArch) => ContraptionKind::FlightComputer,
@@ -172,6 +173,7 @@ pub fn infer_contraption_kind(controller: &GameController) -> ContraptionKind {
                 ProtocolKind::Uart => ContraptionKind::SerialTerminal,
                 _ => ContraptionKind::Generic,
             },
+            Some(TierId::Tier7Machine32) => ContraptionKind::FlightComputer,
             _ => ContraptionKind::Generic,
         },
     }

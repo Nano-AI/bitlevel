@@ -1,5 +1,5 @@
-//! RV32IM reference model. A checker only: compared in lockstep against the player's CPU and
-//! used to run programs natively for measurement. It never executes code on the player's behalf.
+//! RV32IM reference model. Compared in lockstep against the player's CPU (the test kit), and
+//! run in its place only in the app's opt-in Turbo mode, after that CPU passed the kit.
 //!
 //! Memory access goes through `read32`/`write32` on the aligned word with a byte mask, exactly
 //! as a player CPU must. Misaligned halfword/word accesses are not supported: the low address
@@ -26,6 +26,7 @@ pub(crate) enum Bug {
 pub enum Rv32Stop {
     Halted(u32),
     IllegalInstruction { pc: u32, word: u32 },
+    MisalignedPc { pc: u32, target: u32 },
     Ecall { pc: u32 },
 }
 
@@ -50,7 +51,10 @@ impl Rv32 {
 
     pub fn step<B: MemoryBus>(&mut self, bus: &mut B) -> Result<(), Rv32Stop> {
         let pc = self.pc;
-        let w = bus.read32(pc & !3);
+        if pc & 3 != 0 {
+            return Err(Rv32Stop::MisalignedPc { pc, target: pc });
+        }
+        let w = bus.read32(pc);
         let op = w & 0x7f;
         let rd = ((w >> 7) & 31) as usize;
         let f3 = (w >> 12) & 7;
@@ -70,12 +74,20 @@ impl Rv32 {
                     | (w & 0xff000)
                     | ((w >> 9) & 0x800)
                     | ((w >> 20) & 0x7fe);
+                let target = pc.wrapping_add(off);
+                if target & 3 != 0 {
+                    return Err(Rv32Stop::MisalignedPc { pc, target });
+                }
                 res = Some(next);
-                next = pc.wrapping_add(off);
+                next = target;
             }
             0x67 if f3 == 0 => {
+                let target = a.wrapping_add(imm_i) & !1;
+                if target & 3 != 0 {
+                    return Err(Rv32Stop::MisalignedPc { pc, target });
+                }
                 res = Some(next);
-                next = a.wrapping_add(imm_i) & !1;
+                next = target;
             }
             0x63 => {
                 let off = (((w as i32) >> 31) as u32) << 12
@@ -92,7 +104,11 @@ impl Rv32 {
                     _ => return Err(illegal),
                 };
                 if take {
-                    next = pc.wrapping_add(off);
+                    let target = pc.wrapping_add(off);
+                    if target & 3 != 0 {
+                        return Err(Rv32Stop::MisalignedPc { pc, target });
+                    }
+                    next = target;
                 }
             }
             0x03 => {
@@ -174,14 +190,14 @@ impl Rv32 {
                     _ => return Err(illegal),
                 });
             }
-            0x0f => {}
+            0x0f if f3 == 0 => {}
             0x73 if w == 0x73 || w == 0x0010_0073 => return Err(Rv32Stop::Ecall { pc }),
             _ => return Err(illegal),
         }
-        if let Some(v) = res {
-            if rd != 0 {
-                self.x[rd] = v;
-            }
+        if let Some(v) = res
+            && rd != 0
+        {
+            self.x[rd] = v;
         }
         self.pc = next;
         self.retired += 1;
@@ -223,7 +239,7 @@ pub fn disassemble(w: u32) -> String {
         0x37 => format!("lui {rd}, 0x{:x}", w >> 12),
         0x17 => format!("auipc {rd}, 0x{:x}", w >> 12),
         0x6f => format!("jal {rd}, {imm_j}"),
-        0x67 => format!("jalr {rd}, {imm_i}({rs1})"),
+        0x67 if f3 == 0 => format!("jalr {rd}, {imm_i}({rs1})"),
         0x63 => match ["beq", "bne", "", "", "blt", "bge", "bltu", "bgeu"][f3 as usize] {
             "" => bad(),
             n => format!("{n} {rs1}, {rs2}, {imm_b}"),
@@ -237,12 +253,14 @@ pub fn disassemble(w: u32) -> String {
             None => bad(),
         },
         0x13 => match f3 {
-            1 => format!("slli {rd}, {rs1}, {}", imm_i & 31),
-            5 => format!("{} {rd}, {rs1}, {}", if f7 == 0x20 { "srai" } else { "srli" }, imm_i & 31),
-            _ => format!(
+            1 if f7 == 0 => format!("slli {rd}, {rs1}, {}", imm_i & 31),
+            5 if f7 == 0 => format!("srli {rd}, {rs1}, {}", imm_i & 31),
+            5 if f7 == 0x20 => format!("srai {rd}, {rs1}, {}", imm_i & 31),
+            0 | 2 | 3 | 4 | 6 | 7 => format!(
                 "{} {rd}, {rs1}, {imm_i}",
                 ["addi", "", "slti", "sltiu", "xori", "", "ori", "andi"][f3 as usize]
             ),
+            _ => bad(),
         },
         0x33 => {
             let n = match (f7, f3) {
@@ -268,7 +286,7 @@ pub fn disassemble(w: u32) -> String {
             };
             format!("{n} {rd}, {rs1}, {rs2}")
         }
-        0x0f => "fence".into(),
+        0x0f if f3 == 0 => "fence".into(),
         0x73 if w == 0x73 => "ecall".into(),
         0x73 if w == 0x0010_0073 => "ebreak".into(),
         _ => bad(),
@@ -321,7 +339,6 @@ mod tests {
         assert_eq!(c.x[1], -5i32 as u32);
         assert_eq!(c.x[0], 0);
         assert_eq!(c.x[2], -2i32 as u32);
-        assert_eq!(c.x[2 + 0], c.x[2]);
     }
 
     #[test]
@@ -424,5 +441,50 @@ mod tests {
         assert_eq!(disassemble(0x00a28293), "addi x5, x5, 10");
         assert_eq!(disassemble(r(0, 7, 6, 3, 5)), "sltu x5, x6, x7");
         assert_eq!(disassemble(s(8, 2, 1, 2)), "sw x2, 8(x1)");
+    }
+
+    #[test]
+    fn disassemble_rejects_illegal_encodings() {
+        // jalr with f3 != 0
+        assert!(disassemble(i(0x67, 0, 1, 1, 2)).starts_with(".word "));
+        // slli with non-zero f7
+        assert!(disassemble((1 << 25) | (1 << 15) | (1 << 12) | (2 << 7) | 0x13).starts_with(".word "));
+        // srli/srai with invalid f7
+        assert!(disassemble((1 << 25) | (1 << 15) | (5 << 12) | (2 << 7) | 0x13).starts_with(".word "));
+        // fence with f3 != 0
+        assert!(disassemble((2 << 12) | 0x0f).starts_with(".word "));
+    }
+
+    #[test]
+    fn misaligned_pc_and_branch_targets_trap() {
+        // Direct misaligned PC does not silently align down.
+        let mut m = DoomMachine::new(&[]);
+        let mut c = Rv32::new();
+        c.pc = 2;
+        assert_eq!(c.step(&mut m), Err(Rv32Stop::MisalignedPc { pc: 2, target: 2 }));
+
+        // Misaligned jal target traps without writing link register.
+        let (c, _, stop) = run(&[jal(1, 2)]);
+        assert_eq!(stop, Some(Rv32Stop::MisalignedPc { pc: 0, target: 2 }));
+        assert_eq!(c.x[1], 0);
+        assert_eq!(c.pc, 0);
+
+        // jalr clears bit 0 (target 8 is aligned -> ok), but bit 1 set (target 6) traps.
+        let (c, _, stop) = run(&[addi(2, 0, 9), i(0x67, 0, 2, 0, 1), addi(3, 0, 7)]);
+        assert_eq!(stop, None);
+        assert_eq!(c.x[1], 8);
+        assert_eq!(c.x[3], 7);
+
+        let (c, _, stop) = run(&[addi(2, 0, 6), i(0x67, 0, 2, 0, 1)]);
+        assert_eq!(stop, Some(Rv32Stop::MisalignedPc { pc: 4, target: 6 }));
+        assert_eq!(c.x[1], 0);
+
+        // Untaken branch with misaligned target does not trap; taken branch does.
+        let (c, _, stop) = run(&[addi(1, 0, 1), b(2, 0, 1, 0), addi(3, 0, 9)]);
+        assert_eq!(stop, None);
+        assert_eq!(c.x[3], 9);
+
+        let (_, _, stop) = run(&[b(2, 0, 0, 0)]);
+        assert_eq!(stop, Some(Rv32Stop::MisalignedPc { pc: 0, target: 2 }));
     }
 }

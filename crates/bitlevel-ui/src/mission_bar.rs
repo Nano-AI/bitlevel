@@ -3,8 +3,8 @@
 //! the brief button, and the amber primary `Test` button.
 
 use crate::app::{
-    BitLevelApp, CodeSplitMode, CopyShareCode, OpenProject, PasteShareCode, PopoutPanel,
-    SaveProject,
+    BitLevelApp, CodeSplitMode, CopyShareCode, FullscreenTarget, OpenProject, PasteShareCode,
+    PopoutPanel, SaveProject,
 };
 use crate::controller::{AppScreen, BenchMode};
 use crate::payoff;
@@ -67,6 +67,41 @@ pub(crate) fn soften_caps(raw: &str) -> String {
         .join(" ")
 }
 
+/// `(title, goal, technical_spec)` for a sandbox bench.
+pub(crate) fn sandbox_header_copy(
+    project_title: Option<&str>,
+    preset: Option<&bitlevel_curriculum::SandboxPreset>,
+    mission_goal: Option<&str>,
+    is_doom: bool,
+) -> (String, String, Option<String>) {
+    let title = project_title
+        .map(ToOwned::to_owned)
+        .or_else(|| preset.map(|p| p.title.clone()))
+        .unwrap_or_else(|| "Sandbox".into());
+    let goal = mission_goal
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            preset
+                .filter(|_| is_doom)
+                .map(|p| p.description.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| {
+            if is_doom {
+                "Design a 32-bit RV32IM CPU, check it against the RISC-V test kit, then plug it into the Doom machine and play.".into()
+            } else {
+                "Free bench: build anything.".into()
+            }
+        });
+    let spec = preset
+        .filter(|_| is_doom)
+        .map(|p| p.subtitle.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (soften_caps(&title), goal, spec)
+}
+
 /// `(level id, title, goal sentence, technical spec)` for the active mission or sandbox preset.
 /// The goal sentence is the plain-language objective when one exists; the spec is then the
 /// precise technical goal, shown on hover.
@@ -95,18 +130,17 @@ pub(crate) fn mission_header_copy(
             }
         }
         _ => {
-            let title = app.controller.project_title.clone().unwrap_or_else(|| {
-                app.controller
+            let preset = app
+                .controller
                 .active_sandbox_idx
-                .and_then(|i| app.controller.sandbox_presets.get(i))
-                .map(|p| p.title.clone())
-                .unwrap_or_else(|| "Sandbox".into())
-            });
-            let goal = mission
-                .map(|m| m.goal.clone())
-                .filter(|g| !g.trim().is_empty())
-                .unwrap_or_else(|| "Free bench: build anything.".into());
-            (None, soften_caps(&title), goal, None)
+                .and_then(|i| app.controller.sandbox_presets.get(i));
+            let (title, goal, spec) = sandbox_header_copy(
+                app.controller.project_title.as_deref(),
+                preset,
+                mission.map(|m| m.goal.as_str()),
+                app.controller.is_doom_sandbox(),
+            );
+            (None, title, goal, spec)
         }
     }
 }
@@ -628,6 +662,29 @@ pub fn render(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(icon_ink(brief_open)))
                 .child("?"),
+        )
+        .when(app.controller.screen != AppScreen::TechTree, |row| {
+            let board_fs = app.is_fullscreen_target(&FullscreenTarget::Board);
+            row.child(
+                icon_button("hud-board-fullscreen", board_fs, true)
+                    .tooltip(|w, cx| tooltip("Fullscreen board", Some("⌘⇧F"), w, cx))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.toggle_fullscreen_target(FullscreenTarget::Board, cx);
+                    }))
+                    .text_size(px(14.0))
+                    .text_color(rgb(icon_ink(board_fs)))
+                    .child("⤢"),
+            )
+        })
+        .child(
+            icon_button("hud-window-fullscreen", false, true)
+                .tooltip(|w, cx| tooltip("Fullscreen window", Some("⌘⌃F"), w, cx))
+                .on_click(|_, window, _| {
+                    window.toggle_fullscreen();
+                })
+                .text_size(px(14.0))
+                .text_color(rgb(theme::INK_2))
+                .child("⛶"),
         );
 
     let test_btn = div()
@@ -713,5 +770,19 @@ mod tests {
         assert_eq!(soften_caps("CARGO HATCH"), "Cargo Hatch");
         assert_eq!(soften_caps("Bit Abacus"), "Bit Abacus");
         assert_eq!(soften_caps("NAND"), "Nand");
+    }
+
+    #[::core::prelude::v1::test]
+    fn doom_sandbox_does_not_show_free_bench_copy() {
+        let doom = bitlevel_curriculum::fast_track::doom_preset();
+        let (title, goal, spec) = sandbox_header_copy(None, Some(&doom), None, true);
+        assert_eq!(title, "Run Doom");
+        assert!(!goal.contains("Free bench"), "unexpected copy: {goal}");
+        assert!(goal.contains("RV32IM") && goal.contains("Doom"), "{goal}");
+        assert_eq!(spec.as_deref(), Some("Your RISC-V CPU vs. the 1993 classic"));
+
+        let (_title, free_goal, free_spec) = sandbox_header_copy(None, None, None, false);
+        assert_eq!(free_goal, "Free bench: build anything.");
+        assert_eq!(free_spec, None);
     }
 }

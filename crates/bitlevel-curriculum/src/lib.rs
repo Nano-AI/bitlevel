@@ -1,4 +1,4 @@
-//! Declarative 6-tier campaign catalog, Fast-Track placement trials, 4-tier progressive hints,
+//! Declarative 7-tier campaign catalog, Fast-Track placement trials, 4-tier progressive hints,
 //! verified Reference Library ICs, Sandbox presets, and atomic player progress persistence.
 
 pub mod catalog;
@@ -15,6 +15,7 @@ pub mod tier3;
 pub mod tier4;
 pub mod tier5;
 pub mod tier6;
+pub mod tier7;
 pub mod translate;
 
 pub use catalog::{
@@ -32,7 +33,7 @@ pub use missions::{
 };
 pub use model::{
     CpuProgramExpectation, CurriculumError, LevelSpec, MedalThresholds, ProtocolTestSpec,
-    StarterTemplates, TechTreePos, VerificationSpec,
+    Rv32CheckKind, StarterTemplates, TechTreePos, VerificationSpec,
 };
 pub use progress::{
     available_components_for_level, compute_campaign_summary, is_level_unlocked,
@@ -54,28 +55,30 @@ mod tests {
     };
 
     #[test]
-    fn campaign_has_exact_88_levels_across_all_6_tiers() {
+    fn campaign_has_exact_99_levels_across_all_7_tiers() {
         let levels = default_campaign_levels();
         let counts = catalog_counts(&levels);
 
-        assert_eq!(counts.core_spine, 64, "expected 64 core spine levels");
+        assert_eq!(counts.core_spine, 74, "expected 74 core spine levels");
         assert_eq!(
             counts.side_quests + counts.stretch_bosses,
             18,
             "expected 18 side-quests + stretch bosses"
         );
         assert_eq!(
-            counts.placement_trials, 6,
-            "expected 6 fast-track placement trials"
+            counts.placement_trials, 7,
+            "expected 7 fast-track placement trials"
         );
-        assert_eq!(counts.total, 88, "expected 88 total playable levels");
+        assert_eq!(counts.total, 99, "expected 99 total playable levels");
 
         for tier in TierId::ALL {
             let tier_lvls = levels_in_tier(tier);
+            let min_lvls = if tier == TierId::Tier7Machine32 { 11 } else { 13 };
             assert!(
-                tier_lvls.len() >= 13,
-                "tier {:?} should have >= 13 levels, got {}",
+                tier_lvls.len() >= min_lvls,
+                "tier {:?} should have >= {} levels, got {}",
                 tier,
+                min_lvls,
                 tier_lvls.len()
             );
             let trials = tier_lvls
@@ -230,9 +233,9 @@ mod tests {
         assert_eq!(bundle, reloaded);
 
         let summary = compute_campaign_summary(&reloaded, &default_campaign_levels());
-        assert_eq!(summary.total_levels, 88);
+        assert_eq!(summary.total_levels, 99);
         assert_eq!(summary.cleared_levels, 2);
-        assert_eq!(summary.tiers.len(), 6);
+        assert_eq!(summary.tiers.len(), 7);
 
         let presets = sandbox_presets();
         assert_eq!(presets.len(), 3);
@@ -306,6 +309,154 @@ mod tests {
                 !lower.contains(term),
                 "privacy audit failed: forbidden term `{term}` found in curriculum corpus"
             );
+        }
+    }
+
+    #[test]
+    fn tier7_reference_solutions_synthesize_and_pass_every_mission() {
+        use bitlevel_core::{HintTier, Severity};
+        use bitlevel_hdl::{synthesize_verilog_with_options, SynthOptions};
+        use bitlevel_sim::rv32_kit::{doom_cartridge, test_kit};
+        use bitlevel_sim::{
+            check_cpu, verify_sequential, verify_truth_table, ComponentLibrary, DoomMachine,
+            MedalThresholds as SimThresholds, Rv32, Rv32Stop, TurboSim,
+        };
+
+        // Check T6-SKIP unlocks 7.01 and T7-SKIP, and T7-SKIP unlocks all Tier 7 levels.
+        let mut bundle = SaveBundle::default();
+        let t6_rep = VerificationReport::empty_pass(LevelId::new("T6-SKIP"));
+        let from_t6 = record_level_completion(&mut bundle, &t6_rep, false).expect("T6-SKIP passes");
+        assert!(from_t6.contains(&LevelId::new("7.01")));
+        assert!(from_t6.contains(&LevelId::new("T7-SKIP")));
+
+        let t7_rep = VerificationReport::empty_pass(LevelId::new("T7-SKIP"));
+        record_level_completion(&mut bundle, &t7_rep, false).expect("T7-SKIP passes");
+        for lvl in levels_in_tier(TierId::Tier7Machine32) {
+            assert!(
+                is_level_unlocked(&bundle.progress, &lvl.id),
+                "T7-SKIP must unlock {}",
+                lvl.id
+            );
+        }
+
+        // Verify inline RV32 binaries directly on the RV32 reference model.
+        for (name, prog, exp_console) in [
+            ("first_light", tier7::first_light_program(), "OK\n"),
+            ("hello_from_c", tier7::hello_from_c_program(), "Hello from C!\n"),
+        ] {
+            let mut m = DoomMachine::new(&prog);
+            let stop = Rv32::new().run(&mut m, 10_000);
+            assert_eq!(stop, Some(Rv32Stop::Halted(0)), "{name}: {}", m.console());
+            assert_eq!(m.console(), exp_console, "{name} console");
+        }
+
+        // Synthesize and verify every single Tier 7 level's WorkedWalkthrough RTL.
+        let lib = ComponentLibrary::default();
+        let tier7_levels = levels_in_tier(TierId::Tier7Machine32);
+        assert_eq!(tier7_levels.len(), 11);
+
+        for lvl in tier7_levels {
+            let rtl = lvl
+                .hints
+                .iter()
+                .find(|h| h.tier == HintTier::WorkedWalkthrough)
+                .and_then(|h| h.skeleton_code.as_deref())
+                .unwrap_or_else(|| panic!("{} missing WorkedWalkthrough RTL", lvl.id));
+            let mod_name = lvl.id.0.replace('.', "_");
+            let synth = synthesize_verilog_with_options(
+                &mod_name,
+                rtl,
+                SynthOptions {
+                    lower_arithmetic_to_gates: false,
+                    run_linter: true,
+                },
+            );
+            let allow_unused_dmem_rdata = matches!(lvl.id.0.as_str(), "7.04" | "7.05");
+            let bad_diags: Vec<_> = synth
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.severity == Severity::Error
+                        || !(allow_unused_dmem_rdata
+                            && d.code == "HDL-W006"
+                            && d.message.contains("dmem_rdata"))
+                })
+                .collect();
+            assert!(
+                bad_diags.is_empty(),
+                "{} unexpected diagnostics: {:#?}",
+                lvl.id,
+                bad_diags
+            );
+            let nl = synth
+                .netlist
+                .unwrap_or_else(|| panic!("{} failed to synthesize", lvl.id));
+
+            match &lvl.verification_spec {
+                VerificationSpec::VerilogRtl { vectors, .. } => {
+                    let is_seq = vectors.iter().any(|v| v.cycle > 0);
+                    let rep = if is_seq {
+                        verify_sequential(lvl.id.clone(), &nl, &lib, vectors, SimThresholds::default())
+                    } else {
+                        verify_truth_table(lvl.id.clone(), &nl, &lib, vectors, SimThresholds::default())
+                    };
+                    assert!(rep.passed, "{} failed verification: {:#?}", lvl.id, rep.results);
+                }
+                VerificationSpec::Rv32Core { checks } => {
+                    for check in checks {
+                        match check {
+                            Rv32CheckKind::InlineProgram {
+                                name,
+                                program,
+                                expected_console,
+                                max_cycles,
+                            } => {
+                                let res = check_cpu(&nl, program, *max_cycles)
+                                    .unwrap_or_else(|d| panic!("{} {name}: {d:#?}", lvl.id));
+                                assert!(res.passed, "{} {name}: {:?}", lvl.id, res.failure_message);
+                                if let Some(exp) = expected_console {
+                                    assert_eq!(res.console, *exp, "{} {name} console", lvl.id);
+                                }
+                            }
+                            Rv32CheckKind::KitGroups { groups, max_cycles } => {
+                                let kit = test_kit();
+                                for grp in groups {
+                                    let (_, bin) = kit
+                                        .iter()
+                                        .find(|(n, _)| *n == grp.as_str())
+                                        .unwrap_or_else(|| panic!("unknown kit group {grp}"));
+                                    let res = check_cpu(&nl, bin, *max_cycles)
+                                        .unwrap_or_else(|d| panic!("{} {grp}: {d:#?}", lvl.id));
+                                    assert!(
+                                        res.passed,
+                                        "{} kit {grp}: {:?} (console: {:?})",
+                                        lvl.id,
+                                        res.failure_message,
+                                        res.console
+                                    );
+                                }
+                            }
+                            Rv32CheckKind::DoomBoot { max_cycles } => {
+                                let mut sim = TurboSim::compile_cpu(&nl)
+                                    .unwrap_or_else(|d| panic!("{} doom compile: {d:#?}", lvl.id));
+                                sim.reset_cpu();
+                                let mut m = DoomMachine::new(doom_cartridge());
+                                sim.run_cpu(&mut m, *max_cycles);
+                                let console = m.console();
+                                assert!(
+                                    m.frames() >= 1
+                                        || (console.contains("Z_Init")
+                                            && console.contains("IWAD file 'doom1.wad' not found!")),
+                                    "{} Doom boot did not complete startup: {console}",
+                                    lvl.id
+                                );
+                                assert_eq!(m.unmapped_writes(), 0, "{} unmapped Doom writes", lvl.id);
+                            }
+                        }
+                    }
+                }
+                other => panic!("{} unexpected VerificationSpec: {other:?}", lvl.id),
+            }
         }
     }
 }

@@ -145,7 +145,16 @@ impl ProjectFile {
         if header.version > VERSION {
             return Err(ProjectError::NewerVersion);
         }
-        let raw: Self = serde_json::from_str(json).map_err(|_| ProjectError::Damaged)?;
+        let raw: Self = match serde_json::from_str(json) {
+            Ok(p) => p,
+            Err(_) if json.contains("\"Control\"") => {
+                let mut val: serde_json::Value =
+                    serde_json::from_str(json).map_err(|_| ProjectError::Damaged)?;
+                upgrade_legacy_control_nodes(&mut val);
+                serde_json::from_value(val).map_err(|_| ProjectError::Damaged)?
+            }
+            Err(_) => return Err(ProjectError::Damaged),
+        };
         raw.sanitized()
     }
 
@@ -276,6 +285,37 @@ fn key_name_ok(key: &str) -> bool {
 
 fn clamp_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+/// Upgrade Task-12 unit `"Device": "Control"` nodes to `{"Device": {"Control": {}}}` so
+/// `bitlevel-core`'s `#[serde(default = "default_halt")]` applies cleanly.
+fn upgrade_legacy_control_nodes(root: &mut serde_json::Value) {
+    fn upgrade_graph(graph: &mut serde_json::Value) {
+        let Some(nodes) = graph.get_mut("nodes").and_then(serde_json::Value::as_array_mut) else {
+            return;
+        };
+        for node in nodes {
+            if let Some(dev) = node.pointer_mut("/kind/Device")
+                && dev.as_str() == Some("Control")
+            {
+                *dev = serde_json::json!({ "Control": {} });
+            }
+        }
+    }
+
+    if let Some(board) = root.get_mut("board") {
+        upgrade_graph(board);
+    }
+    if let Some(layer) = root.get_mut("layer") {
+        upgrade_graph(layer);
+    }
+    if let Some(ics) = root.get_mut("custom_ics").and_then(serde_json::Value::as_array_mut) {
+        for ic in ics {
+            if let Some(sch) = ic.get_mut("schematic") {
+                upgrade_graph(sch);
+            }
+        }
+    }
 }
 
 fn width_ok(width: usize) -> Result<(), ProjectError> {
@@ -721,5 +761,53 @@ mod tests {
         assert_eq!(project.suggested_file_name(), "half-adder.bitlevel");
         project.title = "  !!  ".into();
         assert_eq!(project.suggested_file_name(), "board.bitlevel");
+    }
+
+    #[::core::prelude::v1::test]
+    fn loads_old_format_json_without_input_port_key_or_control_halt() {
+        let mut value: serde_json::Value = serde_json::from_str(&sample_project().to_json()).unwrap();
+        // Strip `key` from InputPort (pre-Task 12a format).
+        let input_obj = value["board"]["nodes"][0]["kind"]["InputPort"]
+            .as_object_mut()
+            .unwrap();
+        input_obj.remove("key");
+
+        // Add a legacy Task-12 unit Control node and a Screen missing `flip`.
+        let nodes = value["board"]["nodes"].as_array_mut().unwrap();
+        nodes.push(serde_json::json!({
+            "id": 90,
+            "label": "CTRL1",
+            "kind": { "Device": "Control" },
+            "position": { "x": 100.0, "y": 100.0 },
+            "size": { "x": 352.0, "y": 320.0 },
+            "rotation_quarter_turns": 0,
+            "pins": []
+        }));
+        nodes.push(serde_json::json!({
+            "id": 91,
+            "label": "SCR1",
+            "kind": { "Device": { "Screen": { "base": 0x2000_0000u32 } } },
+            "position": { "x": 500.0, "y": 100.0 },
+            "size": { "x": 352.0, "y": 256.0 },
+            "rotation_quarter_turns": 0,
+            "pins": []
+        }));
+
+        let loaded = ProjectFile::from_json(&value.to_string()).expect("legacy project loads");
+        assert!(matches!(
+            &loaded.board.nodes[0].kind,
+            SchematicNodeKind::InputPort { key: None, .. }
+        ));
+        assert!(loaded.board.nodes.iter().any(|n| matches!(
+            n.kind,
+            SchematicNodeKind::Device(bitlevel_core::DeviceKind::Control { halt: 0x3000_0014 })
+        )));
+        assert!(loaded.board.nodes.iter().any(|n| matches!(
+            n.kind,
+            SchematicNodeKind::Device(bitlevel_core::DeviceKind::Screen {
+                base: 0x2000_0000,
+                flip: 0x3000_000C
+            })
+        )));
     }
 }

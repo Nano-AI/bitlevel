@@ -30,6 +30,7 @@ uint64_t __udivdi3(uint64_t n, uint64_t d) {
 }
 
 int64_t __divdi3(int64_t n, int64_t d) {
+    if (d == 0) return -1;
     uint64_t r, q = udivmod(n < 0 ? -(uint64_t)n : (uint64_t)n, d < 0 ? -(uint64_t)d : (uint64_t)d, &r);
-    return (n < 0) != (d < 0) ? -(int64_t)q : (int64_t)q;
+    return (n < 0) != (d < 0) ? (int64_t)(-(uint64_t)q) : (int64_t)q;
 }

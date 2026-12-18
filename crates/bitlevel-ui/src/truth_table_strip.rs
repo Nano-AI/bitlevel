@@ -6,7 +6,7 @@
 //! driven value that disagrees with `Expected` turns red (DESIGN.md rule 6).
 //! Sequential missions without a truth table show a per-cycle strip from the waveform instead.
 
-use crate::app::BitLevelApp;
+use crate::app::{BitLevelApp, FullscreenTarget};
 use crate::controller::TruthTableRowEval;
 use crate::mission_bar::{self, soften_caps};
 use crate::theme;
@@ -273,6 +273,12 @@ fn render_cycle_strip(app: &mut BitLevelApp, cx: &mut Context<BitLevelApp>) -> O
                 .child(collapse_toggle(true, cx))
                 .child(row_label("Cycles", theme::INK_2))
                 .child(step_btn)
+                .child(strip_expand_btn(
+                    "cycle-strip-fullscreen",
+                    "Fullscreen waveform",
+                    FullscreenTarget::Waveform,
+                    cx,
+                ))
                 .into_any_element(),
         );
     }
@@ -350,6 +356,12 @@ fn render_cycle_strip(app: &mut BitLevelApp, cx: &mut Context<BitLevelApp>) -> O
                     .child(cols),
             )
             .child(div().pt(px(3.0)).child(step_btn))
+            .child(div().pt(px(3.0)).child(strip_expand_btn(
+                "cycle-strip-fullscreen",
+                "Fullscreen waveform",
+                FullscreenTarget::Waveform,
+                cx,
+            )))
             .into_any_element(),
     )
 }
@@ -357,6 +369,32 @@ fn render_cycle_strip(app: &mut BitLevelApp, cx: &mut Context<BitLevelApp>) -> O
 // ---------------------------------------------------------------------------
 // Public entry point
 // ---------------------------------------------------------------------------
+
+/// Ghost expand button on the bottom strip (`Waveform` for sequential cycles, `Board` for truth table).
+fn strip_expand_btn(
+    id: &'static str,
+    tip: &'static str,
+    target: FullscreenTarget,
+    cx: &mut Context<BitLevelApp>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(22.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded(px(4.0))
+        .cursor(CursorStyle::PointingHand)
+        .text_size(px(theme::T13))
+        .text_color(rgb(theme::INK_3))
+        .hover(|s| s.bg(rgb(theme::STEEL_600)).text_color(rgb(theme::INK)))
+        .tooltip(move |w, cx| mission_bar::tooltip(tip, None, w, cx))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            app.toggle_fullscreen_target(target.clone(), cx);
+        }))
+        .child("⤢")
+}
 
 /// Render the bottom truth-table strip (or the cycle strip for sequential missions).
 pub fn render(
@@ -382,6 +420,12 @@ pub fn render(
                 .child(collapse_toggle(true, cx))
                 .child(row_label("Truth table", theme::INK_2))
                 .child(pass_count(passed, total))
+                .child(strip_expand_btn(
+                    "tt-strip-fullscreen",
+                    "Fullscreen board",
+                    FullscreenTarget::Board,
+                    cx,
+                ))
                 .into_any_element(),
         );
     }
@@ -464,6 +508,12 @@ pub fn render(
                     .child(cols),
             )
             .child(div().pt(px(4.0)).child(pass_count(passed, total)))
+            .child(div().pt(px(3.0)).child(strip_expand_btn(
+                "tt-strip-fullscreen",
+                "Fullscreen board",
+                FullscreenTarget::Board,
+                cx,
+            )))
             .into_any_element(),
     )
 }

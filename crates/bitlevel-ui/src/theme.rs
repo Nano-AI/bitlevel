@@ -235,6 +235,7 @@ pub fn tier_color(tier: TierId) -> Rgba {
         TierId::Tier4CpuArch => rgb(0xD4A955), // Anodized Brass
         TierId::Tier5AssemblyC => rgb(0xE07A5F), // Copper Oxide
         TierId::Tier6ProtocolAsic => rgb(0x52D1B8), // Silicon Mint
+        TierId::Tier7Machine32 => rgb(0xFF7B54), // Doom Vermilion
     }
 }
 

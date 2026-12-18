@@ -14,7 +14,7 @@
 //!   Shift-click adds/removes, drag on empty board box-selects, Delete removes, Esc clears;
 //!   double-click runs the node's main action (`board_overlays`).
 
-use crate::app::BitLevelApp;
+use crate::app::{BitLevelApp, FullscreenTarget};
 use crate::board_device::{self, DeviceSnapshot};
 use crate::controller::{BenchMode, default_geometry_for_kind};
 use crate::gate_shapes::{self, HardwareNodeStyle, VectorPinStub};
@@ -31,7 +31,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 // Canvas Geometry & Interaction Constants
 // ---------------------------------------------------------------------------
 
-const MIN_ZOOM: f32 = 0.35;
+const MIN_ZOOM: f32 = 0.15;
 const MAX_ZOOM: f32 = 2.75;
 const PIN_HIT_RADIUS_PX: f32 = 15.0;
 const WIRE_HIT_THRESHOLD_PX: f32 = 8.0;
@@ -120,7 +120,7 @@ pub(crate) struct SchematicUiState {
     pub(crate) dock_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) canvas_focus: FocusHandle,
     hovered_pin: Option<PinId>,
-    hovered_node: Option<NodeId>,
+    pub(crate) hovered_node: Option<NodeId>,
     hovered_wire: Option<WireId>,
     selected_wire: Option<WireId>,
     space_held: bool,
@@ -149,6 +149,63 @@ pub(crate) struct SchematicUiState {
     ghost: Option<(String, Option<SchematicGraph>)>,
     /// The player hid the ghost blueprint from the toolbar (reset on level change).
     ghost_hidden: bool,
+    /// Last-seen `(board_revision, input_generation)` checked for edge-sweep wire transitions.
+    last_edge_board_rev: u64,
+    last_edge_sim_rev: u64,
+    /// Cached static board geometry (wire routes, AABBs, depths, contention, pill anchors) keyed by
+    /// `(board_revision, context_key)` so pan/zoom/hover/ticks never re-run routing or O(W²) layout.
+    cached_geometry: Option<Rc<CachedBoardGeometry>>,
+    /// Cached world-space paint snapshot reused across idle, hover, pan, zoom, and Fast-run frames.
+    cached_snapshot: Option<(SnapshotCacheKey, Rc<CanvasPaintSnapshot>)>,
+}
+
+struct CachedWireRoute {
+    wire_id: WireId,
+    from_pin: PinId,
+    to_pin: PinId,
+    width: usize,
+    points_world: Vec<Vec2>,
+    aabb: (f32, f32, f32, f32),
+}
+
+struct CachedPillAnchor {
+    wire_idx: usize,
+    center_world: Vec2,
+    aabb: (f32, f32, f32, f32),
+}
+
+struct CachedBoardGeometry {
+    board_revision: u64,
+    context_key: String,
+    valid_ids: BTreeSet<NodeId>,
+    valid_wires: BTreeSet<WireId>,
+    contended: BTreeSet<PinId>,
+    driven: BTreeSet<PinId>,
+    wire_depths: BTreeMap<WireId, u32>,
+    wire_routes: Vec<CachedWireRoute>,
+    pill_anchors: Vec<CachedPillAnchor>,
+    keyboard_node_ids: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotCacheKey {
+    board_revision: u64,
+    fast_frozen: bool,
+    sim_token: u64,
+    machine_outputs_len: usize,
+    selected: Vec<NodeId>,
+    hovered_pin: Option<PinId>,
+    pub(crate) hovered_node: Option<NodeId>,
+    hovered_wire: Option<WireId>,
+    selected_wire: Option<WireId>,
+    wiring_from: Option<PinId>,
+    active_verilog_line: Option<u32>,
+    keyboard_texts: Vec<(NodeId, String)>,
+    dock_dragging: bool,
+    vhw_halted: bool,
+    ghost_active: bool,
+    ghost_hidden: bool,
+    has_device: bool,
 }
 
 impl SchematicUiState {
@@ -184,6 +241,10 @@ impl SchematicUiState {
             autofit_pending: false,
             ghost: None,
             ghost_hidden: false,
+            last_edge_board_rev: u64::MAX,
+            last_edge_sim_rev: u64::MAX,
+            cached_geometry: None,
+            cached_snapshot: None,
         }
     }
 }
@@ -441,20 +502,212 @@ pub(crate) fn manhattan_wire_points(p0: Vec2, p1: Vec2) -> Vec<Vec2> {
     }
 }
 
-/// World-space polyline for a wire: uses explicit `wire.waypoints` (e.g. from `SynthLayout` track
-/// routing) when present, otherwise computes a clean Manhattan route.
-fn wire_world_points(graph: &SchematicGraph, wire: &Wire) -> Option<Vec<Vec2>> {
-    let p0 = graph.pin_world_pos(wire.from)?;
-    let p1 = graph.pin_world_pos(wire.to)?;
-    if wire.waypoints.is_empty() {
-        Some(manhattan_wire_points(p0, p1))
-    } else {
+fn pin_world_pos_from_map(node_map: &HashMap<NodeId, &SchematicNode>, pin: PinId) -> Option<Vec2> {
+    let node = node_map.get(&pin.node)?;
+    let layout = node.pins.get(pin.index as usize)?;
+    Some(Vec2::new(
+        node.position.x + layout.offset.x,
+        node.position.y + layout.offset.y,
+    ))
+}
+
+fn wire_world_points_with_map(
+    graph: &SchematicGraph,
+    node_map: &HashMap<NodeId, &SchematicNode>,
+    wire: &Wire,
+) -> Option<Vec<Vec2>> {
+    let p0 = pin_world_pos_from_map(node_map, wire.from)?;
+    let p1 = pin_world_pos_from_map(node_map, wire.to)?;
+    if !wire.waypoints.is_empty() {
         let mut pts = Vec::with_capacity(wire.waypoints.len() + 2);
         pts.push(p0);
         pts.extend_from_slice(&wire.waypoints);
         pts.push(p1);
-        Some(pts)
+        return Some(pts);
     }
+    let to_is_bus = node_map.get(&wire.to.node).is_some_and(|n| {
+        matches!(n.kind, SchematicNodeKind::Device(bitlevel_core::DeviceKind::MemoryBus))
+            && n.pins.get(wire.to.index as usize).is_some_and(|p| p.name == "devices")
+    });
+    let from_is_bus = node_map.get(&wire.from.node).is_some_and(|n| {
+        matches!(n.kind, SchematicNodeKind::Device(bitlevel_core::DeviceKind::MemoryBus))
+            && n.pins.get(wire.from.index as usize).is_some_and(|p| p.name == "devices")
+    });
+    if to_is_bus && p0.x < p1.x - 16.0 {
+        return Some(route_memory_bus_wire(graph, wire.from.node, wire.to.node, p0, p1));
+    }
+    if from_is_bus && p1.x < p0.x - 16.0 {
+        let mut rev = route_memory_bus_wire(graph, wire.to.node, wire.from.node, p1, p0);
+        rev.reverse();
+        return Some(rev);
+    }
+    Some(manhattan_wire_points(p0, p1))
+}
+
+/// World-space polyline for a wire: uses explicit `wire.waypoints` (e.g. from `SynthLayout` track
+/// routing) when present; routes MemoryBus device wires into a clean collector trunk; otherwise
+/// computes an obstacle-aware or clean Manhattan route.
+#[allow(dead_code)]
+fn wire_world_points(graph: &SchematicGraph, wire: &Wire) -> Option<Vec<Vec2>> {
+    let p0 = graph.pin_world_pos(wire.from)?;
+    let p1 = graph.pin_world_pos(wire.to)?;
+    if !wire.waypoints.is_empty() {
+        let mut pts = Vec::with_capacity(wire.waypoints.len() + 2);
+        pts.push(p0);
+        pts.extend_from_slice(&wire.waypoints);
+        pts.push(p1);
+        return Some(pts);
+    }
+    let to_is_bus = graph.node(wire.to.node).is_some_and(|n| {
+        matches!(n.kind, SchematicNodeKind::Device(bitlevel_core::DeviceKind::MemoryBus))
+            && n.pins.get(wire.to.index as usize).is_some_and(|p| p.name == "devices")
+    });
+    let from_is_bus = graph.node(wire.from.node).is_some_and(|n| {
+        matches!(n.kind, SchematicNodeKind::Device(bitlevel_core::DeviceKind::MemoryBus))
+            && n.pins.get(wire.from.index as usize).is_some_and(|p| p.name == "devices")
+    });
+    if to_is_bus && p0.x < p1.x - 16.0 {
+        return Some(route_memory_bus_wire(graph, wire.from.node, wire.to.node, p0, p1));
+    }
+    if from_is_bus && p1.x < p0.x - 16.0 {
+        let mut rev = route_memory_bus_wire(graph, wire.to.node, wire.from.node, p1, p0);
+        rev.reverse();
+        return Some(rev);
+    }
+    Some(manhattan_wire_points(p0, p1))
+}
+
+fn seg_hits_node(
+    a: Vec2,
+    b: Vec2,
+    graph: &SchematicGraph,
+    skip_a: NodeId,
+    skip_b: NodeId,
+    pad: f32,
+) -> bool {
+    let min_x = a.x.min(b.x);
+    let max_x = a.x.max(b.x);
+    let min_y = a.y.min(b.y);
+    let max_y = a.y.max(b.y);
+    graph.nodes.iter().any(|n| {
+        n.id != skip_a
+            && n.id != skip_b
+            && max_x > n.position.x - pad
+            && min_x < n.position.x + n.size.x + pad
+            && max_y > n.position.y - pad
+            && min_y < n.position.y + n.size.y + pad
+    })
+}
+
+/// Route a device bus wire cleanly from `p0` (device right edge) into `p1` (MemoryBus `devices`
+/// pin) via a shared collector trunk just left of the hub, avoiding intermediate node bodies.
+fn route_memory_bus_wire(
+    graph: &SchematicGraph,
+    src_node: NodeId,
+    bus_node: NodeId,
+    p0: Vec2,
+    p1: Vec2,
+) -> Vec<Vec2> {
+    let trunk_x = (p1.x - 24.0).max(p0.x + 16.0);
+    let direct_h = Vec2::new(trunk_x, p0.y);
+    let direct_v = Vec2::new(trunk_x, p1.y);
+    if !seg_hits_node(p0, direct_h, graph, src_node, bus_node, 4.0)
+        && !seg_hits_node(direct_h, direct_v, graph, src_node, bus_node, 4.0)
+    {
+        return vec![p0, direct_h, direct_v, p1];
+    }
+
+    // Step right of `src_node` into the nearest open column gap, then take a clear horizontal
+    // corridor across to `trunk_x`.
+    let blocking_left = graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.id != src_node
+                && n.id != bus_node
+                && n.position.x > p0.x + 8.0
+                && n.position.x < trunk_x
+        })
+        .map(|n| n.position.x)
+        .fold(trunk_x, f32::min);
+    let mid_x = (((p0.x + blocking_left) * 0.5) / 16.0)
+        .round()
+        .mul_add(16.0, 0.0)
+        .clamp(p0.x + 24.0, (blocking_left - 16.0).max(p0.x + 24.0));
+
+    let mut y_intervals: Vec<(f32, f32)> = graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.id != src_node
+                && n.id != bus_node
+                && n.position.x + n.size.x > mid_x - 4.0
+                && n.position.x < trunk_x + 4.0
+        })
+        .map(|n| (n.position.y - 8.0, n.position.y + n.size.y + 8.0))
+        .collect();
+    y_intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for (lo, hi) in y_intervals {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+            continue;
+        }
+        merged.push((lo, hi));
+    }
+    let y_min = graph
+        .nodes
+        .iter()
+        .map(|n| n.position.y)
+        .fold(0.0_f32, f32::min);
+    let y_max = graph
+        .nodes
+        .iter()
+        .map(|n| n.position.y + n.size.y)
+        .fold(0.0_f32, f32::max);
+
+    let mut candidates = vec![p0.y, p1.y, y_min - 24.0, y_max + 24.0];
+    for w in merged.windows(2) {
+        if w[1].0 >= w[0].1 {
+            candidates.push(((w[0].1 + w[1].0) * 0.5 / 8.0).round() * 8.0);
+        }
+    }
+    let ch_y = candidates
+        .into_iter()
+        .filter(|&y| {
+            !seg_hits_node(
+                Vec2::new(mid_x, y),
+                Vec2::new(trunk_x, y),
+                graph,
+                src_node,
+                bus_node,
+                4.0,
+            ) && !seg_hits_node(
+                Vec2::new(mid_x, p0.y),
+                Vec2::new(mid_x, y),
+                graph,
+                src_node,
+                bus_node,
+                4.0,
+            )
+        })
+        .min_by(|a, b| {
+            let ca = (a - p1.y).abs() + (a - p0.y).abs() * 0.25;
+            let cb = (b - p1.y).abs() + (b - p0.y).abs() * 0.25;
+            ca.total_cmp(&cb)
+        })
+        .unwrap_or(p1.y);
+
+    vec![
+        p0,
+        Vec2::new(mid_x, p0.y),
+        Vec2::new(mid_x, ch_y),
+        Vec2::new(trunk_x, ch_y),
+        Vec2::new(trunk_x, p1.y),
+        p1,
+    ]
 }
 
 /// Compute the snapped world top-left coordinate so a dropped component of `node_size` lands
@@ -533,6 +786,40 @@ pub(crate) fn hit_test_node(graph: &SchematicGraph, world: Vec2) -> Option<NodeI
     None
 }
 
+/// Hit-test precomputed wire routes in screen space using world-AABB prefiltering (zero allocs).
+fn hit_test_cached_wire(
+    routes: &[CachedWireRoute],
+    screen: Point<Pixels>,
+    viewport: Viewport,
+    origin: Point<Pixels>,
+    threshold_px: f32,
+) -> Option<WireId> {
+    let p = Vec2::new(screen.x.as_f32(), screen.y.as_f32());
+    let world_pt = screen_to_world(screen, viewport, origin);
+    let world_pad = threshold_px / viewport.zoom.max(0.05);
+    let max_d2 = threshold_px * threshold_px;
+    let mut best: Option<(WireId, f32)> = None;
+
+    for wr in routes {
+        if !rect_overlaps_padded(wr.aabb, (world_pt.x, world_pt.y, world_pt.x, world_pt.y), world_pad) {
+            continue;
+        }
+        for seg in wr.points_world.windows(2) {
+            let s0 = world_to_screen(seg[0], viewport, origin);
+            let s1 = world_to_screen(seg[1], viewport, origin);
+            let d2 = point_to_segment_dist_sq(
+                p,
+                Vec2::new(s0.x.as_f32(), s0.y.as_f32()),
+                Vec2::new(s1.x.as_f32(), s1.y.as_f32()),
+            );
+            if d2 <= max_d2 && best.is_none_or(|(_, prev)| d2 < prev) {
+                best = Some((wr.wire_id, d2));
+            }
+        }
+    }
+    best.map(|(wid, _)| wid)
+}
+
 /// Hit-test every segment of every wire in screen space, returning the closest wire within
 /// `threshold_px`.
 pub(crate) fn hit_test_wire(
@@ -550,16 +837,14 @@ pub(crate) fn hit_test_wire(
         let Some(world_pts) = wire_world_points(graph, wire) else {
             continue;
         };
-        let pts_screen: Vec<Vec2> = world_pts
-            .into_iter()
-            .map(|w| {
-                let sp = world_to_screen(w, viewport, origin);
-                Vec2::new(sp.x.as_f32(), sp.y.as_f32())
-            })
-            .collect();
-
-        for seg in pts_screen.windows(2) {
-            let d2 = point_to_segment_dist_sq(p, seg[0], seg[1]);
+        for seg in world_pts.windows(2) {
+            let s0 = world_to_screen(seg[0], viewport, origin);
+            let s1 = world_to_screen(seg[1], viewport, origin);
+            let d2 = point_to_segment_dist_sq(
+                p,
+                Vec2::new(s0.x.as_f32(), s0.y.as_f32()),
+                Vec2::new(s1.x.as_f32(), s1.y.as_f32()),
+            );
             if d2 <= max_d2 && best.is_none_or(|(_, prev)| d2 < prev) {
                 best = Some((wire.id, d2));
             }
@@ -584,9 +869,23 @@ pub(crate) fn format_addr(addr: u32) -> String {
     format!("0x{:04X}_{:04X}", addr >> 16, addr & 0xFFFF)
 }
 
+/// Format the live Keyboard node readout (`A · 0x61`, plus `Doom 0x61 · FIRE` when bus-wired).
+fn format_keyboard_readout(app: &BitLevelApp, node_id: NodeId) -> String {
+    let Some(info) = app.keyboard_pressed_key(node_id) else {
+        return String::new();
+    };
+    let primary = format!("{} · 0x{:02x}", info.label, info.ascii_or_code);
+    match (info.doom_key_code, info.doom_name) {
+        (Some(dk), Some(name)) => format!("{primary}\nDoom 0x{dk:02x} · {name}"),
+        (Some(dk), None) => format!("{primary}\nDoom 0x{dk:02x}"),
+        (None, _) => primary,
+    }
+}
+
 /// Title line and body text a panel node (device, editor, note) paints.
-fn panel_text(ctrl: &crate::controller::GameController, node: &SchematicNode) -> (String, String) {
+fn panel_text(app: &BitLevelApp, node: &SchematicNode) -> (String, String) {
     use bitlevel_core::DeviceKind as D;
+    let ctrl = &app.controller;
     let file_name = || {
         ctrl.device_file(node.id)
             .map(|p| crate::app::file_label(p))
@@ -602,11 +901,7 @@ fn panel_text(ctrl: &crate::controller::GameController, node: &SchematicNode) ->
                 None => d.title().to_string(),
             };
             let body = match d {
-                D::Keyboard { .. } => ctrl
-                    .input_value(&bitlevel_core::keyboard_port_name(node.id))
-                    .and_then(|v| v.to_u64())
-                    .map(|code| held_key_label(code as u8))
-                    .unwrap_or_default(),
+                D::Keyboard { .. } => format_keyboard_readout(app, node.id),
                 D::Terminal { .. } => ctrl.terminal_text(node.id).to_string(),
                 D::Cartridge { size_reg, .. } => {
                     let file = file_name();
@@ -627,19 +922,6 @@ pub(crate) fn bound_key_cap(kind: &SchematicNodeKind) -> Option<&str> {
     match kind {
         SchematicNodeKind::InputPort { key: Some(k), .. } => Some(k.as_str()),
         _ => None,
-    }
-}
-
-/// Key cap text for the ASCII code a Keyboard node holds (empty when no key is held).
-fn held_key_label(code: u8) -> String {
-    match code {
-        0 => String::new(),
-        13 => "enter".into(),
-        32 => "space".into(),
-        8 => "bksp".into(),
-        9 => "tab".into(),
-        c if c.is_ascii_graphic() => (c as char).to_string(),
-        c => format!("{c}"),
     }
 }
 
@@ -793,9 +1075,6 @@ fn signal_state_label(val: Option<&LogicVec>, width: usize) -> &'static str {
     }
 }
 
-/// Paint one line of default UI-sans text. `align` places `anchor_x` at the left edge (0.0), the
-/// center (0.5) or the right edge (1.0) of the text; `center_y` is the vertical center.
-#[allow(clippy::too_many_arguments)]
 /// Human name for a pin: mission ports use their machine label ("HATCH SHUT"), gate pins read
 /// "NAND input a" / "NAND output" instead of raw `NAND.a` / `Y.in`.
 fn pin_display_name(
@@ -840,66 +1119,79 @@ fn port_caption(ctrl: &crate::controller::GameController, port: &str) -> Option<
 }
 
 /// Port name beside a switch/lamp, with its caption underneath when it has one.
-#[allow(clippy::too_many_arguments)]
 fn paint_port_name(
     window: &mut Window,
     cx: &mut App,
     node: &NodePaintItem,
-    x: f32,
     mid_y: f32,
-    label_px: f32,
-    label_col: Rgba,
     z: f32,
-    align: f32,
+    args: UiTextArgs,
 ) {
-    let has_caption = node.caption.is_some() && z >= 0.7;
+    let has_caption = node.caption.is_some();
     let name_y = if has_caption { mid_y - 7.0 * z } else { mid_y };
-    paint_ui_text(window, cx, node.label.clone(), x, name_y, label_px, FontWeight::MEDIUM, label_col, align);
-    if let Some(cap) = node.caption.filter(|_| has_caption) {
+    paint_ui_text(
+        window,
+        cx,
+        node.label.clone(),
+        UiTextArgs {
+            center_y: name_y,
+            ..args
+        },
+    );
+    if let Some(cap) = node.caption {
         paint_ui_text(
             window,
             cx,
             cap,
-            x,
-            mid_y + 9.0 * z,
-            (label_px * 0.8).max(theme::T11),
-            FontWeight::NORMAL,
-            theme::rgba_hex(theme::INK_3, node.alpha),
-            align,
+            UiTextArgs {
+                center_y: mid_y + 9.0 * z,
+                font_size: args.font_size * 0.8,
+                weight: FontWeight::NORMAL,
+                color: theme::rgba_hex(theme::INK_3, node.alpha),
+                ..args
+            },
         );
     }
 }
 
-fn paint_ui_text(
-    window: &mut Window,
-    cx: &mut App,
-    text: impl Into<SharedString>,
+struct UiTextArgs {
     anchor_x: f32,
     center_y: f32,
     font_size: f32,
     weight: FontWeight,
     color: Rgba,
     align: f32,
+}
+
+fn paint_ui_text(
+    window: &mut Window,
+    cx: &mut App,
+    text: impl Into<SharedString>,
+    args: UiTextArgs,
 ) {
     let s: SharedString = text.into();
     if s.is_empty() {
         return;
     }
-    let size_px = font_size.max(theme::T11);
-    let mut font = window.text_style().font();
-    font.weight = weight;
-    let run = TextRun {
-        len: s.len(),
-        font,
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window.text_system().shape_line(s, px(size_px), &[run], None);
-    let x = anchor_x - line.width.as_f32() * align;
+    let size_px = args.font_size.max(1.5);
+    if size_px < 3.5 {
+        let est_w = (s.chars().count().max(1) as f32) * size_px * 0.55;
+        let left_x = args.anchor_x - est_w * args.align;
+        gate_shapes::paint_micro_text_bar(
+            window,
+            point(px(left_x), px(args.center_y - size_px * 0.5)),
+            est_w,
+            size_px,
+            args.color,
+        );
+        return;
+    }
+    let mut ui_f = font(".SystemUIFont");
+    ui_f.weight = args.weight;
+    let line = gate_shapes::shape_line_cached(window, s, size_px, ui_f, args.color);
+    let x = args.anchor_x - line.width.as_f32() * args.align;
     let _ = line.paint(
-        point(px(x), px(center_y - size_px * 0.62)),
+        point(px(x), px(args.center_y - size_px * 0.62)),
         px(size_px * 1.25),
         TextAlign::Left,
         None,
@@ -921,18 +1213,13 @@ fn paint_mono_text(
     if s.is_empty() {
         return;
     }
-    let clamped = font_size.max(theme::T11);
-    let run = TextRun {
-        len: s.len(),
-        font: theme::mono_font(weight),
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window
-        .text_system()
-        .shape_line(s, px(clamped), &[run], None);
+    let clamped = font_size.max(1.5);
+    if clamped < 3.5 {
+        let est_w = (s.chars().count().max(1) as f32) * clamped * 0.55;
+        gate_shapes::paint_micro_text_bar(window, origin, est_w, clamped, color);
+        return;
+    }
+    let line = gate_shapes::shape_line_cached(window, s, clamped, theme::mono_font(weight), color);
     let _ = line.paint(origin, px(clamped * 1.2), TextAlign::Left, None, window, cx);
 }
 
@@ -1086,7 +1373,12 @@ struct WirePulse {
 }
 
 struct WirePaintItem {
+    #[cfg(test)]
+    from_pin: PinId,
+    #[cfg(test)]
+    to_pin: PinId,
     points_world: Vec<Vec2>,
+    aabb: (f32, f32, f32, f32),
     width: usize,
     color_hex: u32,
     is_high_z: bool,
@@ -1094,6 +1386,13 @@ struct WirePaintItem {
     selected: bool,
     bus_label: Option<String>,
     pulse: Option<WirePulse>,
+}
+
+struct PlacedBusPill {
+    center_world: Vec2,
+    aabb: (f32, f32, f32, f32),
+    label: String,
+    color_hex: u32,
 }
 
 struct PinPaintItem {
@@ -1114,6 +1413,7 @@ struct NodePaintItem {
     position: Vec2,
     size: Vec2,
     pins: Vec<PinPaintItem>,
+    stubs: Vec<VectorPinStub>,
     live_display_val: String,
     live_color_hex: u32,
     live_is_high: bool,
@@ -1142,9 +1442,9 @@ struct DeviceItem {
 }
 
 struct CanvasPaintSnapshot {
-    viewport: Viewport,
     board_alpha: f32,
     wires: Vec<WirePaintItem>,
+    bus_pills: Vec<PlacedBusPill>,
     nodes: Vec<NodePaintItem>,
     wiring_from: Option<(PinId, Vec2, PortDir)>,
     mouse_screen: Option<Point<Pixels>>,
@@ -1196,13 +1496,6 @@ fn ghost_paint(ctrl: &crate::controller::GameController, ui: &SchematicUiState) 
     })
 }
 
-fn is_panel_kind(kind: &SchematicNodeKind) -> bool {
-    matches!(
-        kind,
-        SchematicNodeKind::Device(_) | SchematicNodeKind::Editor { .. } | SchematicNodeKind::Note { .. }
-    )
-}
-
 fn is_port_kind(kind: &SchematicNodeKind) -> bool {
     matches!(
         kind,
@@ -1218,19 +1511,94 @@ fn current_device_rect(ctrl: &crate::controller::GameController) -> Option<(Vec2
     board_device::snapshot(ctrl).map(|d| device_world_rect(ctrl.board_graph(), d.world_size()))
 }
 
+fn build_board_geometry(
+    graph: &SchematicGraph,
+    board_revision: u64,
+    context_key: String,
+) -> CachedBoardGeometry {
+    let valid_ids: BTreeSet<NodeId> = graph.nodes.iter().map(|n| n.id).collect();
+    let valid_wires: BTreeSet<WireId> = graph.wires.iter().map(|w| w.id).collect();
+    let contended = contended_sinks(graph);
+    let driven: BTreeSet<PinId> = graph.wires.iter().map(|w| w.to).collect();
+    let wire_depths = compute_wire_depths(graph);
+
+    let node_map: HashMap<NodeId, &SchematicNode> =
+        graph.nodes.iter().map(|n| (n.id, n)).collect();
+    let mut wire_routes = Vec::with_capacity(graph.wires.len());
+    for w in &graph.wires {
+        if let Some(points_world) = wire_world_points_with_map(graph, &node_map, w) {
+            let aabb = polyline_aabb(&points_world);
+            wire_routes.push(CachedWireRoute {
+                wire_id: w.id,
+                from_pin: w.from,
+                to_pin: w.to,
+                width: w.width,
+                points_world,
+                aabb,
+            });
+        }
+    }
+
+    let node_rects: Vec<(f32, f32, f32, f32)> = graph
+        .nodes
+        .iter()
+        .map(|n| (n.position.x, n.position.y, n.position.x + n.size.x, n.position.y + n.size.y))
+        .collect();
+    let pill_inputs: Vec<PillWireInput<'_>> = wire_routes
+        .iter()
+        .map(|wr| {
+            let sample = (wr.width > 1).then(|| format!("[{}b]", wr.width));
+            PillWireInput {
+                from_pin: wr.from_pin,
+                to_pin: wr.to_pin,
+                points_world: &wr.points_world,
+                sample_label: sample,
+            }
+        })
+        .collect();
+    let pill_anchors = place_bus_pills_core(&pill_inputs, &node_rects);
+    let keyboard_node_ids = graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.kind,
+                SchematicNodeKind::Device(bitlevel_core::DeviceKind::Keyboard { .. })
+            )
+        })
+        .map(|n| n.id)
+        .collect();
+
+    CachedBoardGeometry {
+        board_revision,
+        context_key,
+        valid_ids,
+        valid_wires,
+        contended,
+        driven,
+        wire_depths,
+        wire_routes,
+        pill_anchors,
+        keyboard_node_ids,
+    }
+}
+
 fn build_paint_snapshot(
     app: &BitLevelApp,
     ui: &SchematicUiState,
+    geom: &CachedBoardGeometry,
     active_verilog_line: Option<u32>,
     device: Option<DeviceSnapshot>,
     now: Instant,
 ) -> CanvasPaintSnapshot {
     let ctrl = &app.controller;
     let graph = ctrl.board_graph();
+    // Width of the pin a wire is being drawn from: same-width pins never need the (O(N)) adapter check.
+    let wiring_src_width = ctrl.wiring_from_pin.and_then(|src| {
+        graph.node(src.node)?.pins.get(src.index as usize).map(|l| l.width)
+    });
     let vhw_halted = ctrl.bench_mode == BenchMode::VerilogHw && ctrl.synth_error.is_some();
     let board_alpha = if vhw_halted { 0.40 } else { 1.0 };
-    let contended = contended_sinks(graph);
-    let driven: BTreeSet<PinId> = graph.wires.iter().map(|w| w.to).collect();
     let pulse_secs = WIRE_PULSE.as_secs_f32();
 
     let device = device.map(|d| {
@@ -1239,33 +1607,56 @@ fn build_paint_snapshot(
     });
     let terminal_edge = device.as_ref().map(|d| d.pos.x);
 
-    let wires = graph
-        .wires
+    let wires: Vec<WirePaintItem> = geom
+        .wire_routes
         .iter()
-        .filter_map(|w: &Wire| {
-            let points_world = wire_world_points(graph, w)?;
+        .map(|wr| {
             let val = ctrl
-                .live_pin_value(w.from)
-                .or_else(|| ctrl.live_pin_value(w.to));
+                .live_pin_value(wr.from_pin)
+                .or_else(|| ctrl.live_pin_value(wr.to_pin));
             let (color_hex, _, is_high_z) =
-                signal_hex_for_vec(val.as_ref(), w.width, contended.contains(&w.to));
-            let pulse = ui.transitions.get(&w.id).map(|tr| WirePulse {
+                signal_hex_for_vec(val.as_ref(), wr.width, geom.contended.contains(&wr.to_pin));
+            let pulse = ui.transitions.get(&wr.wire_id).map(|tr| WirePulse {
                 old_color_hex: tr.old_color_hex,
                 progress: if now <= tr.start {
                     0.0
                 } else {
-                    theme::ease_out_cubic(now.saturating_duration_since(tr.start).as_secs_f32() / pulse_secs)
+                    theme::ease_out_cubic(
+                        now.saturating_duration_since(tr.start).as_secs_f32() / pulse_secs,
+                    )
                 },
             });
-            Some(WirePaintItem {
-                points_world,
-                width: w.width,
+            let bus_label = (wr.width > 1)
+                .then(|| gate_shapes::format_bus_pill_text(val.as_ref(), wr.width));
+            WirePaintItem {
+                #[cfg(test)]
+                from_pin: wr.from_pin,
+                #[cfg(test)]
+                to_pin: wr.to_pin,
+                points_world: wr.points_world.clone(),
+                aabb: wr.aabb,
+                width: wr.width,
                 color_hex,
                 is_high_z,
-                hovered: ui.hovered_wire == Some(w.id),
-                selected: ui.selected_wire == Some(w.id),
-                bus_label: (w.width > 1).then(|| gate_shapes::format_bus_pill_text(val.as_ref(), w.width)),
+                hovered: ui.hovered_wire == Some(wr.wire_id),
+                selected: ui.selected_wire == Some(wr.wire_id),
+                bus_label,
                 pulse,
+            }
+        })
+        .collect();
+
+    let bus_pills: Vec<PlacedBusPill> = geom
+        .pill_anchors
+        .iter()
+        .filter_map(|anchor| {
+            let wire = &wires[anchor.wire_idx];
+            let label = wire.bus_label.clone()?;
+            Some(PlacedBusPill {
+                center_world: anchor.center_world,
+                aabb: anchor.aabb,
+                label,
+                color_hex: wire.color_hex,
             })
         })
         .collect();
@@ -1277,11 +1668,11 @@ fn build_paint_snapshot(
     };
     let mat_secs = (MATERIALIZE_DURATION_MS as f32) / 1000.0;
 
-    let nodes = graph
+    let nodes: Vec<NodePaintItem> = graph
         .nodes
         .iter()
         .map(|node: &SchematicNode| {
-            let pins = node
+            let pins: Vec<PinPaintItem> = node
                 .pins
                 .iter()
                 .enumerate()
@@ -1292,7 +1683,7 @@ fn build_paint_snapshot(
                     };
                     let val = ctrl.live_pin_value(pin_id);
                     let (color_hex, _, _) =
-                        signal_hex_for_vec(val.as_ref(), p.width, contended.contains(&pin_id));
+                        signal_hex_for_vec(val.as_ref(), p.width, geom.contended.contains(&pin_id));
                     PinPaintItem {
                         pin_id,
                         name: p.name.clone(),
@@ -1300,7 +1691,9 @@ fn build_paint_snapshot(
                         width: p.width,
                         offset: p.offset,
                         color_hex,
-                        blocked: driven.contains(&pin_id) || width_blocks(ctrl, pin_id),
+                        blocked: geom.driven.contains(&pin_id)
+                            || (wiring_src_width.is_some_and(|w| w != p.width)
+                                && width_blocks(ctrl, pin_id)),
                     }
                 })
                 .collect();
@@ -1340,7 +1733,7 @@ fn build_paint_snapshot(
                 _ => 1,
             };
             let (live_color_hex, live_is_high, _) =
-                signal_hex_for_vec(primary_val.as_ref(), primary_width, contended.contains(&pin0));
+                signal_hex_for_vec(primary_val.as_ref(), primary_width, geom.contended.contains(&pin0));
 
             // Mission machine port labels on board switches & lamps
             let label = match &node.kind {
@@ -1370,11 +1763,21 @@ fn build_paint_snapshot(
                 None => (1.0, 0.0),
             };
 
-            let (label, live_display_val) = if is_panel_kind(&node.kind) {
-                panel_text(ctrl, node)
+            let (label, live_display_val) = if gate_shapes::is_panel_kind(&node.kind) {
+                panel_text(app, node)
             } else {
                 (label, format_compact_val(primary_val.as_ref(), primary_width))
             };
+
+            let stubs: Vec<VectorPinStub> = pins
+                .iter()
+                .map(|p| VectorPinStub {
+                    name: p.name.clone(),
+                    dir: p.dir,
+                    offset: p.offset,
+                    color_hex: p.color_hex,
+                })
+                .collect();
 
             NodePaintItem {
                 label,
@@ -1383,6 +1786,7 @@ fn build_paint_snapshot(
                 position: node.position,
                 size: node.size,
                 pins,
+                stubs,
                 live_display_val,
                 live_color_hex,
                 live_is_high,
@@ -1416,8 +1820,8 @@ fn build_paint_snapshot(
             return None;
         }
         let bounds = ui.canvas_bounds.get();
-        let lib = ctrl.build_component_library();
-        let (node_size, _) = default_geometry_for_kind(&drag.kind, &lib);
+        let lib = ctrl.component_library();
+        let (node_size, _) = default_geometry_for_kind(&drag.kind, lib);
         let world_pos =
             drop_world_pos_for_cursor(drag.screen_pos, ctrl.viewport, bounds.origin, node_size);
         Some(DockGhostSnapshot {
@@ -1451,9 +1855,9 @@ fn build_paint_snapshot(
     .filter(|(l, r, _)| l.is_finite() && r.is_finite() && r > l);
 
     CanvasPaintSnapshot {
-        viewport: ctrl.viewport,
         board_alpha,
         wires,
+        bus_pills,
         nodes,
         wiring_from,
         mouse_screen: ui.mouse_screen,
@@ -1464,6 +1868,340 @@ fn build_paint_snapshot(
         empty_hint,
         ghost,
     }
+}
+
+#[inline]
+fn polyline_aabb(pts: &[Vec2]) -> (f32, f32, f32, f32) {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in pts {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+#[inline]
+fn rect_overlaps_padded(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), pad: f32) -> bool {
+    a.2 + pad > b.0 && a.0 - pad < b.2 && a.3 + pad > b.1 && a.1 - pad < b.3
+}
+
+#[inline]
+fn segment_hits_rect(p0: Vec2, p1: Vec2, r: (f32, f32, f32, f32)) -> bool {
+    let min_x = p0.x.min(p1.x);
+    let max_x = p0.x.max(p1.x);
+    let min_y = p0.y.min(p1.y);
+    let max_y = p0.y.max(p1.y);
+    max_x >= r.0 && min_x <= r.2 && max_y >= r.1 && min_y <= r.3
+}
+
+const PILL_GRID_CELL: f32 = 256.0;
+
+#[derive(Default)]
+struct SpatialRectIndex {
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl SpatialRectIndex {
+    fn insert(&mut self, idx: usize, r: (f32, f32, f32, f32)) {
+        if !r.0.is_finite() || !r.1.is_finite() || !r.2.is_finite() || !r.3.is_finite() {
+            return;
+        }
+        let x0 = (r.0 / PILL_GRID_CELL).floor() as i32;
+        let x1 = (r.2 / PILL_GRID_CELL).floor() as i32;
+        let y0 = (r.1 / PILL_GRID_CELL).floor() as i32;
+        let y1 = (r.3 / PILL_GRID_CELL).floor() as i32;
+        if x1 - x0 > 64 || y1 - y0 > 64 {
+            return;
+        }
+        for gx in x0..=x1 {
+            for gy in y0..=y1 {
+                self.cells.entry((gx, gy)).or_default().push(idx);
+            }
+        }
+    }
+
+    fn for_each_candidate(
+        &self,
+        r: (f32, f32, f32, f32),
+        pad: f32,
+        seen: &mut [u32],
+        stamp: &mut u32,
+        mut f: impl FnMut(usize) -> bool,
+    ) {
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            seen.fill(0);
+            *stamp = 1;
+        }
+        let cur = *stamp;
+        let x0 = ((r.0 - pad) / PILL_GRID_CELL).floor() as i32;
+        let x1 = ((r.2 + pad) / PILL_GRID_CELL).floor() as i32;
+        let y0 = ((r.1 - pad) / PILL_GRID_CELL).floor() as i32;
+        let y1 = ((r.3 + pad) / PILL_GRID_CELL).floor() as i32;
+        for gx in x0..=x1 {
+            for gy in y0..=y1 {
+                let Some(bucket) = self.cells.get(&(gx, gy)) else {
+                    continue;
+                };
+                for &idx in bucket {
+                    if let Some(slot) = seen.get_mut(idx) {
+                        if *slot == cur {
+                            continue;
+                        }
+                        *slot = cur;
+                    }
+                    if f(idx) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PillWireInput<'a> {
+    from_pin: PinId,
+    to_pin: PinId,
+    points_world: &'a [Vec2],
+    sample_label: Option<String>,
+}
+
+/// Spatial-accelerated world-coordinate placement of multi-bit wire `[32b]` pills (`O(W)` average).
+fn place_bus_pills_core(
+    wires: &[PillWireInput<'_>],
+    node_rects: &[(f32, f32, f32, f32)],
+) -> Vec<CachedPillAnchor> {
+    struct PlacedRecord {
+        rect: (f32, f32, f32, f32),
+        label: String,
+        from_pin: PinId,
+        to_pin: PinId,
+    }
+
+    let mut node_grid = SpatialRectIndex::default();
+    for (idx, &nr) in node_rects.iter().enumerate() {
+        node_grid.insert(idx, nr);
+    }
+    struct SegEntry {
+        wire_idx: usize,
+        p0: Vec2,
+        p1: Vec2,
+    }
+    let mut seg_entries: Vec<SegEntry> = Vec::with_capacity(wires.len() * 3);
+    let mut seg_grid = SpatialRectIndex::default();
+    for (w_idx, w) in wires.iter().enumerate() {
+        for seg in w.points_world.windows(2) {
+            let entry_idx = seg_entries.len();
+            let seg_rect = (
+                seg[0].x.min(seg[1].x),
+                seg[0].y.min(seg[1].y),
+                seg[0].x.max(seg[1].x),
+                seg[0].y.max(seg[1].y),
+            );
+            seg_entries.push(SegEntry {
+                wire_idx: w_idx,
+                p0: seg[0],
+                p1: seg[1],
+            });
+            seg_grid.insert(entry_idx, seg_rect);
+        }
+    }
+    let mut pill_grid = SpatialRectIndex::default();
+
+    let mut node_seen = vec![0_u32; node_rects.len()];
+    let mut seg_seen = vec![0_u32; seg_entries.len()];
+    let mut wire_hit_stamp = vec![0_u32; wires.len()];
+    let mut wire_stamp = 0_u32;
+    let mut pill_seen = vec![0_u32; wires.len()];
+    let mut stamp = 0_u32;
+
+    let mut placed: Vec<PlacedRecord> = Vec::new();
+    let mut out = Vec::new();
+
+    // Process wires with shorter unique spans first so tight local wires get clean placements
+    // before long trunk wires sweep across remaining open segments.
+    let mut order: Vec<usize> = (0..wires.len())
+        .filter(|&i| wires[i].sample_label.is_some() && wires[i].points_world.len() >= 2)
+        .collect();
+    order.sort_by_key(|&i| {
+        let len: f32 = wires[i]
+            .points_world
+            .windows(2)
+            .map(|s| (s[1].x - s[0].x).hypot(s[1].y - s[0].y))
+            .sum();
+        len.round() as i32
+    });
+
+    let mut candidates: Vec<(Vec2, f32)> = Vec::with_capacity(24);
+    for w_idx in order {
+        let wire = &wires[w_idx];
+        let Some(label) = &wire.sample_label else {
+            continue;
+        };
+        let pill_sz = gate_shapes::bus_pill_world_size(label);
+        let hw = pill_sz.x * 0.5;
+        let hh = pill_sz.y * 0.5;
+
+        candidates.clear();
+        let mut longest_mid = wire.points_world[0];
+        let mut longest_len = -1.0_f32;
+        for (seg_idx, seg) in wire.points_world.windows(2).enumerate() {
+            let dx = seg[1].x - seg[0].x;
+            let dy = seg[1].y - seg[0].y;
+            let seg_len = dx.hypot(dy);
+            if seg_len > longest_len {
+                longest_len = seg_len;
+                longest_mid = Vec2::new((seg[0].x + seg[1].x) * 0.5, (seg[0].y + seg[1].y) * 0.5);
+            }
+            if seg_len < 16.0 {
+                continue;
+            }
+            let is_horiz = dy.abs() <= dx.abs();
+            let orient_cost = if is_horiz { 0.0 } else { 40.0 };
+            let stub_bonus = if seg_idx == 0 && seg_len >= pill_sz.x + 12.0 {
+                -15.0
+            } else {
+                0.0
+            };
+            for t in [0.5_f32, 0.35, 0.65, 0.22, 0.78] {
+                let edge_margin = (t.min(1.0 - t)) * seg_len;
+                if seg_len >= 28.0 && edge_margin < 8.0 {
+                    continue;
+                }
+                let pt = Vec2::new(seg[0].x + dx * t, seg[0].y + dy * t);
+                let dist_cost = (t - 0.5).abs() * 20.0;
+                candidates.push((pt, orient_cost + stub_bonus + dist_cost));
+            }
+        }
+        if candidates.is_empty() {
+            candidates.push((longest_mid, 100.0));
+        }
+
+        let mut best_pt = None;
+        let mut best_score = f32::INFINITY;
+        for &(pt, base_cost) in &candidates {
+            let rect = (pt.x - hw, pt.y - hh, pt.x + hw, pt.y + hh);
+            let mut hits_pill = false;
+            pill_grid.for_each_candidate(rect, 4.0, &mut pill_seen, &mut stamp, |pi| {
+                if rect_overlaps_padded(rect, placed[pi].rect, 4.0) {
+                    hits_pill = true;
+                    return true;
+                }
+                false
+            });
+            if hits_pill {
+                continue;
+            }
+
+            let mut hits_node = false;
+            node_grid.for_each_candidate(rect, 3.0, &mut node_seen, &mut stamp, |ni| {
+                if rect_overlaps_padded(rect, node_rects[ni], 3.0) {
+                    hits_node = true;
+                    return true;
+                }
+                false
+            });
+
+            let mut other_wire_crossings = 0usize;
+            wire_stamp = wire_stamp.wrapping_add(1);
+            if wire_stamp == 0 {
+                wire_hit_stamp.fill(0);
+                wire_stamp = 1;
+            }
+            let cur_ws = wire_stamp;
+            seg_grid.for_each_candidate(rect, 0.0, &mut seg_seen, &mut stamp, |si| {
+                let s = &seg_entries[si];
+                if s.wire_idx != w_idx
+                    && wire_hit_stamp[s.wire_idx] != cur_ws
+                    && segment_hits_rect(s.p0, s.p1, rect)
+                {
+                    wire_hit_stamp[s.wire_idx] = cur_ws;
+                    other_wire_crossings += 1;
+                }
+                false
+            });
+
+            let score = base_cost
+                + if hits_node { 20_000.0 } else { 0.0 }
+                + (other_wire_crossings as f32) * 500.0;
+            if score < best_score {
+                best_score = score;
+                best_pt = Some((pt, rect));
+            }
+        }
+
+        let Some((chosen_pt, chosen_rect)) = best_pt else {
+            continue;
+        };
+        let mut duplicate_bundle = false;
+        pill_grid.for_each_candidate(chosen_rect, 48.0, &mut pill_seen, &mut stamp, |pi| {
+            let p = &placed[pi];
+            if p.label == *label
+                && (p.to_pin == wire.to_pin || p.from_pin == wire.from_pin)
+                && ((p.rect.0 + p.rect.2) * 0.5 - chosen_pt.x)
+                    .hypot((p.rect.1 + p.rect.3) * 0.5 - chosen_pt.y)
+                    < 48.0
+            {
+                duplicate_bundle = true;
+                return true;
+            }
+            false
+        });
+        if duplicate_bundle {
+            continue;
+        }
+
+        let pill_idx = placed.len();
+        placed.push(PlacedRecord {
+            rect: chosen_rect,
+            label: label.clone(),
+            from_pin: wire.from_pin,
+            to_pin: wire.to_pin,
+        });
+        pill_grid.insert(pill_idx, chosen_rect);
+        out.push(CachedPillAnchor {
+            wire_idx: w_idx,
+            center_world: chosen_pt,
+            aabb: chosen_rect,
+        });
+    }
+    out
+}
+
+/// Place multi-bit wire `[32b]` / live hex pills in world coordinates so they never pile on top
+/// of each other, cover node bodies, or obscure parallel routing bundles.
+#[cfg(test)]
+fn place_bus_pills(wires: &[WirePaintItem], nodes: &[NodePaintItem]) -> Vec<PlacedBusPill> {
+    let node_rects: Vec<(f32, f32, f32, f32)> = nodes
+        .iter()
+        .map(|n| (n.position.x, n.position.y, n.position.x + n.size.x, n.position.y + n.size.y))
+        .collect();
+    let inputs: Vec<PillWireInput<'_>> = wires
+        .iter()
+        .map(|w| PillWireInput {
+            from_pin: w.from_pin,
+            to_pin: w.to_pin,
+            points_world: &w.points_world,
+            sample_label: w.bus_label.clone(),
+        })
+        .collect();
+    place_bus_pills_core(&inputs, &node_rects)
+        .into_iter()
+        .filter_map(|anchor| {
+            let w = &wires[anchor.wire_idx];
+            Some(PlacedBusPill {
+                center_world: anchor.center_world,
+                aabb: anchor.aabb,
+                label: w.bus_label.clone()?,
+                color_hex: w.color_hex,
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1524,12 +2262,21 @@ fn paint_board_grid(bounds: Bounds<Pixels>, vp: Viewport, window: &mut Window) {
 
 fn paint_schematic_canvas(
     bounds: Bounds<Pixels>,
+    vp: Viewport,
     snap: &CanvasPaintSnapshot,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let vp = snap.viewport;
     let origin = bounds.origin;
+    let br_screen = point(
+        bounds.origin.x + bounds.size.width,
+        bounds.origin.y + bounds.size.height,
+    );
+    let vis_tl = screen_to_world(origin, vp, origin);
+    let vis_br = screen_to_world(br_screen, vp, origin);
+    // Generous margin keeps port labels, pin halos, key caps, and thick traces smooth at edges.
+    let vis_rect = (vis_tl.x, vis_tl.y, vis_br.x, vis_br.y);
+    let cull_pad = 160.0;
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         // 1. Board + grid
@@ -1563,12 +2310,14 @@ fn paint_schematic_canvas(
                 window,
                 cx,
                 "Drag a part from the tray",
-                cxp,
-                cyp,
-                theme::T15,
-                FontWeight::MEDIUM,
-                rgb(theme::INK_3),
-                0.5,
+                UiTextArgs {
+                    anchor_x: cxp,
+                    center_y: cyp,
+                    font_size: theme::T15,
+                    weight: FontWeight::MEDIUM,
+                    color: rgb(theme::INK_3),
+                    align: 0.5,
+                },
             );
             }
         }
@@ -1582,34 +2331,43 @@ fn paint_schematic_canvas(
 
         // 3b. Hint ghost blueprint: faint parts and dashed amber wires under the real board
         if let Some(ghost) = &snap.ghost {
-            let wire_w = 1.5 * vp.zoom.clamp(0.7, 1.5);
+            let wire_w = (1.5 * vp.zoom).max(1.0);
             for route in &ghost.wires {
+                let aabb = polyline_aabb(route);
+                if !rect_overlaps_padded(aabb, vis_rect, 16.0) {
+                    continue;
+                }
                 let pts: Vec<Point<Pixels>> = route.iter().map(|&p| world_to_screen(p, vp, origin)).collect();
                 paint_trace(window, &pts, wire_w, 6.0 * vp.zoom, theme::rgba_hex(theme::AMBER, 0.55), true);
             }
             for (kind, label, pos, node_size) in &ghost.parts {
+                let nr = (pos.x, pos.y, pos.x + node_size.x, pos.y + node_size.y);
+                if !rect_overlaps_padded(nr, vis_rect, cull_pad) {
+                    continue;
+                }
                 let tl = world_to_screen(*pos, vp, origin);
                 let rect = Bounds::new(tl, size(px(node_size.x * vp.zoom), px(node_size.y * vp.zoom)));
                 gate_shapes::paint_blueprint_ghost(kind, label, rect, vp.zoom, window, cx);
             }
         }
 
-        // 4. Flat wires: copper 0, green 1, bright segment travels on value change
+        // 4. Flat wires: copper 0, green 1, bright segment travels on value change (frustum-culled)
+        let mut screen_pts: Vec<Point<Pixels>> = Vec::with_capacity(8);
         for wire in &snap.wires {
-            let screen_pts: Vec<Point<Pixels>> = wire
-                .points_world
-                .iter()
-                .map(|&p| world_to_screen(p, vp, origin))
-                .collect();
+            if !rect_overlaps_padded(wire.aabb, vis_rect, 12.0) {
+                continue;
+            }
+            screen_pts.clear();
+            screen_pts.extend(wire.points_world.iter().map(|&p| world_to_screen(p, vp, origin)));
             let is_bus = wire.width > 1;
-            let base_w = if is_bus { 3.5 } else { 2.0 } * vp.zoom.clamp(0.7, 1.5);
+            let base_w = ((if is_bus { 3.5 } else { 2.0 }) * vp.zoom).max(1.0);
             let chamfer = 6.0 * vp.zoom;
             let a = snap.board_alpha;
 
             if wire.selected {
-                paint_trace(window, &screen_pts, base_w + 4.0, chamfer, theme::rgba_hex(theme::AMBER, a), false);
+                paint_trace(window, &screen_pts, base_w + 4.0 * vp.zoom.max(0.5), chamfer, theme::rgba_hex(theme::AMBER, a), false);
             } else if wire.hovered {
-                paint_trace(window, &screen_pts, base_w + 3.0, chamfer, theme::rgba_hex(theme::STEEL_500, a), false);
+                paint_trace(window, &screen_pts, base_w + 3.0 * vp.zoom.max(0.5), chamfer, theme::rgba_hex(theme::STEEL_500, a), false);
             }
 
             match &wire.pulse {
@@ -1643,10 +2401,15 @@ fn paint_schematic_canvas(
                     wire.is_high_z,
                 ),
             }
+        }
 
-            if let Some(label) = &wire.bus_label {
-                gate_shapes::paint_bus_value_pill(&screen_pts, label, wire.color_hex, vp.zoom, window, cx);
+        // 4b. Non-overlapping bus width / live value pills placed in clear world corridors (culled)
+        for pill in &snap.bus_pills {
+            if !rect_overlaps_padded(pill.aabb, vis_rect, 16.0) {
+                continue;
             }
+            let center = world_to_screen(pill.center_world, vp, origin);
+            gate_shapes::paint_bus_value_pill_at(center, &pill.label, pill.color_hex, vp.zoom, window, cx);
         }
 
         // 5. Live preview wire while wiring (green when it will snap to a valid pin)
@@ -1674,12 +2437,21 @@ fn paint_schematic_canvas(
                 } else {
                     theme::AMBER
                 };
-                paint_trace(window, &route, 2.0 * vp.zoom.clamp(0.8, 1.4), 6.0 * vp.zoom, rgb(col), !valid);
+                paint_trace(window, &route, (2.0 * vp.zoom).max(1.0), 6.0 * vp.zoom, rgb(col), !valid);
             }
         }
 
-        // 6. Nodes, port labels and pins
+        // 6. Nodes, port labels and pins (frustum-culled with port-label margin)
         for node in &snap.nodes {
+            let nr = (
+                node.position.x,
+                node.position.y,
+                node.position.x + node.size.x,
+                node.position.y + node.size.y,
+            );
+            if !rect_overlaps_padded(nr, vis_rect, cull_pad) {
+                continue;
+            }
             paint_node(node, snap, vp, origin, window, cx);
         }
 
@@ -1748,7 +2520,7 @@ fn paint_node(
     let w = node.size.x * z;
     let h = node.size.y * z;
     let rect = Bounds::new(tl, size(px(w), px(h)));
-    let label_px = (13.0 * z.clamp(0.8, 1.3)).max(theme::T11);
+    let label_px = 13.0 * z;
     let label_col = theme::rgba_hex(theme::SILK, node.alpha);
 
     if let Some(edge_x) = node.terminal_edge {
@@ -1763,36 +2535,26 @@ fn paint_node(
             paint_trace(
                 window,
                 &[p, point(px(edge), p.y)],
-                2.0 * z.clamp(0.7, 1.5),
+                (2.0 * z).max(1.0),
                 0.0,
                 theme::rgba_hex(pin.color_hex, node.alpha),
                 false,
             );
-            if z >= 0.5 {
-                paint_ui_text(
-                    window,
-                    cx,
-                    node.label.clone(),
-                    edge - 6.0 * z,
-                    p.y.as_f32() - 11.0 * z.clamp(0.8, 1.3),
-                    label_px,
-                    FontWeight::MEDIUM,
-                    label_col,
-                    1.0,
-                );
-            }
+            paint_ui_text(
+                window,
+                cx,
+                node.label.clone(),
+                UiTextArgs {
+                    anchor_x: edge - 6.0 * z,
+                    center_y: p.y.as_f32() - 11.0 * z,
+                    font_size: label_px,
+                    weight: FontWeight::MEDIUM,
+                    color: label_col,
+                    align: 1.0,
+                },
+            );
         }
     } else {
-        let stubs: Vec<VectorPinStub> = node
-            .pins
-            .iter()
-            .map(|p| VectorPinStub {
-                name: p.name.clone(),
-                dir: p.dir,
-                offset: p.offset,
-                color_hex: p.color_hex,
-            })
-            .collect();
         let style = HardwareNodeStyle {
             zoom: z,
             selected: node.selected,
@@ -1807,62 +2569,97 @@ fn paint_node(
             &node.live_display_val,
             rect,
             node.size,
-            &stubs,
+            &node.stubs,
             style,
             window,
             cx,
         );
 
         // Port names sit beside the part (never truncated): left of switches, right of lamps.
-        if z >= 0.5 {
-            let mid_y = tl.y.as_f32() + h * 0.5;
-            match node.kind {
-                SchematicNodeKind::InputPort { .. } | SchematicNodeKind::InOutPort { .. } => {
-                    let x = tl.x.as_f32() - PORT_LABEL_GAP * z;
-                    paint_port_name(window, cx, node, x, mid_y, label_px, label_col, z, 1.0);
-                    // A key-bound input wears its key cap just below the switch (spec 8e).
-                    if let Some(key) = bound_key_cap(&node.kind) {
-                        let lit = node.live_is_high;
-                        gate_shapes::paint_key_cap(
-                            window,
-                            cx,
-                            point(px(tl.x.as_f32() + w * 0.5), px(tl.y.as_f32() + h + 14.0 * z)),
-                            key,
-                            z,
-                            node.alpha,
-                            lit,
-                        );
-                    }
+        let mid_y = tl.y.as_f32() + h * 0.5;
+        match node.kind {
+            SchematicNodeKind::InputPort { .. } | SchematicNodeKind::InOutPort { .. } => {
+                let x = tl.x.as_f32() - PORT_LABEL_GAP * z;
+                paint_port_name(
+                    window,
+                    cx,
+                    node,
+                    mid_y,
+                    z,
+                    UiTextArgs {
+                        anchor_x: x,
+                        center_y: mid_y,
+                        font_size: label_px,
+                        weight: FontWeight::MEDIUM,
+                        color: label_col,
+                        align: 1.0,
+                    },
+                );
+                // A key-bound input wears its key cap just below the switch (spec 8e).
+                if let Some(key) = bound_key_cap(&node.kind) {
+                    let lit = node.live_is_high;
+                    gate_shapes::paint_key_cap(
+                        window,
+                        cx,
+                        point(px(tl.x.as_f32() + w * 0.5), px(tl.y.as_f32() + h + 14.0 * z)),
+                        key,
+                        z,
+                        node.alpha,
+                        lit,
+                    );
                 }
-                SchematicNodeKind::OutputPort { .. } | SchematicNodeKind::Probe { .. } => {
-                    let x = tl.x.as_f32() + w + PORT_LABEL_GAP * z;
-                    paint_port_name(window, cx, node, x, mid_y, label_px, label_col, z, 0.0);
-                }
-                _ => {}
             }
+            SchematicNodeKind::OutputPort { .. } | SchematicNodeKind::Probe { .. } => {
+                let x = tl.x.as_f32() + w + PORT_LABEL_GAP * z;
+                paint_port_name(
+                    window,
+                    cx,
+                    node,
+                    mid_y,
+                    z,
+                    UiTextArgs {
+                        anchor_x: x,
+                        center_y: mid_y,
+                        font_size: label_px,
+                        weight: FontWeight::MEDIUM,
+                        color: label_col,
+                        align: 0.0,
+                    },
+                );
+            }
+            _ => {}
         }
     }
 
     // Verilog source-line link: amber brackets around the matching gate
     if node.verilog_highlighted {
-        let pad = 6.0 * z.clamp(0.75, 1.3);
+        let pad = 6.0 * z;
         paint_corner_brackets(
             window,
             Bounds::new(
                 point(px(tl.x.as_f32() - pad), px(tl.y.as_f32() - pad)),
                 size(px(w + pad * 2.0), px(h + pad * 2.0)),
             ),
-            (9.0 * z).clamp(6.0, 14.0),
-            2.0,
+            (9.0 * z).max(3.0),
+            (2.0 * z).max(1.0),
             rgb(theme::AMBER),
         );
     }
 
+    let silhouette = gate_shapes::classify_silhouette(&node.kind);
     let is_dip_ic = matches!(
-        gate_shapes::classify_silhouette(&node.kind),
+        silhouette,
         gate_shapes::HardwareSilhouetteKind::DipIc | gate_shapes::HardwareSilhouetteKind::Panel
     );
-    let dot_r = (3.2 * z).clamp(2.5, 4.5);
+    let is_panel = silhouette == gate_shapes::HardwareSilhouetteKind::Panel;
+    // MemoryBus and Keyboard draw their own integrated internal bus/gate port labels inside their panels.
+    let paints_integrated_pins = matches!(
+        node.kind,
+        SchematicNodeKind::Device(
+            bitlevel_core::DeviceKind::MemoryBus | bitlevel_core::DeviceKind::Keyboard { .. }
+        )
+    );
+    let dot_r = (3.2 * z).clamp(1.2, 6.0);
 
     for pin in &node.pins {
         let p_world = Vec2::new(node.position.x + pin.offset.x, node.position.y + pin.offset.y);
@@ -1902,16 +2699,19 @@ fn paint_node(
             BorderStyle::Solid,
         ));
 
-        // Pin names inside multi-pin DIP ICs and panels (>= 11px; hidden below zoom 0.78);
-        // a device's single `bus` pin needs no name.
-        if is_dip_ic && z >= 0.78 && pin.name != "bus" {
+        // Pin names inside multi-pin DIP ICs and panels (scaled smoothly at every zoom).
+        if is_dip_ic && !paints_integrated_pins && pin.name != "bus" {
             let label = if pin.width > 1 {
                 format!("{}[{}]", pin.name, pin.width)
             } else {
                 pin.name.clone()
             };
-            let font_sz = (11.0 * z.clamp(0.95, 1.2)).max(theme::T11);
-            let inset = (w * 0.12).max(9.0 * z);
+            let font_sz = 10.5 * z;
+            let inset = if is_panel {
+                8.0 * z
+            } else {
+                (w * 0.09).clamp(3.0 * z, 9.0 * z) + 5.0 * z
+            };
             let col = theme::rgba_hex(theme::SILK_DIM, node.alpha);
             if pin.offset.x <= 1.0 {
                 let extra = if pin.name.eq_ignore_ascii_case("clk") { 7.0 * z } else { 0.0 };
@@ -1925,16 +2725,33 @@ fn paint_node(
                     col,
                 );
             } else if (pin.offset.x - node.size.x).abs() <= 1.5 {
-                let approx_w = (label.len() as f32) * font_sz * 0.62;
-                paint_mono_text(
-                    window,
-                    cx,
-                    label,
-                    point(px(sp.x.as_f32() - approx_w - inset), px(sp.y.as_f32() - font_sz * 0.58)),
-                    font_sz,
-                    FontWeight::MEDIUM,
-                    col,
-                );
+                let y = sp.y.as_f32() - font_sz * 0.58;
+                if font_sz < 3.5 {
+                    let est_w = (label.chars().count().max(1) as f32) * font_sz * 0.55;
+                    gate_shapes::paint_micro_text_bar(
+                        window,
+                        point(px(sp.x.as_f32() - est_w - inset), px(y)),
+                        est_w,
+                        font_sz,
+                        col,
+                    );
+                } else {
+                    let shaped = gate_shapes::shape_line_cached(
+                        window,
+                        label.into(),
+                        font_sz,
+                        theme::mono_font(FontWeight::MEDIUM),
+                        col,
+                    );
+                    let _ = shaped.paint(
+                        point(px(sp.x.as_f32() - shaped.width.as_f32() - inset), px(y)),
+                        px(font_sz * 1.2),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
             }
         }
     }
@@ -1956,22 +2773,23 @@ pub(crate) struct HoverReadout {
     pub action_hint: &'static str,
 }
 
-/// Build the live Pin/Wire/Node hover readout data.
-pub(crate) fn describe_hover_target(
+/// Build the live Pin/Wire/Node hover readout data using a precomputed contention set.
+fn describe_hover_target_with_contended(
     ctrl: &crate::controller::GameController,
     hovered_pin: Option<PinId>,
     hovered_node: Option<NodeId>,
     hovered_wire: Option<WireId>,
+    contended: Option<&BTreeSet<PinId>>,
 ) -> Option<HoverReadout> {
     if let Some(pin_id) = hovered_pin {
         let node = ctrl.board_graph().node(pin_id.node)?;
         let pin = node.pins.get(pin_id.index as usize)?;
         let val = ctrl.live_pin_value(pin_id);
-        let (accent_hex, _, _) = signal_hex_for_vec(
-            val.as_ref(),
-            pin.width,
-            contended_sinks(ctrl.board_graph()).contains(&pin_id),
-        );
+        let is_contended = match contended {
+            Some(set) => set.contains(&pin_id),
+            None => contended_sinks(ctrl.board_graph()).contains(&pin_id),
+        };
+        let (accent_hex, _, _) = signal_hex_for_vec(val.as_ref(), pin.width, is_contended);
         let kind_tag = match pin.dir {
             PortDir::Input => "IN",
             PortDir::Output => "OUT",
@@ -2001,11 +2819,11 @@ pub(crate) fn describe_hover_target(
         let val = ctrl
             .live_pin_value(wire.from)
             .or_else(|| ctrl.live_pin_value(wire.to));
-        let (accent_hex, _, _) = signal_hex_for_vec(
-            val.as_ref(),
-            wire.width,
-            contended_sinks(ctrl.board_graph()).contains(&wire.to),
-        );
+        let is_contended = match contended {
+            Some(set) => set.contains(&wire.to),
+            None => contended_sinks(ctrl.board_graph()).contains(&wire.to),
+        };
+        let (accent_hex, _, _) = signal_hex_for_vec(val.as_ref(), wire.width, is_contended);
         let src_name = ctrl
             .board_graph()
             .node(wire.from.node)
@@ -2116,12 +2934,21 @@ pub(crate) fn describe_hover_target(
                         index: idx as u16,
                     })
                 });
+            let name = ctrl
+                .custom_component_def(comp_ref)
+                .map(|d| d.display_name.as_str())
+                .unwrap_or(&comp_ref.id.0);
+            let hint = if ctrl.is_user_custom_component(comp_ref) {
+                "Click to rename or edit definition · Drag to move"
+            } else {
+                "Drag to move · Delete removes"
+            };
             (
                 "IC",
-                format!("{} {}", comp_ref.id.0, node.label),
+                format!("{name} {}", node.label),
                 out_val.as_ref().map_or(1, LogicVec::width),
                 out_val,
-                "Drag to move · Delete removes",
+                hint,
             )
         }
     };
@@ -2138,12 +2965,28 @@ pub(crate) fn describe_hover_target(
     })
 }
 
-fn render_hover_pill(readout: Option<HoverReadout>) -> Option<impl IntoElement> {
+/// Build the live Pin/Wire/Node hover readout data (for callers without cached geometry).
+#[cfg(test)]
+pub(crate) fn describe_hover_target(
+    ctrl: &crate::controller::GameController,
+    hovered_pin: Option<PinId>,
+    hovered_node: Option<NodeId>,
+    hovered_wire: Option<WireId>,
+) -> Option<HoverReadout> {
+    describe_hover_target_with_contended(ctrl, hovered_pin, hovered_node, hovered_wire, None)
+}
+
+fn render_hover_pill(readout: Option<HoverReadout>, exit_pill_visible: bool) -> Option<impl IntoElement> {
     let info = readout?;
+    let top_y = if exit_pill_visible {
+        OVERLAY_INSET + 46.0
+    } else {
+        OVERLAY_INSET
+    };
     Some(
         div()
             .absolute()
-            .top(px(OVERLAY_INSET))
+            .top(px(top_y))
             .right(px(OVERLAY_INSET))
             .h_flex()
             .gap_2()
@@ -2297,7 +3140,8 @@ fn render_floating_controls(
     // The blueprint toggle appears only once the hint revealed a ghost for this level.
     let ghost_shown = {
         let ui = ui_state.read(cx);
-        let has_ghost = app.controller.ghost_blueprint_active()
+        let has_ghost = app.controller.editing_component().is_none()
+            && app.controller.ghost_blueprint_active()
             && ui
                 .ghost
                 .as_ref()
@@ -2430,6 +3274,21 @@ fn render_floating_controls(
             )
         })
         .child(toolbar_divider())
+        .child({
+            let is_fs = app.is_fullscreen_target(&FullscreenTarget::Board);
+            tool_btn(
+                "flt-fullscreen",
+                if is_fs { IconName::Minimize } else { IconName::Maximize },
+                if is_fs { "Exit fullscreen board" } else { "Fullscreen board" },
+                Some("shift-cmd-f"),
+                true,
+                is_fs,
+            )
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.toggle_fullscreen_target(FullscreenTarget::Board, cx);
+            }))
+        })
+        .child(toolbar_divider())
         .child(
             tool_btn(
                 "flt-help",
@@ -2551,6 +3410,118 @@ fn render_wiring_chip(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Optio
     )
 }
 
+/// Bottom-right selection action bar: lets the player extract selected logic into a reusable
+/// component (`Make Component`) or delete the selection.
+fn render_selection_actions(app: &BitLevelApp, cx: &mut Context<BitLevelApp>) -> Option<impl IntoElement> {
+    if !app.controller.board_takes_edits() || app.controller.wiring_from_pin.is_some() {
+        return None;
+    }
+    let count = app.controller.selected.len();
+    if count == 0 {
+        return None;
+    }
+    let extract_check = app.controller.can_extract_selection_to_component();
+    let can_extract = extract_check.is_ok();
+    let disabled_reason = extract_check.err().unwrap_or("");
+    let count_label = if count == 1 {
+        "1 selected".to_string()
+    } else {
+        format!("{count} selected")
+    };
+
+    Some(
+        div()
+            .id("selection-actions-bar")
+            .absolute()
+            .bottom(px(OVERLAY_INSET))
+            .right(px(OVERLAY_INSET))
+            .h_flex()
+            .items_center()
+            .gap_1p5()
+            .p_1()
+            .pl_2p5()
+            .rounded(px(6.0))
+            .bg(rgb(FLOAT_FILL))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(theme::T11))
+                    .text_color(rgb(theme::INK_2))
+                    .child(count_label),
+            )
+            .child({
+                let btn = crate::materials::plate_button(
+                    "sel-make-component",
+                    "Make Component",
+                    crate::materials::PlateKind::Secondary,
+                    false,
+                )
+                .h(px(26.0))
+                .px_2p5()
+                .rounded(px(4.0))
+                .text_size(px(theme::T13))
+                .when(!can_extract, |b| b.opacity(0.45).cursor(CursorStyle::Arrow));
+                if can_extract {
+                    btn.on_click(cx.listener(|app, _, _, cx| {
+                        match app.controller.extract_selection_to_component(None) {
+                            Ok(comp_ref) => {
+                                let name = app
+                                    .controller
+                                    .custom_component_def(&comp_ref)
+                                    .map(|d| d.display_name.as_str())
+                                    .unwrap_or(&comp_ref.id.0);
+                                app.set_status(
+                                    format!(
+                                        "Created {name} — click it to rename or edit definition."
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                            }
+                            Err(err) => app.set_status(err, true, cx),
+                        }
+                        cx.notify();
+                    }))
+                } else {
+                    btn.tooltip(move |w, cx| crate::mission_bar::tooltip(disabled_reason, None, w, cx))
+                }
+            })
+            .when(count == 1, |bar| {
+                let single_id = app.controller.selected.first().copied();
+                bar.when_some(single_id, |b, id| {
+                    b.child(
+                        tool_btn(
+                            "sel-fullscreen",
+                            IconName::Maximize,
+                            "Fullscreen selected node",
+                            Some("shift-cmd-f"),
+                            true,
+                            false,
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.enter_fullscreen_target(FullscreenTarget::Node(id), cx);
+                        })),
+                    )
+                })
+            })
+            .child(
+                tool_btn(
+                    "sel-delete",
+                    IconName::Delete,
+                    "Delete selection",
+                    Some("delete"),
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.controller.delete_selected();
+                    cx.notify();
+                })),
+            ),
+    )
+}
+
 fn render_synth_error(app: &BitLevelApp) -> Option<impl IntoElement> {
     if app.controller.bench_mode != BenchMode::VerilogHw {
         return None;
@@ -2593,123 +3564,177 @@ pub fn render(
     let ui_state = ui_state(window, cx);
     let now = Instant::now();
     let device = board_device::snapshot(&app.controller);
+    let fast_frozen = app.is_fast_run_active();
+
+    let board_rev = app.controller.board_revision();
+    let editing_tag = app.controller.editing_component().map(|c| c.display_tag());
+    let context_key = format!(
+        "{}::{:?}::{:?}::{:?}",
+        app.controller.active_level_id.0,
+        app.controller.active_sandbox_idx,
+        app.controller.bench_mode,
+        editing_tag
+    );
+
+    // 0. Ensure static board geometry (wire routes, AABBs, depths, contention, bus pill anchors)
+    // is built once per `(board_revision, context_key)` rather than every frame.
+    let geom: Rc<CachedBoardGeometry> = {
+        let existing = ui_state.read(cx).cached_geometry.as_ref().and_then(|g| {
+            (g.board_revision == board_rev && g.context_key == context_key).then(|| Rc::clone(g))
+        });
+        if let Some(g) = existing {
+            g
+        } else {
+            let built = Rc::new(build_board_geometry(
+                app.controller.board_graph(),
+                board_rev,
+                context_key.clone(),
+            ));
+            ui_state.update(cx, |s, _| {
+                s.cached_geometry = Some(Rc::clone(&built));
+                s.cached_snapshot = None;
+            });
+            built
+        }
+    };
 
     // 1. Prune selections, detect wire signal transitions for edge-sweep, and detect VHW node materializations
-    let needs_anim_frame = {
+    let needs_anim_frame = if fast_frozen {
+        false
+    } else {
         let ctrl = &app.controller;
-        let graph = ctrl.board_graph();
-        let valid_ids: BTreeSet<NodeId> = graph.nodes.iter().map(|n| n.id).collect();
-        let valid_wires: BTreeSet<WireId> = graph.wires.iter().map(|w| w.id).collect();
-        let context_key = format!(
-            "{}::{:?}::{:?}",
-            ctrl.active_level_id.0, ctrl.active_sandbox_idx, ctrl.bench_mode
-        );
-        // A machine built from nodes is fitted into view like a mission machine.
-        let fit_on_open = device.is_some() || (ctrl.is_layered() && !ctrl.layer.nodes.is_empty());
+        let sim_rev = ctrl.sim_revision();
+        let fit_on_open = device.is_some()
+            || ctrl.editing_component().is_some()
+            || (ctrl.is_layered() && !ctrl.layer.nodes.is_empty());
         let reduce_motion = theme::reduce_motion();
         let pulse_new_wires = ctrl.bench_mode == BenchMode::Build;
-        let contended = contended_sinks(graph);
-
-        let mut current_wire_states: BTreeMap<WireId, (u32, bool)> = BTreeMap::new();
-        for w in &graph.wires {
-            let val = ctrl
-                .live_pin_value(w.from)
-                .or_else(|| ctrl.live_pin_value(w.to));
-            let (col, is_high, _) =
-                signal_hex_for_vec(val.as_ref(), w.width, contended.contains(&w.to));
-            current_wire_states.insert(w.id, (col, is_high));
-        }
-        let wire_depths = compute_wire_depths(graph);
-
         let vhw_keys: Option<&BTreeMap<NodeId, u64>> = if ctrl.bench_mode == BenchMode::VerilogHw {
             ctrl.synth_layout.as_ref().map(|sl| &sl.stable_keys)
         } else {
             None
         };
 
-        ui_state.update(cx, |s, _| {
-            if let Some(wid) = s.selected_wire
-                && !valid_wires.contains(&wid)
-            {
-                s.selected_wire = None;
-            }
-            if let Some(wid) = s.hovered_wire
-                && !valid_wires.contains(&wid)
-            {
-                s.hovered_wire = None;
-            }
+        let ui_read = ui_state.read(cx);
+        let context_changed = ui_read.last_graph_context != context_key;
+        // Wire values only change with the sim revision (ticks, inputs, scrub) or the board itself;
+        // animation frames in between just age the running pulses.
+        let values_changed = context_changed
+            || ui_read.last_edge_board_rev != board_rev
+            || ui_read.last_edge_sim_rev != sim_rev;
+        let need_edge_scan = values_changed
+            || !ui_read.transitions.is_empty()
+            || !ui_read.node_materializations.is_empty();
 
-            if s.last_graph_context != context_key {
-                s.last_graph_context = context_key;
-                s.prev_wire_states = current_wire_states;
-                s.transitions.clear();
-                s.node_materializations.clear();
-                s.prev_stable_keys = vhw_keys
-                    .map(|m| m.values().copied().collect())
-                    .unwrap_or_default();
-                s.autofit_pending = fit_on_open;
-                s.show_help = false;
-                s.ghost_hidden = false;
-                return false;
-            }
-
-            // Value changes (and, in Build mode, freshly connected wires) send a pulse down the
-            // wire, staggered by topological depth so it visibly propagates gate by gate.
-            if !reduce_motion {
-                for (&wid, &(new_col, new_high)) in &current_wire_states {
-                    let old = match s.prev_wire_states.get(&wid) {
-                        Some(&prev) => Some(prev),
-                        None if pulse_new_wires => Some((SIG_UNKNOWN, false)),
-                        None => None,
-                    };
-                    if let Some((old_col, old_high)) = old
-                        && (old_col != new_col || old_high != new_high)
-                    {
-                        let depth = wire_depths.get(&wid).copied().unwrap_or(0) as u64;
-                        let start = now + Duration::from_millis(depth * STAGE_SWEEP_DELAY_MS);
-                        s.transitions.insert(
-                            wid,
-                            WireTransition {
-                                old_color_hex: old_col,
-                                start,
-                            },
+        if !need_edge_scan
+            && ui_read.selected_wire.is_none_or(|w| geom.valid_wires.contains(&w))
+            && ui_read.hovered_wire.is_none_or(|w| geom.valid_wires.contains(&w))
+        {
+            false
+        } else {
+            let current_wire_states: Option<BTreeMap<WireId, (u32, bool)>> = values_changed.then(|| {
+                geom.wire_routes
+                    .iter()
+                    .map(|wr| {
+                        let val = ctrl
+                            .live_pin_value(wr.from_pin)
+                            .or_else(|| ctrl.live_pin_value(wr.to_pin));
+                        let (col, is_high, _) = signal_hex_for_vec(
+                            val.as_ref(),
+                            wr.width,
+                            geom.contended.contains(&wr.to_pin),
                         );
-                    }
-                }
-            }
-            s.prev_wire_states = current_wire_states;
-
-            // Prune finished or removed wire transitions
-            s.transitions.retain(|wid, tr| {
-                valid_wires.contains(wid) && now < tr.start + WIRE_PULSE
+                        (wr.wire_id, (col, is_high))
+                    })
+                    .collect()
             });
 
-            // Detect newly synthesized nodes in VHW mode for 200ms materialize animation
-            if let Some(keys) = vhw_keys {
-                if !reduce_motion && !s.prev_stable_keys.is_empty() {
-                    for (&nid, &key) in keys {
-                        if !s.prev_stable_keys.contains(&key) {
-                            s.node_materializations.entry(nid).or_insert(now);
+            ui_state.update(cx, |s, _| {
+                if let Some(wid) = s.selected_wire
+                    && !geom.valid_wires.contains(&wid)
+                {
+                    s.selected_wire = None;
+                }
+                if let Some(wid) = s.hovered_wire
+                    && !geom.valid_wires.contains(&wid)
+                {
+                    s.hovered_wire = None;
+                }
+
+                s.last_edge_board_rev = board_rev;
+                s.last_edge_sim_rev = sim_rev;
+
+                if let Some(current_wire_states) = current_wire_states {
+                    if s.last_graph_context != context_key {
+                        s.last_graph_context = context_key;
+                        s.prev_wire_states = current_wire_states;
+                        s.transitions.clear();
+                        s.node_materializations.clear();
+                        s.prev_stable_keys = vhw_keys
+                            .map(|m| m.values().copied().collect())
+                            .unwrap_or_default();
+                        s.autofit_pending = fit_on_open;
+                        s.show_help = false;
+                        s.ghost_hidden = false;
+                        s.cached_snapshot = None;
+                        return false;
+                    }
+
+                    if !reduce_motion {
+                        for (&wid, &(new_col, new_high)) in &current_wire_states {
+                            let old = match s.prev_wire_states.get(&wid) {
+                                Some(&prev) => Some(prev),
+                                None if pulse_new_wires => Some((SIG_UNKNOWN, false)),
+                                None => None,
+                            };
+                            if let Some((old_col, old_high)) = old
+                                && (old_col != new_col || old_high != new_high)
+                            {
+                                let depth = geom.wire_depths.get(&wid).copied().unwrap_or(0) as u64;
+                                let start = now + Duration::from_millis(depth * STAGE_SWEEP_DELAY_MS);
+                                s.transitions.insert(
+                                    wid,
+                                    WireTransition {
+                                        old_color_hex: old_col,
+                                        start,
+                                    },
+                                );
+                            }
                         }
                     }
-                }
-                s.prev_stable_keys = keys.values().copied().collect();
-            } else {
-                s.prev_stable_keys.clear();
-                s.node_materializations.clear();
-            }
-            let mat_dur = Duration::from_millis(MATERIALIZE_DURATION_MS);
-            s.node_materializations
-                .retain(|nid, started| valid_ids.contains(nid) && now < *started + mat_dur);
+                    s.prev_wire_states = current_wire_states;
 
-            !s.transitions.is_empty() || !s.node_materializations.is_empty()
-        })
+                    if let Some(keys) = vhw_keys {
+                        if !reduce_motion && !s.prev_stable_keys.is_empty() {
+                            for (&nid, &key) in keys {
+                                if !s.prev_stable_keys.contains(&key) {
+                                    s.node_materializations.entry(nid).or_insert(now);
+                                }
+                            }
+                        }
+                        s.prev_stable_keys = keys.values().copied().collect();
+                    } else {
+                        s.prev_stable_keys.clear();
+                        s.node_materializations.clear();
+                    }
+                }
+
+                s.transitions.retain(|wid, tr| {
+                    geom.valid_wires.contains(wid) && now < tr.start + WIRE_PULSE
+                });
+                let mat_dur = Duration::from_millis(MATERIALIZE_DURATION_MS);
+                s.node_materializations
+                    .retain(|nid, started| geom.valid_ids.contains(nid) && now < *started + mat_dur);
+
+                !s.transitions.is_empty() || !s.node_materializations.is_empty()
+            })
+        }
     };
 
     app.controller.prune_selection();
 
     // Event-driven animation: only request frames while a pulse, materialize or the device animates.
-    if needs_anim_frame || device.as_ref().is_some_and(DeviceSnapshot::is_animating) {
+    if !fast_frozen && (needs_anim_frame || device.as_ref().is_some_and(DeviceSnapshot::is_animating)) {
         window.request_animation_frame();
     }
 
@@ -2731,14 +3756,14 @@ pub fn render(
     };
 
     // Build the hint's ghost blueprint once per level, the first time the player reveals it.
-    if app.controller.ghost_blueprint_active() {
+    if app.controller.editing_component().is_none() && app.controller.ghost_blueprint_active() {
         let level = &app.controller.active_level_id.0;
         if ui_state.read(cx).ghost.as_ref().is_none_or(|(id, _)| id != level) {
             let ghost = app.controller.active_level().and_then(|spec| {
                 crate::verilog_layout::ghost_blueprint(
                     spec,
                     &app.controller.schematic,
-                    &app.controller.build_component_library(),
+                    app.controller.component_library(),
                 )
             });
             let level = level.clone();
@@ -2746,7 +3771,69 @@ pub fn render(
         }
     }
 
-    let snapshot = build_paint_snapshot(app, ui_state.read(cx), active_verilog_line, device, now);
+    let snapshot: Rc<CanvasPaintSnapshot> = {
+        let ui_ref = ui_state.read(cx);
+        let keyboard_texts: Vec<(NodeId, String)> = geom
+            .keyboard_node_ids
+            .iter()
+            .map(|&nid| (nid, format_keyboard_readout(app, nid)))
+            .collect();
+        let sim_token = if fast_frozen {
+            0
+        } else {
+            app.controller.sim_revision().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ app.controller.pulse_tick
+                ^ app.controller.scrub_cycle.unwrap_or(u64::MAX)
+        };
+        let key = SnapshotCacheKey {
+            board_revision: board_rev,
+            fast_frozen,
+            sim_token,
+            machine_outputs_len: if fast_frozen { 0 } else { app.controller.machine_outputs.len() },
+            selected: app.controller.selected.iter().copied().collect(),
+            hovered_pin: ui_ref.hovered_pin,
+            hovered_node: ui_ref.hovered_node,
+            hovered_wire: ui_ref.hovered_wire,
+            selected_wire: ui_ref.selected_wire,
+            wiring_from: app.controller.wiring_from_pin,
+            active_verilog_line,
+            keyboard_texts,
+            dock_dragging: app.dock_drag.as_ref().is_some_and(|d| d.is_dragging),
+            vhw_halted: app.controller.bench_mode == BenchMode::VerilogHw
+                && app.controller.synth_error.is_some(),
+            ghost_active: app.controller.editing_component().is_none()
+                && app.controller.ghost_blueprint_active(),
+            ghost_hidden: ui_ref.ghost_hidden,
+            has_device: device.is_some(),
+        };
+        let can_reuse = !needs_anim_frame
+            && !key.dock_dragging
+            // Snapshot is world-space: panning needs no rebuild.
+            && matches!(ui_ref.drag_mode, DragMode::None | DragMode::Panning { .. })
+            && app.controller.wiring_from_pin.is_none()
+            && (fast_frozen || !app.controller.sim_running)
+            && !device.as_ref().is_some_and(DeviceSnapshot::is_animating);
+        if can_reuse
+            && let Some((cached_key, cached_snap)) = &ui_ref.cached_snapshot
+            && *cached_key == key
+        {
+            Rc::clone(cached_snap)
+        } else {
+            let built = Rc::new(build_paint_snapshot(
+                app,
+                ui_ref,
+                &geom,
+                active_verilog_line,
+                device,
+                now,
+            ));
+            if can_reuse {
+                ui_state.update(cx, |s, _| s.cached_snapshot = Some((key, Rc::clone(&built))));
+            }
+            built
+        }
+    };
+    let paint_vp = app.controller.viewport;
     let (
         bounds_cell,
         canvas_focus,
@@ -2796,7 +3883,13 @@ pub fn render(
     let hover_readout = if drag_mode_active || app.dock_drag.is_some() {
         None
     } else {
-        describe_hover_target(&app.controller, hovered_pin, hovered_node, hovered_wire)
+        describe_hover_target_with_contended(
+            &app.controller,
+            hovered_pin,
+            hovered_node,
+            hovered_wire,
+            Some(&geom.contended),
+        )
     };
 
     let canvas_cursor = if app.dock_drag.as_ref().is_some_and(|d| d.is_dragging) {
@@ -2992,13 +4085,24 @@ pub fn render(
                 }
 
                 // 4. Wire hit: select wire, or double-click wire to delete immediately
-                if let Some(wire_id) = hit_test_wire(
-                    app.controller.board_graph(),
-                    ev.position,
-                    vp,
-                    bounds.origin,
-                    WIRE_HIT_THRESHOLD_PX,
-                ) {
+                let wire_hit = if let Some(cached) = ui_down.read(cx).cached_geometry.as_ref() {
+                    hit_test_cached_wire(
+                        &cached.wire_routes,
+                        ev.position,
+                        vp,
+                        bounds.origin,
+                        WIRE_HIT_THRESHOLD_PX,
+                    )
+                } else {
+                    hit_test_wire(
+                        app.controller.board_graph(),
+                        ev.position,
+                        vp,
+                        bounds.origin,
+                        WIRE_HIT_THRESHOLD_PX,
+                    )
+                };
+                if let Some(wire_id) = wire_hit {
                     app.controller.clear_selection();
                     if ev.click_count >= 2 && editable {
                         app.controller.delete_wire(wire_id);
@@ -3077,13 +4181,24 @@ pub fn render(
                 let bounds = ui_right.read(cx).canvas_bounds.get();
                 let vp = app.controller.viewport;
 
-                if let Some(wire_id) = hit_test_wire(
-                    app.controller.board_graph(),
-                    ev.position,
-                    vp,
-                    bounds.origin,
-                    WIRE_HIT_THRESHOLD_PX,
-                ) {
+                let wire_hit = if let Some(cached) = ui_right.read(cx).cached_geometry.as_ref() {
+                    hit_test_cached_wire(
+                        &cached.wire_routes,
+                        ev.position,
+                        vp,
+                        bounds.origin,
+                        WIRE_HIT_THRESHOLD_PX,
+                    )
+                } else {
+                    hit_test_wire(
+                        app.controller.board_graph(),
+                        ev.position,
+                        vp,
+                        bounds.origin,
+                        WIRE_HIT_THRESHOLD_PX,
+                    )
+                };
+                if let Some(wire_id) = wire_hit {
                     app.controller.delete_wire(wire_id);
                     ui_right.update(cx, |s, _| {
                         s.selected_wire = None;
@@ -3113,33 +4228,64 @@ pub fn render(
             let bounds = ui_move.read(cx).canvas_bounds.get();
             let vp = app.controller.viewport;
             let drag = ui_move.read(cx).drag_mode.clone();
-
-            let hovered_pin = hit_test_pin(
-                app.controller.board_graph(),
-                ev.position,
-                vp,
-                bounds.origin,
-                PIN_HIT_RADIUS_PX,
-            );
             let world_pt = screen_to_world(ev.position, vp, bounds.origin);
-            let hovered_node = if hovered_pin.is_some() {
-                None
-            } else {
-                hit_test_node(app.controller.board_graph(), world_pt)
-            };
-            let hovered_wire = if hovered_pin.is_some() || hovered_node.is_some() {
-                None
-            } else {
-                hit_test_wire(
-                    app.controller.board_graph(),
-                    ev.position,
-                    vp,
-                    bounds.origin,
-                    WIRE_HIT_THRESHOLD_PX,
-                )
+            let is_wiring = app.controller.wiring_from_pin.is_some();
+
+            // Skip all hover hit-testing while actively panning, dragging nodes, marquee-selecting,
+            // or resizing; during wiring only pin hit-testing is needed for snap feedback.
+            let (hovered_pin, hovered_node, hovered_wire) = match &drag {
+                DragMode::Panning { .. }
+                | DragMode::DraggingNodes { .. }
+                | DragMode::BoxSelecting { .. }
+                | DragMode::Resizing { .. } => (None, None, None),
+                DragMode::Wiring { .. } => {
+                    let pin = hit_test_pin(
+                        app.controller.board_graph(),
+                        ev.position,
+                        vp,
+                        bounds.origin,
+                        PIN_HIT_RADIUS_PX,
+                    );
+                    (pin, None, None)
+                }
+                DragMode::None => {
+                    let pin = hit_test_pin(
+                        app.controller.board_graph(),
+                        ev.position,
+                        vp,
+                        bounds.origin,
+                        PIN_HIT_RADIUS_PX,
+                    );
+                    if pin.is_some() || is_wiring {
+                        (pin, None, None)
+                    } else if let Some(node) = hit_test_node(app.controller.board_graph(), world_pt)
+                    {
+                        (None, Some(node), None)
+                    } else {
+                        let wire = if let Some(cached) = ui_move.read(cx).cached_geometry.as_ref()
+                        {
+                            hit_test_cached_wire(
+                                &cached.wire_routes,
+                                ev.position,
+                                vp,
+                                bounds.origin,
+                                WIRE_HIT_THRESHOLD_PX,
+                            )
+                        } else {
+                            hit_test_wire(
+                                app.controller.board_graph(),
+                                ev.position,
+                                vp,
+                                bounds.origin,
+                                WIRE_HIT_THRESHOLD_PX,
+                            )
+                        };
+                        (None, None, wire)
+                    }
+                }
             };
 
-            let mut needs_redraw = app.controller.wiring_from_pin.is_some();
+            let mut needs_redraw = is_wiring;
             let editable = app.controller.board_takes_edits();
 
             match drag {
@@ -3158,13 +4304,9 @@ pub fn render(
                             if !moved {
                                 app.controller.begin_drag_snapshot();
                             }
-                            for (nid, grab_offset) in &nodes {
-                                let target = Vec2::new(
-                                    world_pt.x - grab_offset.x,
-                                    world_pt.y - grab_offset.y,
-                                );
-                                app.controller.move_node_live(*nid, target);
-                            }
+                            app.controller.move_nodes_live(nodes.iter().map(|(nid, off)| {
+                                (*nid, Vec2::new(world_pt.x - off.x, world_pt.y - off.y))
+                            }));
                             if !moved {
                                 ui_move.update(cx, |s, _| {
                                     s.drag_mode = DragMode::DraggingNodes {
@@ -3494,9 +4636,10 @@ pub fn render(
                 _ => {}
             }
         }))
-        .on_modifiers_changed(cx.listener(move |app, ev: &ModifiersChangedEvent, window, _| {
+        .on_modifiers_changed(cx.listener(move |app, ev: &ModifiersChangedEvent, window, cx| {
             if focus_mods.is_focused(window) {
                 crate::system_board::modifiers(app, ev.modifiers);
+                cx.notify();
             }
         }))
         .on_key_up(cx.listener(move |app, ev: &KeyUpEvent, window, cx| {
@@ -3505,6 +4648,7 @@ pub fn render(
             }
             if crate::system_board::key(app, &ev.keystroke.key, ev.keystroke.modifiers, false) {
                 cx.stop_propagation();
+                cx.notify();
                 return;
             }
             if app.controller.key_event(&ev.keystroke.key, false) {
@@ -3521,7 +4665,7 @@ pub fn render(
                     bounds_cell.set(bounds);
                 },
                 move |bounds, _prepaint, window, cx| {
-                    paint_schematic_canvas(bounds, &snapshot, window, cx);
+                    paint_schematic_canvas(bounds, paint_vp, &snapshot, window, cx);
                 },
             )
             .size_full(),
@@ -3574,8 +4718,8 @@ pub fn render(
                     s.placement_seq = s.placement_seq.wrapping_add(1);
                     (s.canvas_bounds.get(), s.dock_bounds.get(), seq)
                 });
-                let lib = app.controller.build_component_library();
-                let (node_size, _) = default_geometry_for_kind(&drag.kind, &lib);
+                let lib = app.controller.component_library();
+                let (node_size, _) = default_geometry_for_kind(&drag.kind, lib);
 
                 if drag.is_dragging {
                     if canvas_bounds.contains(&ev.position) && !dock_bounds.contains(&ev.position) {
@@ -3585,11 +4729,25 @@ pub fn render(
                             canvas_bounds.origin,
                             node_size,
                         );
-                        app.controller.place_component_at(drag.kind, drop_pos);
+                        if let SchematicNodeKind::CustomComponent(comp_ref) = &drag.kind {
+                            if let Err(err) =
+                                app.controller.place_custom_component(comp_ref.clone(), drop_pos)
+                            {
+                                app.set_status(err, true, cx);
+                            }
+                        } else {
+                            app.controller.place_component_at(drag.kind, drop_pos);
+                        }
                     }
                 } else {
                     let pos = next_placement_world_pos(app.controller.viewport, canvas_bounds, seq);
-                    app.controller.place_component_at(drag.kind, pos);
+                    if let SchematicNodeKind::CustomComponent(comp_ref) = &drag.kind {
+                        if let Err(err) = app.controller.place_custom_component(comp_ref.clone(), pos) {
+                            app.set_status(err, true, cx);
+                        }
+                    } else {
+                        app.controller.place_component_at(drag.kind, pos);
+                    }
                 }
                 cx.notify();
             }),
@@ -3611,10 +4769,11 @@ pub fn render(
         .child(interactive_canvas)
         .children(overlays)
         .child(render_floating_controls(app, ui_state, cx))
+        .children(render_selection_actions(app, cx))
         .children(render_help_popover(show_help))
         .children(render_wiring_chip(app, cx))
         .children(render_synth_error(app))
-        .children(render_hover_pill(hover_readout))
+        .children(render_hover_pill(hover_readout, app.fullscreen_target().is_some()))
         .into_any_element()
 }
 
@@ -3939,6 +5098,181 @@ mod tests {
         assert_eq!(wire_hud.value_text, "1");
         assert_eq!(wire_hud.state_label, "high");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn bus_pills_never_overlap_each_other_on_dense_memory_bus() {
+        let hub_pin = PinId { node: NodeId(99), index: 0 };
+        let make_wire = |idx: u32, y: f32| {
+            let points_world = vec![
+                Vec2::new(192.0, y),
+                Vec2::new(264.0, y),
+                Vec2::new(264.0, 512.0),
+                Vec2::new(288.0, 512.0),
+            ];
+            let aabb = polyline_aabb(&points_world);
+            WirePaintItem {
+                from_pin: PinId { node: NodeId(idx), index: 0 },
+                to_pin: hub_pin,
+                points_world,
+                aabb,
+                width: 32,
+                color_hex: theme::SIG_BUS,
+                is_high_z: false,
+                hovered: false,
+                selected: false,
+                bus_label: Some("[32b]".to_string()),
+                pulse: None,
+            }
+        };
+        let wires = vec![
+            make_wire(1, 576.0),
+            make_wire(2, 688.0),
+            make_wire(3, 800.0),
+            make_wire(4, 888.0),
+        ];
+        let pills = place_bus_pills(&wires, &[]);
+        assert_eq!(pills.len(), 4);
+        let sz = gate_shapes::bus_pill_world_size("[32b]");
+        for i in 0..pills.len() {
+            for j in (i + 1)..pills.len() {
+                let a = (
+                    pills[i].center_world.x - sz.x * 0.5,
+                    pills[i].center_world.y - sz.y * 0.5,
+                    pills[i].center_world.x + sz.x * 0.5,
+                    pills[i].center_world.y + sz.y * 0.5,
+                );
+                let b = (
+                    pills[j].center_world.x - sz.x * 0.5,
+                    pills[j].center_world.y - sz.y * 0.5,
+                    pills[j].center_world.x + sz.x * 0.5,
+                    pills[j].center_world.y + sz.y * 0.5,
+                );
+                assert!(
+                    !rect_overlaps_padded(a, b, 1.0),
+                    "pills {i} and {j} overlap: {:?} vs {:?}",
+                    pills[i].center_world,
+                    pills[j].center_world
+                );
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn doom_board_geometry_cache_and_steady_state_prep_under_1ms() {
+        let dir = std::env::temp_dir().join(format!(
+            "bitlevel_perf_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = bitlevel_curriculum::ProgressStore::at_path(dir.join("save.json"));
+        let mut ctrl = crate::controller::GameController::with_progress_store(store);
+        ctrl.select_sandbox(4);
+        ctrl.load_reference_solution();
+        assert!(ctrl.synth_error.is_none(), "{:?}", ctrl.synth_error);
+
+        let graph = ctrl.board_graph();
+        assert!(
+            graph.nodes.len() > 100 && graph.wires.len() > 200,
+            "expected large Doom CPU board, got {} nodes / {} wires",
+            graph.nodes.len(),
+            graph.wires.len()
+        );
+
+        let t0 = std::time::Instant::now();
+        let geom = build_board_geometry(graph, ctrl.board_revision(), "doom".into());
+        let build_elapsed = t0.elapsed();
+        assert!(
+            build_elapsed.as_secs_f64() * 1000.0 < 100.0,
+            "one-shot board geometry + spatial bus pill build took {:.2}ms (expected < 100ms)",
+            build_elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(!geom.pill_anchors.is_empty());
+
+        // Verify frustum culling skips offscreen items on a 1200x800 viewport over the large CPU.
+        let vis_rect = (0.0_f32, 0.0_f32, 1200.0_f32, 800.0_f32);
+        let visible_nodes = graph
+            .nodes
+            .iter()
+            .filter(|n| {
+                rect_overlaps_padded(
+                    (
+                        n.position.x,
+                        n.position.y,
+                        n.position.x + n.size.x,
+                        n.position.y + n.size.y,
+                    ),
+                    vis_rect,
+                    160.0,
+                )
+            })
+            .count();
+        assert!(
+            visible_nodes < graph.nodes.len(),
+            "frustum culling should skip offscreen nodes ({visible_nodes} / {})",
+            graph.nodes.len()
+        );
+
+        // Steady-state frame simulation across 60 frames: real pointer hit-testing
+        // (`hit_test_pin` + `hit_test_node` + `hit_test_cached_wire`), viewport frustum culling,
+        // and cached snapshot `Rc::clone` MUST all stay well under 1.0 ms/frame.
+        let cached = std::rc::Rc::new(geom);
+        let vp = Viewport {
+            pan: Vec2::new(0.0, 0.0),
+            zoom: 1.0,
+        };
+        let origin = point(px(0.0), px(0.0));
+        let t_frames = std::time::Instant::now();
+        let mut sink = 0usize;
+        for f in 0..60 {
+            let cursor = point(px(200.0 + (f as f32) * 8.0), px(180.0 + (f as f32) * 5.0));
+            let world_pt = screen_to_world(cursor, vp, origin);
+            let hp = hit_test_pin(graph, cursor, vp, origin, PIN_HIT_RADIUS_PX);
+            let hn = if hp.is_none() {
+                hit_test_node(graph, world_pt)
+            } else {
+                None
+            };
+            let hw = if hp.is_none() && hn.is_none() {
+                hit_test_cached_wire(&cached.wire_routes, cursor, vp, origin, WIRE_HIT_THRESHOLD_PX)
+            } else {
+                None
+            };
+            let reuse = std::rc::Rc::clone(&cached);
+            let vis_wires = reuse
+                .wire_routes
+                .iter()
+                .filter(|wr| rect_overlaps_padded(wr.aabb, vis_rect, 12.0))
+                .count();
+            let vis_pills = reuse
+                .pill_anchors
+                .iter()
+                .filter(|pa| rect_overlaps_padded(pa.aabb, vis_rect, 16.0))
+                .count();
+            sink += vis_wires
+                + vis_pills
+                + usize::from(hp.is_some())
+                + usize::from(hn.is_some())
+                + usize::from(hw.is_some());
+        }
+        let per_frame_ms = (t_frames.elapsed().as_secs_f64() * 1000.0) / 60.0;
+        assert!(sink > 0);
+        assert!(
+            per_frame_ms < 1.0,
+            "steady-state frame prep + hit-test + cull took {per_frame_ms:.4}ms/frame (expected < 1ms)"
+        );
+        println!(
+            "[perf] Doom board: {} nodes, {} wires, {} pills | geom+pills={:.2}ms | culled visible={}/{} | steady_hit+cull+cache={:.4}ms/frame",
+            graph.nodes.len(),
+            graph.wires.len(),
+            cached.pill_anchors.len(),
+            build_elapsed.as_secs_f64() * 1000.0,
+            visible_nodes,
+            graph.nodes.len(),
+            per_frame_ms
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

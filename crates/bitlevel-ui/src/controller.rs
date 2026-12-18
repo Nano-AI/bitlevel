@@ -9,7 +9,7 @@ use bitlevel_core::{
     AssembledProgram, CellKind, CellMetrics, ComponentId, ComponentRef, CustomComponentDef,
     CustomIsaTable, DeviceKind, Diagnostic, EditorLanguage, LevelId, LevelMode, LevelTrack, LogicBit, LogicVec, NetId,
     Netlist, NetlistHash, NodeId, PinId, PinLayout, PlayMode, PortDir, ProtocolFrame,
-    ProtocolKind, SchematicGraph, SchematicNodeKind, SourceKind, TestResult, Vec2,
+    ProtocolKind, SchematicGraph, SchematicNodeKind, SourceKind, TestResult, TierId, Vec2,
     VerificationReport, Viewport, WaveformTrace, WireId, TINY_TAPEOUT_CELL_BUDGET,
 };
 use crate::project_file::{self, ProjectCode, ProjectFile, ProjectOrigin};
@@ -19,25 +19,33 @@ use bitlevel_curriculum::{
     fast_track::all_sandbox_presets, is_level_unlocked, level_by_id, mission_for,
     record_level_completion, reference_component_by_id, reference_library_components,
     reference_library_entries, CampaignSummary, LevelSpec, MissionBrief, ProgressStore,
-    ReferenceIcEntry, SandboxPreset, SaveBundle, VerificationSpec,
+    ReferenceIcEntry, Rv32CheckKind, SandboxPreset, SaveBundle, VerificationSpec,
 };
 use bitlevel_hdl::{
     emit_verilog_from_schematic, evaluate_mutants, export_tiny_tapeout_bundle, synthesize_verilog,
     synthesize_verilog_with_options, MutationConfig, SynthOptions, TinyTapeoutConfig,
 };
 use bitlevel_sim::{
-    compile_schematic, decode_i2c, decode_mystery, decode_pwm, decode_spi, decode_uart,
-    sample_bit_stream, verify_bl16_program, verify_pio_protocol, verify_sequential,
-    verify_truth_table, BitPioBlock, BitPioMachine, Bl16Cpu, Bl16Expectation, CanConfig,
-    ComponentLibrary, CpuMode, CpuStopReason, I2cConfig, MedalThresholds, MysteryConfig,
-    PinMapping, PioProtocolDecoder, PioProtocolSpec, PioSmConfig, PwmConfig, ShiftDir, SimConfig,
-    SimEngine, SpiConfig, UartConfig, Ws2812bConfig,
+    check_cpu_with_budgets, compile_schematic, decode_i2c, decode_mystery, decode_pwm, decode_spi,
+    decode_uart, rv32_kit::{doom_cartridge, test_kit}, sample_bit_stream, verify_bl16_program,
+    verify_pio_protocol, verify_sequential, verify_truth_table, BitPioBlock, BitPioMachine,
+    Bl16Cpu, Bl16Expectation, CanConfig, ComponentLibrary, CpuMode, CpuStopReason, DoomMachine,
+    I2cConfig, MedalThresholds, MysteryConfig, PinMapping, PioProtocolDecoder, PioProtocolSpec,
+    PioSmConfig, PwmConfig, ShiftDir, SimConfig, SimEngine, SpiConfig, TurboSim, UartConfig,
+    Ws2812bConfig,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+#[path = "controller_board.rs"]
+mod board;
+pub use board::{device_register, min_node_size, node_has_settings, note_kind};
 
 /// Idle debounce duration before live Verilog synthesis + layout runs while typing.
 const VERILOG_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -135,6 +143,21 @@ impl HardwareDisplayState {
 }
 
 /// Evaluated single column for the bottom interactive Live Visual Truth Table strip.
+/// Saved parent board state while editing a user component definition on the canvas.
+#[derive(Debug, Clone)]
+pub(super) struct EditDefinitionSession {
+    pub comp_ref: ComponentRef,
+    pub parent_schematic: SchematicGraph,
+    pub parent_layer: SchematicGraph,
+    pub parent_undo_stack: Vec<SchematicGraph>,
+    pub parent_redo_stack: Vec<SchematicGraph>,
+    pub parent_bench_mode: BenchMode,
+    pub parent_active_tab: EditorTab,
+    pub parent_selected: Vec<NodeId>,
+    pub parent_selected_node: Option<NodeId>,
+    pub parent_viewport: Viewport,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TruthTableRowEval {
     pub index: usize,
@@ -234,10 +257,22 @@ pub struct GameController {
     pub terminal_text: BTreeMap<NodeId, String>,
     /// The running machine's CPU output ports by name (`system_board`); lamps show these.
     pub machine_outputs: BTreeMap<String, LogicVec>,
-    /// Key a selected Keyboard node is holding down (released on key up or blur).
-    held_key: Option<String>,
+    /// Node and key a selected Keyboard node is holding down (released on key up or blur).
+    held_keyboard: Option<(NodeId, String)>,
     /// Setting being edited (node, field): its keystrokes share one undo step.
     setting_edit: Option<(NodeId, &'static str)>,
+    /// Incremented on undo/redo/project-import so open overlays refresh stale fields.
+    pub undo_epoch: u64,
+    /// Incremented whenever the visible board graph changes (geometry, wires, labels, files).
+    pub board_revision: u64,
+    /// Pre-built component library (reference + user components), refreshed on mutation only.
+    cached_component_lib: std::sync::Arc<ComponentLibrary>,
+    /// Hash of `verilog_source`, refreshed only when `verilog_source` changes.
+    cached_verilog_hash: u64,
+    /// Active component definition edit session (isolates the subcircuit on the canvas).
+    editing_definition: Option<EditDefinitionSession>,
+    /// Copied group of nodes and internal wires for Cmd+C / Cmd+V.
+    group_clipboard: Option<board::GroupClipboard>,
     /// Files loaded into Cartridge / RAM nodes, by [`Self::device_file_key`]. Remembered on
     /// this machine only; never saved in projects or share codes.
     pub device_files: BTreeMap<String, PathBuf>,
@@ -250,6 +285,10 @@ pub struct GameController {
     /// What a layered board shows: the circuit beside the Editor plus the layer
     /// ([`crate::board_layer::merge`]); rebuilt after every edit and synthesis.
     board_cache: SchematicGraph,
+    board_cache_circuit_nodes: usize,
+    board_cache_circuit_wires: usize,
+    board_cache_circuit_offset: Vec2,
+    board_cache_circuit_valid: bool,
 
     /// Title of the project file this bench was opened from or last saved as.
     pub project_title: Option<String>,
@@ -349,18 +388,30 @@ impl GameController {
             highlighted_synth_nodes: Vec::new(),
             terminal_text: BTreeMap::new(),
             machine_outputs: BTreeMap::new(),
-            held_key: None,
+            held_keyboard: None,
             setting_edit: None,
+            undo_epoch: 0,
+            board_revision: 0,
+            cached_component_lib: Default::default(),
+            cached_verilog_hash: 0,
+            editing_definition: None,
+            group_clipboard: None,
             device_files: BTreeMap::new(),
             layer: crate::board_layer::empty_layer("layer"),
             port_keys: BTreeMap::new(),
             board_cache: SchematicGraph::default(),
+            board_cache_circuit_nodes: 0,
+            board_cache_circuit_wires: 0,
+            board_cache_circuit_offset: Vec2::default(),
+            board_cache_circuit_valid: false,
             project_title: None,
             project_baseline: String::new(),
         };
 
+        controller.refresh_component_library();
         controller.active_mission = mission_for(&controller.active_level_id);
         controller.load_starter_for_level();
+        controller.refresh_verilog_hash();
         controller.sync_and_simulate();
         controller.mark_project_clean();
         controller
@@ -392,23 +443,50 @@ impl GameController {
         available_components_for_level(&self.save_bundle, &self.active_level_id)
     }
 
-    /// Build a [`ComponentLibrary`] containing all verified Reference Library ICs plus every
-    /// immutable version of the player's custom Component Factory ICs.
-    pub fn build_component_library(&self) -> ComponentLibrary {
-        let mut lib = ComponentLibrary::new();
-        for comp in reference_library_components() {
-            lib.register(comp);
-        }
+    /// Pre-built [`ComponentLibrary`] containing all Reference Library ICs plus every
+    /// immutable version of the player's custom Component Factory ICs (zero per-frame clones).
+    pub fn component_library(&self) -> &ComponentLibrary {
+        &self.cached_component_lib
+    }
+
+    /// Shared handle to the library (O(1); e.g., for background simulation threads).
+    pub fn build_component_library(&self) -> std::sync::Arc<ComponentLibrary> {
+        std::sync::Arc::clone(&self.cached_component_lib)
+    }
+
+    /// Rebuild `cached_component_lib` after `save_bundle.user_components` changes.
+    pub fn refresh_component_library(&mut self) {
+        static REF_BASE: OnceLock<ComponentLibrary> = OnceLock::new();
+        let base = REF_BASE.get_or_init(|| {
+            let mut lib = ComponentLibrary::new();
+            for comp in reference_library_components() {
+                lib.register(comp);
+            }
+            lib
+        });
+        let mut lib = base.clone();
         for versions in self.save_bundle.user_components.versions.values() {
             for comp in versions {
                 lib.register(comp.clone());
             }
         }
-        lib
+        self.cached_component_lib = std::sync::Arc::new(lib);
+    }
+
+    /// O(1) hash of `verilog_source` (recomputed only when the Verilog buffer changes).
+    pub fn verilog_source_hash(&self) -> u64 {
+        self.cached_verilog_hash
+    }
+
+    fn refresh_verilog_hash(&mut self) {
+        let mut hasher = DefaultHasher::new();
+        self.verilog_source.hash(&mut hasher);
+        self.cached_verilog_hash = hasher.finish();
     }
 
     /// Navigate to a campaign level, loading its starter schematic/code and resetting sim state.
     pub fn select_level(&mut self, id: LevelId) {
+        self.editing_definition = None;
         self.active_level_id = id;
         self.active_sandbox_idx = None;
         self.screen = AppScreen::Workbench;
@@ -431,6 +509,7 @@ impl GameController {
         self.highlighted_synth_nodes.clear();
         self.layer = crate::board_layer::empty_layer(&self.active_level_id.0);
         self.port_keys.clear();
+        self.invalidate_board_cache();
         self.active_mission = mission_for(&self.active_level_id);
 
         if let Some(level) = self.active_level().cloned() {
@@ -454,6 +533,7 @@ impl GameController {
 
     /// Open one of the three built-in open-ended Sandbox presets (`0` Logic, `1` BL-16, `2` ASIC).
     pub fn select_sandbox(&mut self, preset_idx: usize) {
+        self.editing_definition = None;
         let idx = preset_idx.min(self.sandbox_presets.len().saturating_sub(1));
         self.active_sandbox_idx = Some(idx);
         self.screen = AppScreen::Sandbox;
@@ -487,15 +567,22 @@ impl GameController {
                 .starter_schematic
                 .unwrap_or_else(|| SchematicGraph::new(&preset.id));
             self.port_keys.clear();
-            // Run Doom has no Build board: its starter is the system around the CPU.
+            self.invalidate_board_cache();
+            // Run Doom: `layer` holds the peripheral machine (`BUS1`, `SCR1`, ...) and `schematic`
+            // holds the CPU bus ports positioned cleanly to the right of `BUS1` for Build mode.
             if preset.id == DOOM_PRESET_ID {
                 self.layer = starter;
-                self.schematic = SchematicGraph::new(&preset.id);
+                self.schematic = doom_cpu_starter_schematic(
+                    &preset.id,
+                    &preset.ports,
+                    &self.build_component_library(),
+                );
             } else {
                 self.layer = crate::board_layer::empty_layer(&preset.id);
                 self.schematic = starter;
             }
             self.verilog_source = preset.starters.starter_verilog.unwrap_or_default();
+            self.refresh_verilog_hash();
             self.asm_source = preset.starters.starter_asm.unwrap_or_default();
             self.pio_source = preset
                 .starters
@@ -525,17 +612,38 @@ impl GameController {
             Some(p) => ProjectOrigin::Sandbox(p.id.clone()),
             None => ProjectOrigin::Level(self.active_level_id.0.clone()),
         };
-        let mut board = self.schematic.clone();
+        let (src_board, src_layer, export_bench_mode, export_tab) =
+            if let Some(session) = &self.editing_definition {
+                (
+                    &session.parent_schematic,
+                    &session.parent_layer,
+                    session.parent_bench_mode,
+                    session.parent_active_tab,
+                )
+            } else {
+                (&self.schematic, &self.layer, self.bench_mode, self.active_tab)
+            };
+        let mut board = src_board.clone();
         board.viewport = self.viewport;
+        let mut custom_ics = self.user_ics_used_by(&board);
+        let layer_ics = self.user_ics_used_by(src_layer);
+        for def in layer_ics {
+            if !custom_ics
+                .iter()
+                .any(|d| d.component_ref == def.component_ref)
+            {
+                custom_ics.push(def);
+            }
+        }
         ProjectFile {
             format: project_file::FORMAT.into(),
             version: project_file::VERSION,
             title: title.trim().to_string(),
             description: None,
             origin,
-            bench_mode: self.bench_mode,
-            editor_tab: self.active_tab,
-            custom_ics: self.user_ics_used_by(&board),
+            bench_mode: export_bench_mode,
+            editor_tab: export_tab,
+            custom_ics,
             board,
             code: ProjectCode {
                 verilog: self.verilog_source.clone(),
@@ -544,7 +652,10 @@ impl GameController {
                 tiny_c: self.tiny_c_source.clone(),
             },
             inputs: self.input_port_states.clone(),
-            layer: (!self.layer.nodes.is_empty()).then(|| self.layer.clone()),
+            // Layered boards (e.g. Doom sandbox) persist an explicit empty layer so an emptied
+            // board does not reload the preset layer on reopen.
+            layer: (self.is_layered() || self.is_doom_sandbox() || !src_layer.nodes.is_empty())
+                .then(|| src_layer.clone()),
             port_keys: self.port_keys.clone(),
         }
     }
@@ -552,12 +663,14 @@ impl GameController {
     /// Open a validated project on the sandbox bench (replacing the board without asking:
     /// the caller confirms first when [`Self::has_unsaved_changes`]).
     pub fn import_project(&mut self, project: ProjectFile) {
+        self.editing_definition = None;
         let preset_idx = self.sandbox_index_for(&project.origin);
         self.select_sandbox(preset_idx);
 
         self.schematic = self.adopt_custom_ics(project.custom_ics, project.board);
         self.viewport = self.schematic.viewport;
         self.verilog_source = project.code.verilog;
+        self.refresh_verilog_hash();
         self.asm_source = project.code.bl16_asm;
         self.pio_source = project.code.bitpio_asm;
         self.tiny_c_source = project.code.tiny_c;
@@ -567,6 +680,8 @@ impl GameController {
             self.layer = layer;
         }
         self.port_keys = project.port_keys;
+        self.invalidate_board_cache();
+        self.undo_epoch = self.undo_epoch.wrapping_add(1);
 
         self.set_bench_mode(project.bench_mode);
         if project.bench_mode == BenchMode::Firmware
@@ -683,6 +798,7 @@ impl GameController {
             }
         }
         let _ = self.progress_store.save_atomic(&self.save_bundle);
+        self.refresh_component_library();
         board
     }
 
@@ -756,6 +872,7 @@ impl GameController {
             EditorTab::Verilog => {
                 if self.verilog_source != content {
                     self.verilog_source = content;
+                    self.refresh_verilog_hash();
                     if self.bench_mode == BenchMode::VerilogHw {
                         self.mark_verilog_dirty();
                     }
@@ -788,6 +905,7 @@ impl GameController {
         self.verilog_source = spec.starters.starter_verilog.unwrap_or_else(|| {
             emit_verilog_from_schematic(&self.schematic)
         });
+        self.refresh_verilog_hash();
         self.asm_source = spec.starters.starter_asm.unwrap_or_default();
         self.pio_source = spec.starters.starter_pio.unwrap_or_default();
         self.tiny_c_source = spec.starters.starter_tiny_c.unwrap_or_default();
@@ -799,6 +917,7 @@ impl GameController {
     pub fn load_reference_solution(&mut self) {
         if self.is_doom_sandbox() {
             self.verilog_source = REFERENCE_RV32_CPU.into();
+            self.refresh_verilog_hash();
             self.active_tab = EditorTab::Verilog;
             self.sync_and_simulate();
             return;
@@ -816,6 +935,7 @@ impl GameController {
                 EditorTab::Verilog | EditorTab::Schematic => {
                     if hint.contains("module ") {
                         self.verilog_source = hint.clone();
+                        self.refresh_verilog_hash();
                         self.active_tab = EditorTab::Verilog;
                     }
                 }
@@ -833,6 +953,7 @@ impl GameController {
                 .find(|r| r.component.component_ref.id.0 == *comp_id)
         {
             self.verilog_source = entry.verilog_source.to_string();
+            self.refresh_verilog_hash();
         }
         self.revealed_hints = 4;
         self.sync_and_simulate();
@@ -896,11 +1017,23 @@ impl GameController {
 
     /// Update a node's snapped position live during a drag without pushing extra undo frames.
     pub fn move_node_live(&mut self, id: NodeId, pos: Vec2) {
-        let snapped = pos.snap(16.0);
-        if let Some(node_mut) = self.edit_graph_mut().nodes.iter_mut().find(|n| n.id == id)
-            && node_mut.position != snapped
-        {
-            node_mut.position = snapped;
+        self.move_nodes_live([(id, pos)]);
+    }
+
+    /// Move several nodes, rebuilding the board once (not once per node) if anything moved.
+    pub fn move_nodes_live(&mut self, moves: impl IntoIterator<Item = (NodeId, Vec2)>) {
+        let targets: BTreeMap<NodeId, Vec2> =
+            moves.into_iter().map(|(id, p)| (id, p.snap(16.0))).collect();
+        let mut moved = false;
+        for node in &mut self.edit_graph_mut().nodes {
+            if let Some(&p) = targets.get(&node.id)
+                && node.position != p
+            {
+                node.position = p;
+                moved = true;
+            }
+        }
+        if moved {
             self.rebuild_board();
         }
     }
@@ -908,29 +1041,12 @@ impl GameController {
     /// Place a component at an exact world coordinate (ideal for Dock-to-Canvas drag-and-drop),
     /// generating a unique readable silkscreen tag automatically.
     pub fn place_component_at(&mut self, kind: SchematicNodeKind, world_pos: Vec2) -> NodeId {
-        let prefix = match &kind {
-            SchematicNodeKind::InputPort { .. } => "in",
-            SchematicNodeKind::OutputPort { .. } => "out",
-            SchematicNodeKind::InOutPort { .. } => "io",
-            SchematicNodeKind::ClockSource { .. } => "CLK",
-            SchematicNodeKind::Probe { .. } => "P",
-            SchematicNodeKind::CustomComponent(_) => "IC",
-            SchematicNodeKind::Primitive(CellKind::Dff { .. } | CellKind::Dlatch) => "FF",
-            SchematicNodeKind::Primitive(CellKind::Sram { .. } | CellKind::Rom { .. }) => "MEM",
-            SchematicNodeKind::Primitive(_) => "U",
-            SchematicNodeKind::Device(d) => match d {
-                DeviceKind::MemoryBus => "BUS",
-                DeviceKind::Ram { .. } => "RAM",
-                DeviceKind::Cartridge { .. } => "CART",
-                DeviceKind::Screen { .. } => "SCR",
-                DeviceKind::Terminal { .. } => "TERM",
-                DeviceKind::Keyboard { .. } => "KBD",
-                DeviceKind::Timer { .. } => "TMR",
-                DeviceKind::Control { .. } => "CTRL",
-            },
-            SchematicNodeKind::Editor { .. } => "ED",
-            SchematicNodeKind::Note { .. } => "NOTE",
-        };
+        if let SchematicNodeKind::CustomComponent(ref comp_ref) = kind
+            && self.would_component_create_cycle(comp_ref)
+        {
+            return NodeId(0);
+        }
+        let prefix = crate::gate_shapes::node_label_prefix(&kind);
         let label = next_unique_node_label(self.edit_graph(), prefix);
         let kind = match kind {
             SchematicNodeKind::InputPort { width, key, .. } => SchematicNodeKind::InputPort {
@@ -1057,17 +1173,19 @@ impl GameController {
         if node_ids.is_empty() {
             return 0;
         }
+        let allow_ports = self.editing_definition.is_some();
         let removable: Vec<NodeId> = node_ids
             .iter()
             .copied()
             .filter(|id| {
                 self.edit_graph().node(*id).is_some_and(|n| {
-                    !matches!(
-                        n.kind,
-                        SchematicNodeKind::InputPort { .. }
-                            | SchematicNodeKind::OutputPort { .. }
-                            | SchematicNodeKind::InOutPort { .. }
-                    )
+                    allow_ports
+                        || !matches!(
+                            n.kind,
+                            SchematicNodeKind::InputPort { .. }
+                                | SchematicNodeKind::OutputPort { .. }
+                                | SchematicNodeKind::InOutPort { .. }
+                        )
                 })
             })
             .collect();
@@ -1100,6 +1218,9 @@ impl GameController {
         }
         let removed = before.saturating_sub(after);
         if removed > 0 {
+            for id in &removable {
+                self.terminal_text.remove(id);
+            }
             self.after_edit();
         }
         removed
@@ -1579,282 +1700,14 @@ impl GameController {
         Some(crate::board_layer::link_wire_id(tunnel))
     }
 
-    /// Delete every selected node (fixed level I/O ports stay) and their wires, as one undo step.
-    pub fn delete_selected(&mut self) {
-        let ids: Vec<NodeId> = self.selected.iter().copied().chain(self.selected_node).collect();
-        self.delete_nodes(&ids);
-    }
-
-    // -----------------------------------------------------------------------
-    // Selection (spec 8g): click selects one, Shift-click toggles, box select, Esc clears
-    // -----------------------------------------------------------------------
-
-    /// Click on a node: select just it, or with `additive` (Shift) add / remove it.
-    pub fn click_node(&mut self, id: NodeId, additive: bool) {
-        if !additive {
-            self.selected.clear();
-        }
-        if self.selected.insert(id) {
-            self.selected_node = Some(id);
-        } else {
-            self.selected.remove(&id);
-            if self.selected_node == Some(id) {
-                self.selected_node = None;
-            }
-        }
-        self.release_keyboard();
-    }
-
-    /// Select the nodes whose bounds touch the rectangle `a`–`b` (world units); `additive`
-    /// keeps the current selection.
-    pub fn box_select(&mut self, a: Vec2, b: Vec2, additive: bool) {
-        if !additive {
-            self.selected.clear();
-        }
-        let hits = crate::schematic_canvas::nodes_in_world_rect(self.board_graph(), a, b);
-        self.selected.extend(hits);
-        self.selected_node = None;
-        self.release_keyboard();
-    }
-
-    /// Esc / click on empty board.
-    pub fn clear_selection(&mut self) {
-        self.selected.clear();
-        self.selected_node = None;
-        self.release_keyboard();
-    }
-
-    /// Drop selection entries whose node no longer exists (after undo, a recompile, a delete).
-    pub fn prune_selection(&mut self) {
-        let graph = self.board_graph();
-        let live: BTreeSet<NodeId> = self
-            .selected
-            .iter()
-            .copied()
-            .filter(|id| graph.node(*id).is_some())
-            .collect();
-        let primary_ok = self.selected_node.is_none_or(|id| graph.node(id).is_some());
-        self.selected = live;
-        if !primary_ok {
-            self.selected_node = None;
-        }
-    }
-
-    /// The node whose properties card is open: the one clicked node, when it has settings.
-    pub fn properties_card(&self) -> Option<NodeId> {
-        let id = self.selected_node.filter(|_| self.selected.len() == 1)?;
-        let kind = &self.board_graph().node(id)?.kind;
-        if self.is_layered() && self.layer.node(id).is_none() {
-            // Synthesized hardware isn't the player's to configure, except, in a sandbox, a key
-            // for a 1-bit input of the player's own (kept by port name, not on the node).
-            return self.binds_port_keys(kind).then_some(id);
-        }
-        if !self.board_takes_edits() {
-            return None;
-        }
-        let settings = match kind {
-            // A Keyboard / Terminal wired to gates has no address to set.
-            SchematicNodeKind::Device(d) if !d.is_bus_only() => self.device_on_bus(id),
-            kind => node_has_settings(kind),
-        };
-        settings.then_some(id)
-    }
-
-    /// Change a device node's base address.
-    pub fn set_device_base(&mut self, id: NodeId, base: u32) {
-        self.edit_setting(id, "base", |k| match k {
-            SchematicNodeKind::Device(d) if d.base().is_some_and(|b| b != base) => {
-                d.set_base(base);
-                true
-            }
-            _ => false,
-        });
-    }
-
-    /// Change a Cartridge node's size-register address.
-    pub fn set_cartridge_size_reg(&mut self, id: NodeId, addr: u32) {
-        self.set_device_register(id, addr);
-    }
-
-    /// Change a device's one register besides its base: the Cartridge's size register, the
-    /// Screen's frame flip, the Control's halt.
-    pub fn set_device_register(&mut self, id: NodeId, addr: u32) {
-        self.edit_setting(id, "register", |k| {
-            let reg = match k {
-                SchematicNodeKind::Device(DeviceKind::Cartridge { size_reg: r, .. })
-                | SchematicNodeKind::Device(DeviceKind::Screen { flip: r, .. })
-                | SchematicNodeKind::Device(DeviceKind::Control { halt: r }) => r,
-                _ => return false,
-            };
-            let changed = *reg != addr;
-            *reg = addr;
-            changed
-        });
-    }
-
-    /// Bind (or with `None` unbind) a key to a 1-bit input node.
-    pub fn set_input_key(&mut self, id: NodeId, binding: Option<String>) {
-        if self.is_layered() && self.layer.node(id).is_none() {
-            let kind = self.board_graph().node(id).map(|n| n.kind.clone());
-            let Some(SchematicNodeKind::InputPort { name, .. }) =
-                kind.filter(|k| self.binds_port_keys(k))
-            else {
-                return;
-            };
-            match binding {
-                Some(key) => self.port_keys.insert(name, key),
-                None => self.port_keys.remove(&name),
-            };
-            self.rebuild_board();
-            return;
-        }
-        self.end_setting_edit(); // each binding is its own undo step
-        self.edit_setting(id, "key", |k| match k {
-            SchematicNodeKind::InputPort { key, .. } if *key != binding => {
-                *key = binding;
-                true
-            }
-            _ => false,
-        });
-    }
-
-    /// Replace a Note's text.
-    pub fn set_note_text(&mut self, id: NodeId, new_text: String) {
-        self.edit_setting(id, "text", |k| match k {
-            SchematicNodeKind::Note { text } if *text != new_text => {
-                *text = new_text;
-                true
-            }
-            _ => false,
-        });
-    }
-
-    /// Start a new undo step for the next setting change (a new card or note edit session).
-    pub fn end_setting_edit(&mut self) {
-        self.setting_edit = None;
-    }
-
-    /// Apply `change` to the node's kind when it changes something. The first change to a
-    /// (node, field) pushes one undo step; following keystrokes on the same field share it.
-    fn edit_setting(
-        &mut self,
-        id: NodeId,
-        field: &'static str,
-        change: impl FnOnce(&mut SchematicNodeKind) -> bool,
-    ) {
-        let Some(index) = self.edit_graph().nodes.iter().position(|n| n.id == id) else {
-            return;
-        };
-        let before = self.edit_graph().clone();
-        if !change(&mut self.edit_graph_mut().nodes[index].kind) {
-            return;
-        }
-        self.rebuild_board();
-        if self.setting_edit != Some((id, field)) {
-            self.undo_stack.push(before);
-            if self.undo_stack.len() > 64 {
-                self.undo_stack.remove(0);
-            }
-            self.redo_stack.clear();
-            self.setting_edit = Some((id, field));
-        }
-    }
-
-    /// Resize a Note or Editor node live during a corner drag (snapped, never below its minimum;
-    /// call [`Self::begin_drag_snapshot`] once first).
-    pub fn resize_node_live(&mut self, id: NodeId, size: Vec2) {
-        if let Some(n) = self.edit_graph_mut().nodes.iter_mut().find(|n| n.id == id)
-            && matches!(n.kind, SchematicNodeKind::Note { .. } | SchematicNodeKind::Editor { .. })
-        {
-            let min = min_node_size(&n.kind);
-            let snapped = size.snap(16.0);
-            n.size = Vec2::new(snapped.x.max(min.x), snapped.y.max(min.y));
-            self.rebuild_board();
-        }
-    }
-
-    /// An Editor node on the board hosts the Verilog buffer, so the Verilog code panel is not
-    /// shown (spec 8d). Assembly / Tiny-C / PIO buffers keep their panel.
-    pub fn editor_node_hosts_code(&self) -> bool {
-        matches!(self.active_tab, EditorTab::Schematic | EditorTab::Verilog)
-            && self
-                .board_graph()
-                .nodes
-                .iter()
-                .any(|n| matches!(n.kind, SchematicNodeKind::Editor { .. }))
-    }
-
-    /// Whether a device node's `bus` pin is wired (so it is mapped on a CPU's memory bus).
-    pub fn device_on_bus(&self, id: NodeId) -> bool {
-        let graph = self.board_graph();
-        let Some(index) = graph
-            .node(id)
-            .and_then(|n| n.pins.iter().position(|p| p.name == "bus"))
-        else {
-            return false;
-        };
-        let pin = PinId {
-            node: id,
-            index: index as u16,
-        };
-        graph.wires.iter().any(|w| w.from == pin || w.to == pin)
-    }
-
-    /// Key under which a Cartridge / RAM node's file is remembered on this machine:
-    /// the project (or sandbox / level) plus the node's label.
-    pub fn device_file_key(&self, id: NodeId) -> Option<String> {
-        let label = &self.board_graph().node(id)?.label;
-        let project = match (&self.project_title, self.active_sandbox_idx) {
-            (Some(title), _) => title.clone(),
-            (None, Some(i)) => self.sandbox_presets.get(i).map(|p| p.id.clone())?,
-            (None, None) => self.active_level_id.0.clone(),
-        };
-        Some(format!("{project}/{label}"))
-    }
-
-    /// The file loaded into a Cartridge / RAM node, if any.
-    pub fn device_file(&self, id: NodeId) -> Option<&PathBuf> {
-        self.device_files.get(&self.device_file_key(id)?)
-    }
-
-    /// Text a Terminal node has printed so far.
-    pub fn terminal_text(&self, id: NodeId) -> &str {
-        self.terminal_text.get(&id).map_or("", String::as_str)
-    }
-
-    /// After each clock: every Terminal whose `we` is 1 prints the byte on its `data` pins.
-    /// `terminals` is `(node, data pin, we pin)` from [`Self::terminal_pins`].
-    fn sample_terminals(&mut self, terminals: &[(NodeId, PinId, PinId)]) {
-        for &(id, data, we) in terminals {
-            let we = self.live_pin_value(we).and_then(|v| v.to_u64());
-            let data = self.live_pin_value(data).and_then(|v| v.to_u64());
-            if let (Some(1), Some(byte)) = (we, data) {
-                terminal_put(self.terminal_text.entry(id).or_default(), byte as u8);
-            }
-        }
-    }
-
-    /// Terminal nodes on the board with their `data` and `we` pins (looked up by name).
-    fn terminal_pins(&self) -> Vec<(NodeId, PinId, PinId)> {
-        self.board_graph()
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Terminal { .. })))
-            .filter_map(|n| {
-                let pin = |name: &str| {
-                    let index = n.pins.iter().position(|p| p.name == name)?;
-                    Some(PinId { node: n.id, index: index as u16 })
-                };
-                Some((n.id, pin("data")?, pin("we")?))
-            })
-            .collect()
-    }
-
     /// Undo the most recent schematic mutation.
     pub fn undo(&mut self) {
         if let Some(prev) = self.undo_stack.pop() {
+            self.setting_edit = None;
+            self.undo_epoch = self.undo_epoch.wrapping_add(1);
             let now = std::mem::replace(self.edit_graph_mut(), prev);
             self.redo_stack.push(now);
+            self.prune_selection();
             self.after_edit();
         }
     }
@@ -1862,8 +1715,11 @@ impl GameController {
     /// Redo the most recently undone schematic mutation.
     pub fn redo(&mut self) {
         if let Some(next) = self.redo_stack.pop() {
+            self.setting_edit = None;
+            self.undo_epoch = self.undo_epoch.wrapping_add(1);
             let now = std::mem::replace(self.edit_graph_mut(), next);
             self.undo_stack.push(now);
+            self.prune_selection();
             self.after_edit();
         }
     }
@@ -1894,8 +1750,8 @@ impl GameController {
         self.set_input_value(&port_name, LogicVec::from_u64(next, width));
     }
 
-    /// Drive input port `name` to `v`, bump the input generation, re-evaluate the live netlist and
-    /// refresh the hardware peripherals. Shared by board rockers, machine hotspots and the payoff run.
+    /// Drive input port `name` to `v`, bump `sim_revision`, re-evaluate the live netlist and
+    /// refresh the hardware peripherals. Does NOT bump `board_revision` so geometry/routing caches stay hot.
     pub fn set_input_value(&mut self, name: &str, v: LogicVec) {
         self.input_port_states.insert(name.to_string(), v);
         self.input_generation = self.input_generation.wrapping_add(1);
@@ -1909,89 +1765,6 @@ impl GameController {
             self.sync_and_simulate();
         }
         self.refresh_hardware_displays();
-    }
-
-    /// A key went down/up while the board has focus: every input bound to `key` is driven to
-    /// 1/0, and a selected Keyboard node holds the key's ASCII code (last pressed wins, release
-    /// → 0). Returns whether the key was used (so the caller skips board shortcuts).
-    pub fn key_event(&mut self, key: &str, down: bool) -> bool {
-        let bound = self.drive_bound_inputs(|k| k.eq_ignore_ascii_case(key), down);
-        let typed = self.keyboard_key(key, down);
-        bound || typed
-    }
-
-    /// Board lost focus: release every key-bound input and any held Keyboard key.
-    pub fn release_bound_keys(&mut self) {
-        self.drive_bound_inputs(|_| true, false);
-        self.release_keyboard();
-    }
-
-    fn keyboard_key(&mut self, key: &str, down: bool) -> bool {
-        let Some(ascii) = crate::keys::ascii_for_key(key) else {
-            return false;
-        };
-        if !down {
-            if self.held_key.as_deref() != Some(key) {
-                return false;
-            }
-            self.release_keyboard();
-            return true;
-        }
-        // Only a Keyboard selected on its own types: with a group selected, keys stay shortcuts.
-        let keyboard = match (self.selected.len(), self.selected.first()) {
-            (1, Some(&id)) => id,
-            _ => return false,
-        };
-        let is_keyboard = self.board_graph().node(keyboard).is_some_and(|n| {
-            matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Keyboard { .. }))
-        });
-        if !is_keyboard {
-            return false;
-        }
-        self.held_key = Some(key.to_string());
-        self.set_input_value(
-            &bitlevel_core::keyboard_port_name(keyboard),
-            LogicVec::from_u64(ascii as u64, 8),
-        );
-        true
-    }
-
-    /// Every Keyboard node lets go of its key (its net reads 0).
-    fn release_keyboard(&mut self) {
-        if self.held_key.take().is_none() {
-            return;
-        }
-        let ports: Vec<String> = self
-            .board_graph()
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Keyboard { .. })))
-            .map(|n| bitlevel_core::keyboard_port_name(n.id))
-            .collect();
-        for port in ports {
-            self.set_input_value(&port, LogicVec::zeros(8));
-        }
-    }
-
-    fn drive_bound_inputs(&mut self, hit: impl Fn(&str) -> bool, down: bool) -> bool {
-        let targets: Vec<(String, usize)> = self
-            .board_graph()
-            .nodes
-            .iter()
-            .filter_map(|n| match &n.kind {
-                SchematicNodeKind::InputPort { name, width, key: Some(k) } if hit(k) => {
-                    Some((name.clone(), *width))
-                }
-                _ => None,
-            })
-            .collect();
-        for (name, width) in &targets {
-            let v = LogicVec::from_u64(down as u64, *width);
-            if self.input_value(name).as_ref() != Some(&v) {
-                self.set_input_value(name, v);
-            }
-        }
-        !targets.is_empty()
     }
 
     /// Current driven value of input port `name`, if the port exists.
@@ -2030,6 +1803,7 @@ impl GameController {
             self.redo_stack.clear();
         }
         self.bench_mode = mode;
+        self.invalidate_board_cache();
         self.verilog_dirty_at = None;
         self.clear_selection();
         self.wiring_from_pin = None;
@@ -2045,6 +1819,7 @@ impl GameController {
                 self.active_tab = EditorTab::Verilog;
                 if self.verilog_source.trim().is_empty() {
                     self.verilog_source = self.build_verilog_starter_stub();
+                    self.refresh_verilog_hash();
                 }
                 self.compile_verilog_buffer();
                 self.refresh_hardware_displays();
@@ -2073,10 +1848,18 @@ impl GameController {
     ///   can write Verilog immediately and watch it render as live hardware.
     /// - Firmware: opens in Tier 4+ (or any firmware-mode mission / sandbox).
     pub fn allowed_bench_modes(&self) -> Vec<(BenchMode, Option<&'static str>)> {
-        if self.is_doom_sandbox() {
-            const WHY: Option<&str> = Some("Run Doom is Verilog only");
+        if self.editing_definition.is_some() {
+            const EDITING: Option<&str> = Some("Finish editing function first");
             return vec![
-                (BenchMode::Build, WHY),
+                (BenchMode::Build, None),
+                (BenchMode::VerilogHw, EDITING),
+                (BenchMode::Firmware, EDITING),
+            ];
+        }
+        if self.is_doom_sandbox() {
+            const WHY: Option<&str> = Some("Run Doom is hardware only");
+            return vec![
+                (BenchMode::Build, None),
                 (BenchMode::VerilogHw, None),
                 (BenchMode::Firmware, WHY),
             ];
@@ -2112,11 +1895,14 @@ impl GameController {
             _ => None,
         };
 
-        let firmware_lock = if (level.tier as u8) >= 4
+        let firmware_lock = if level.tier == TierId::Tier7Machine32 {
+            Some("Tier 7 builds RV32IM hardware")
+        } else if (level.tier as u8) >= 4
             || matches!(
                 level.mode,
                 LevelMode::Assembly | LevelMode::TinyC | LevelMode::AsicProtocol
-            ) {
+            )
+        {
             None
         } else {
             Some("Firmware opens in Tier 4")
@@ -2129,10 +1915,10 @@ impl GameController {
         ]
     }
 
-    /// The graph the board paints and hit-tests: synthesized hardware in `VerilogHw`, else the
-    /// player's schematic.
+    /// The graph the board paints and hit-tests: synthesized hardware in `VerilogHw`,
+    /// combined schematic + peripheral machine in Doom `Build` mode, else the player's schematic.
     pub fn board_graph(&self) -> &SchematicGraph {
-        if self.is_layered() {
+        if self.is_layered() || (self.is_doom_sandbox() && self.editing_definition.is_none()) {
             &self.board_cache
         } else {
             &self.schematic
@@ -2141,13 +1927,19 @@ impl GameController {
 
     /// Whether the player may drop, wire, move or delete gates. Inputs stay clickable regardless.
     pub fn board_is_editable(&self) -> bool {
-        self.bench_mode != BenchMode::VerilogHw
+        self.editing_definition.is_some() || self.bench_mode != BenchMode::VerilogHw
     }
 
     /// A synthesized board: the circuit follows the code, and the player edits the layer of
     /// parts around it ([`Self::layer`]).
     pub fn is_layered(&self) -> bool {
-        self.bench_mode == BenchMode::VerilogHw
+        self.editing_definition.is_none() && self.bench_mode == BenchMode::VerilogHw
+    }
+
+    /// Whether the board currently hosts a `SystemBoard` peripheral machine (synthesized `VerilogHw`
+    /// machine or Doom sandbox `Build` mode, suppressed while editing a component definition).
+    pub fn hosts_system_machine(&self) -> bool {
+        self.editing_definition.is_none() && (self.is_layered() || self.is_doom_sandbox())
     }
 
     /// Whether the board takes placing, moving, wiring and deleting at all (gates on a Build
@@ -2176,11 +1968,28 @@ impl GameController {
                 }))
     }
 
+    /// Monotonic revision bumped ONLY on structural/geometry/label/file edits (never on hover,
+    /// pan, zoom, simulation tick, or `set_input_value`).
+    pub fn board_revision(&self) -> u64 {
+        self.board_revision
+    }
+
+    /// Monotonic revision bumped whenever live simulation values change (inputs, clock steps,
+    /// compiles, machine outputs, scrub).
+    pub fn sim_revision(&self) -> u64 {
+        self.input_generation
+    }
+
+    /// Bump [`Self::sim_revision`] when live machine outputs change without rebuilding geometry.
+    pub fn bump_sim_revision(&mut self) {
+        self.input_generation = self.input_generation.wrapping_add(1);
+    }
+
     /// A synthesized node whose key the player may bind: a 1-bit input of their own (not the
     /// machine's `clk` / `rst`) on a sandbox board (Run Doom, Verilog studio). Missions' ports
     /// and gates never are.
     fn binds_port_keys(&self, kind: &SchematicNodeKind) -> bool {
-        self.screen == AppScreen::Sandbox && is_bindable_port(kind)
+        self.screen == AppScreen::Sandbox && board::is_bindable_port(kind)
     }
 
     /// The graph edits go to.
@@ -2199,25 +2008,74 @@ impl GameController {
         } else {
             self.sync_and_simulate();
         }
+        self.prune_terminal_text();
+    }
+
+    fn invalidate_board_cache(&mut self) {
+        self.board_cache_circuit_valid = false;
     }
 
     /// Rebuild the layered board from the last circuit layout and the layer.
+    /// Reuses the translated circuit prefix when only the layer (and not the Editor offset,
+    /// synthesized layout, or port key bindings) changed, avoiding per-drag-step circuit clones.
     fn rebuild_board(&mut self) {
+        self.board_revision = self.board_revision.wrapping_add(1);
         if !self.is_layered() {
+            if self.is_doom_sandbox() && self.editing_definition.is_none() {
+                let mut out = self.schematic.clone();
+                let mut port_to_node = BTreeMap::new();
+                for n in &self.schematic.nodes {
+                    match &n.kind {
+                        SchematicNodeKind::InputPort { name, .. }
+                        | SchematicNodeKind::OutputPort { name, .. }
+                        | SchematicNodeKind::InOutPort { name, .. } => {
+                            port_to_node.insert(name.clone(), n.id);
+                        }
+                        _ => {}
+                    }
+                }
+                let mut machine_layer = self.layer.clone();
+                machine_layer
+                    .nodes
+                    .retain(|n| !matches!(n.kind, SchematicNodeKind::Editor { .. }));
+                crate::board_layer::append_layer(&mut out, &port_to_node, &machine_layer);
+                self.board_cache = out;
+                self.board_cache_circuit_valid = false;
+            }
             return;
         }
         let empty = SynthLayout::default();
         let layout = self.synth_layout.as_ref().unwrap_or(&empty);
-        self.board_cache = crate::board_layer::merge(
-            &layout.graph,
-            &layout.port_to_node,
-            &self.layer,
-            &self.port_keys,
-        );
+        let offset = crate::board_layer::circuit_offset(&layout.graph, &self.layer);
+        if self.board_cache_circuit_valid && self.board_cache_circuit_offset == offset {
+            self.board_cache
+                .nodes
+                .truncate(self.board_cache_circuit_nodes);
+            self.board_cache
+                .wires
+                .truncate(self.board_cache_circuit_wires);
+            crate::board_layer::append_layer(
+                &mut self.board_cache,
+                &layout.port_to_node,
+                &self.layer,
+            );
+        } else {
+            self.board_cache = crate::board_layer::merge(
+                &layout.graph,
+                &layout.port_to_node,
+                &self.layer,
+                &self.port_keys,
+            );
+            self.board_cache_circuit_nodes = layout.graph.nodes.len();
+            self.board_cache_circuit_wires = layout.graph.wires.len();
+            self.board_cache_circuit_offset = offset;
+            self.board_cache_circuit_valid = true;
+        }
     }
 
     /// A new circuit layout: the parts it grew into step aside, then the board redraws.
     fn after_synthesis(&mut self) {
+        self.invalidate_board_cache();
         if let Some(layout) = &self.synth_layout
             && let Some(rect) = crate::board_layer::circuit_rect(&layout.graph, &self.layer)
         {
@@ -2226,10 +2084,26 @@ impl GameController {
         self.rebuild_board();
     }
 
-    /// Where the circuit sits on a layered board (top-left, bottom-right), if one is drawn.
+    /// Where the circuit sits on a board that hosts a peripheral machine (top-left, bottom-right).
     pub fn circuit_rect(&self) -> Option<(Vec2, Vec2)> {
-        let layout = self.synth_layout.as_ref().filter(|_| self.is_layered())?;
-        crate::board_layer::circuit_rect(&layout.graph, &self.layer)
+        if self.is_layered() {
+            let layout = self.synth_layout.as_ref()?;
+            return crate::board_layer::circuit_rect(&layout.graph, &self.layer);
+        }
+        if self.is_doom_sandbox() && self.editing_definition.is_none() {
+            let mut min = Vec2::new(f32::MAX, f32::MAX);
+            let mut max = Vec2::new(f32::MIN, f32::MIN);
+            let mut any = false;
+            for n in &self.schematic.nodes {
+                any = true;
+                min.x = min.x.min(n.position.x);
+                min.y = min.y.min(n.position.y);
+                max.x = max.x.max(n.position.x + n.size.x);
+                max.y = max.y.max(n.position.y + n.size.y);
+            }
+            return any.then_some((min, max));
+        }
+        None
     }
 
     /// Run a pending debounced Verilog compile (~250ms idle). Returns `true` when the board updated.
@@ -2347,6 +2221,7 @@ impl GameController {
         let assigned = self.save_bundle.user_components.publish_version(def);
         self.save_bundle.progress.unlocked_components.insert(id);
         let _ = self.progress_store.save_atomic(&self.save_bundle);
+        self.refresh_component_library();
         Ok(assigned)
     }
 
@@ -2388,6 +2263,7 @@ impl GameController {
                 self.netlist_hash = Some(hash);
                 self.cell_metrics = metrics;
                 self.sim_engine = Some(engine);
+                self.input_generation = self.input_generation.wrapping_add(1);
             }
             EditorTab::Verilog => {
                 self.compile_verilog_buffer();
@@ -2418,6 +2294,7 @@ impl GameController {
     }
 
     fn compile_verilog_buffer(&mut self) {
+        self.refresh_verilog_hash();
         let started = Instant::now();
         let mod_name = if self.screen == AppScreen::Sandbox {
             String::new()
@@ -2427,13 +2304,33 @@ impl GameController {
                 .unwrap_or_default()
         };
 
-        if self.is_doom_sandbox() {
+        if self.is_doom_sandbox()
+            || self
+                .active_level()
+                .is_some_and(|l| matches!(l.verification_spec, VerificationSpec::Rv32Core { .. }))
+        {
             self.compile_doom_cpu(&mod_name);
             return;
         }
 
+        let is_tier7 = self
+            .active_level()
+            .is_some_and(|l| l.tier == TierId::Tier7Machine32);
+
         // 1. Full gate-lowered + linted synthesis for metrics, hash, diagnostics & verification
-        let synth = synthesize_verilog(&mod_name, &self.verilog_source);
+        //    (Tier 7 keeps word-level arithmetic so `/`, `%`, and 32-bit datapaths compile fast).
+        let synth = if is_tier7 {
+            synthesize_verilog_with_options(
+                &mod_name,
+                &self.verilog_source,
+                SynthOptions {
+                    lower_arithmetic_to_gates: false,
+                    run_linter: true,
+                },
+            )
+        } else {
+            synthesize_verilog(&mod_name, &self.verilog_source)
+        };
         self.diagnostics = synth.diagnostics;
 
         if let Some(verify_nl) = synth.netlist {
@@ -2444,17 +2341,21 @@ impl GameController {
             self.netlist_hash = synth.hash.or_else(|| Some(verify_nl.structural_hash()));
 
             // 2. Word-level display synthesis (shows `ADD` as one chip instead of 40 gates)
-            let disp_synth = synthesize_verilog_with_options(
-                &mod_name,
-                &self.verilog_source,
-                SynthOptions {
-                    lower_arithmetic_to_gates: false,
-                    run_linter: false,
-                },
-            );
-            let (disp_nl, disp_spans) = match disp_synth.netlist {
-                Some(dnl) => (dnl, disp_synth.cell_spans),
-                None => (verify_nl.clone(), synth.cell_spans),
+            let (disp_nl, disp_spans) = if is_tier7 {
+                (verify_nl.clone(), synth.cell_spans)
+            } else {
+                let disp_synth = synthesize_verilog_with_options(
+                    &mod_name,
+                    &self.verilog_source,
+                    SynthOptions {
+                        lower_arithmetic_to_gates: false,
+                        run_linter: false,
+                    },
+                );
+                match disp_synth.netlist {
+                    Some(dnl) => (dnl, disp_synth.cell_spans),
+                    None => (verify_nl.clone(), synth.cell_spans),
+                }
             };
 
             let lib = self.build_component_library();
@@ -2561,6 +2462,7 @@ impl GameController {
                 }
                 self.after_synthesis();
                 self.netlist = Some(nl);
+                self.input_generation = self.input_generation.wrapping_add(1);
             }
             // The last good CPU stays drawn under the hazard banner.
             None => {
@@ -2568,13 +2470,44 @@ impl GameController {
                 self.netlist = None;
                 self.netlist_hash = None;
                 self.rebuild_board();
+                self.input_generation = self.input_generation.wrapping_add(1);
             }
         }
     }
 
-    /// Run Doom: the CPU in the Verilog buffer, synthesized now, whatever tab or layout is
-    /// showing. `Err` is the synthesis error to show the player.
+    /// Compile the schematic board as a CPU netlist (resolving `CustomComponent`s against the library).
+    pub fn compile_schematic_cpu(&mut self) -> Result<(Netlist, Option<NetlistHash>), String> {
+        let lib = self.build_component_library();
+        let compiled = compile_schematic(&self.schematic, &lib);
+        self.diagnostics = compiled.diagnostics.clone();
+        self.pin_to_net = compiled.pin_to_net.clone();
+        if compiled.has_errors() {
+            let msg = compiled
+                .diagnostics
+                .iter()
+                .find(|d| d.is_error())
+                .map(|d| d.message.clone())
+                .unwrap_or_else(|| "Your schematic CPU doesn't build yet.".into());
+            self.synth_error = Some(msg.clone());
+            self.netlist = None;
+            self.netlist_hash = None;
+            return Err(msg);
+        }
+        let hash = compiled.netlist.structural_hash();
+        let metrics = CellMetrics::estimate_from_netlist(&compiled.netlist);
+        self.synth_error = None;
+        self.cell_metrics = metrics;
+        self.netlist = Some(compiled.netlist.clone());
+        self.netlist_hash = Some(hash);
+        Ok((compiled.netlist, Some(hash)))
+    }
+
+    /// Run Doom: the active CPU (Verilog buffer in `VerilogHw`, or board schematic in `Build`),
+    /// compiled now. `Err` is the synthesis/compilation error to show the player.
     pub fn doom_cpu(&mut self) -> Result<(Netlist, Option<NetlistHash>), String> {
+        if self.bench_mode == BenchMode::Build {
+            return self.compile_schematic_cpu();
+        }
         self.verilog_dirty_at = None;
         self.compile_doom_cpu("");
         match &self.netlist {
@@ -2586,9 +2519,12 @@ impl GameController {
         }
     }
 
-    /// The CPU a machine on this board runs: the Verilog buffer synthesized word-level (turbo
-    /// runs `*`, `/`, `%` as cells). On Run Doom this is also the board's circuit.
+    /// The CPU a machine on this board runs: the schematic in `Build` mode, else the Verilog buffer
+    /// synthesized word-level (turbo runs `*`, `/`, `%` as cells).
     pub fn machine_cpu(&mut self) -> Result<(Netlist, Option<NetlistHash>), String> {
+        if self.bench_mode == BenchMode::Build {
+            return self.compile_schematic_cpu();
+        }
         if self.is_doom_sandbox() {
             return self.doom_cpu();
         }
@@ -2723,6 +2659,7 @@ impl GameController {
                 }
             }
         }
+        self.input_generation = self.input_generation.wrapping_add(1);
         self.refresh_hardware_displays();
     }
 
@@ -2776,6 +2713,7 @@ impl GameController {
                 }
             }
         }
+        self.input_generation = self.input_generation.wrapping_add(1);
         self.refresh_hardware_displays();
     }
 
@@ -2790,6 +2728,9 @@ impl GameController {
 
     /// Seek the interactive time-travel scrubber to `cycle` (or `None` to return to live head).
     pub fn scrub_to_cycle(&mut self, cycle: Option<u64>) {
+        if self.scrub_cycle != cycle {
+            self.input_generation = self.input_generation.wrapping_add(1);
+        }
         self.scrub_cycle = cycle;
         if let (Some(c), Some(engine)) = (cycle, &mut self.sim_engine) {
             let _ = engine.seek_cycle(c);
@@ -2900,8 +2841,12 @@ impl GameController {
                 forbid_blocking_in_ff,
                 required_mutant_kills,
             } => {
-                // Ensure Verilog buffer is synthesized even if user clicked Verify from another tab
-                if self.active_tab != EditorTab::Verilog && !self.verilog_source.trim().is_empty() {
+                // Ensure Verilog buffer is synthesized even if user clicked Verify from another tab,
+                // unless currently verifying a Build-mode schematic circuit.
+                if self.bench_mode != BenchMode::Build
+                    && self.active_tab != EditorTab::Verilog
+                    && !self.verilog_source.trim().is_empty()
+                {
                     self.compile_verilog_buffer();
                 }
                 if let Some(nl) = &self.netlist {
@@ -3180,6 +3125,16 @@ impl GameController {
                     failed_compile_report(spec.id.clone(), self.diagnostics.clone())
                 }
             }
+            VerificationSpec::Rv32Core { checks } => {
+                if self.bench_mode != BenchMode::Build && !self.verilog_source.trim().is_empty() {
+                    self.compile_verilog_buffer();
+                }
+                if let Some(nl) = &self.netlist {
+                    verify_rv32_checks(&spec, nl, &lib, checks, sim_thresholds, &self.diagnostics)
+                } else {
+                    failed_compile_report(spec.id.clone(), self.diagnostics.clone())
+                }
+            }
         };
 
         // Sync waveform & protocol overlays from verification run
@@ -3352,7 +3307,8 @@ fn default_tab_for_mode(mode: LevelMode) -> EditorTab {
 }
 
 fn is_forced_verilog_level(level: &LevelSpec) -> bool {
-    level.mode == LevelMode::Verilog || level.tier == bitlevel_core::TierId::Tier3HdlBridge
+    (level.mode == LevelMode::Verilog && !level.allowed_modes.contains(&LevelMode::Schematic))
+        || level.tier == bitlevel_core::TierId::Tier3HdlBridge
 }
 
 fn default_tab_for_level(level: &LevelSpec) -> EditorTab {
@@ -3482,6 +3438,9 @@ fn full_dock_kit() -> Vec<SchematicNodeKind> {
         SchematicNodeKind::Device(DeviceKind::Timer {
             base: bitlevel_sim::doom_machine::TIMER_MS_ADDR,
         }),
+        SchematicNodeKind::Device(DeviceKind::Speaker {
+            base: bitlevel_sim::doom_machine::SOUND_ADDR,
+        }),
         SchematicNodeKind::Device(DeviceKind::Control {
             halt: bitlevel_sim::doom_machine::HALT_ADDR,
         }),
@@ -3489,66 +3448,6 @@ fn full_dock_kit() -> Vec<SchematicNodeKind> {
             language: EditorLanguage::Verilog,
         },
     ]
-}
-
-/// A blank Note (free text on the board; the parts tray offers it in every sandbox and level).
-pub fn note_kind() -> SchematicNodeKind {
-    SchematicNodeKind::Note {
-        text: String::new(),
-    }
-}
-
-/// Smallest size a Note or Editor node can be resized to (world units).
-pub fn min_node_size(kind: &SchematicNodeKind) -> Vec2 {
-    match kind {
-        SchematicNodeKind::Editor { .. } => Vec2::new(240.0, 160.0),
-        _ => Vec2::new(96.0, 48.0),
-    }
-}
-
-/// Whether clicking the node opens a properties card (spec 8g): device addresses, and the key
-/// binding of a 1-bit input. Gates, wires, notes and the editor have none.
-pub fn node_has_settings(kind: &SchematicNodeKind) -> bool {
-    match kind {
-        SchematicNodeKind::InputPort { width: 1, .. } => true,
-        SchematicNodeKind::Device(d) => device_register(d).is_some() || d.base().is_some(),
-        _ => false,
-    }
-}
-
-/// A device's register besides its base, with its card label: the Cartridge's size register,
-/// the Screen's frame flip ("present"), the Control's halt.
-pub fn device_register(d: &DeviceKind) -> Option<(&'static str, u32)> {
-    match *d {
-        DeviceKind::Cartridge { size_reg, .. } => Some(("Size register", size_reg)),
-        DeviceKind::Screen { flip, .. } => Some(("Frame flip", flip)),
-        DeviceKind::Control { halt } => Some(("Halt", halt)),
-        _ => None,
-    }
-}
-
-/// A synthesized 1-bit input a key can drive (the clock and reset belong to the machine).
-fn is_bindable_port(kind: &SchematicNodeKind) -> bool {
-    matches!(kind, SchematicNodeKind::InputPort { name, width: 1, .. } if name != "clk" && name != "rst")
-}
-
-/// Last bytes a Terminal node keeps.
-const TERMINAL_KEEP: usize = 4096;
-
-/// Append one byte to a Terminal's text: Enter/newline breaks the line, Backspace erases,
-/// printable ASCII prints, anything else is ignored.
-fn terminal_put(text: &mut String, byte: u8) {
-    match byte {
-        b'\r' | b'\n' => text.push('\n'),
-        8 | 0x7f => {
-            text.pop();
-        }
-        0x20..=0x7e => text.push(byte as char),
-        _ => {}
-    }
-    if text.len() > TERMINAL_KEEP {
-        text.drain(..text.len() - TERMINAL_KEEP);
-    }
 }
 
 /// 16-color hardware OLED palette for the live 16×16 RGB Pixel Screen.
@@ -3613,6 +3512,242 @@ fn failed_compile_report(level_id: LevelId, diagnostics: Vec<Diagnostic>) -> Ver
                 .unwrap_or_else(|| "Design failed to compile.".into()),
         }],
         diagnostics,
+        waveform: None,
+    }
+}
+
+fn verify_rv32_checks(
+    spec: &LevelSpec,
+    nl: &Netlist,
+    lib: &ComponentLibrary,
+    checks: &[Rv32CheckKind],
+    sim_thresholds: MedalThresholds,
+    diagnostics: &[Diagnostic],
+) -> VerificationReport {
+    let mut visiting = Vec::new();
+    let flat_nl = match crate::system_board::flatten_netlist_custom_insts(nl, lib, &mut visiting) {
+        Ok(flat) => flat,
+        Err(err) => {
+            let mut diags = diagnostics.to_vec();
+            diags.push(Diagnostic::error(SourceKind::Testbench, "RV32-CUSTOM", err));
+            return failed_compile_report(spec.id.clone(), diags);
+        }
+    };
+
+    let mut results = Vec::new();
+    let mut total_cycles = 0u64;
+    let mut first_failure_cycle = None;
+    let mut all_passed = true;
+
+    let format_diags = |diags: &[Diagnostic]| -> String {
+        diags
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    for check in checks {
+        match check {
+            Rv32CheckKind::InlineProgram {
+                name,
+                program,
+                expected_console,
+                max_cycles,
+            } => {
+                match check_cpu_with_budgets(&flat_nl, program, *max_cycles, *max_cycles) {
+                    Ok(c) => {
+                        total_cycles = total_cycles.saturating_add(c.cycles);
+                        let console_ok = expected_console
+                            .as_ref()
+                            .is_none_or(|exp| c.console == *exp);
+                        let passed = c.passed && console_ok;
+                        if !passed {
+                            all_passed = false;
+                            first_failure_cycle.get_or_insert(c.cycles);
+                        }
+                        let detail = if passed {
+                            format!("Passed in {} cycles.", c.cycles)
+                        } else if !console_ok {
+                            format!(
+                                "Expected console {:?}, got {:?}.",
+                                expected_console.as_deref().unwrap_or(""),
+                                c.console
+                            )
+                        } else {
+                            c.failure_message
+                                .unwrap_or_else(|| "Inline RV32 program check failed.".into())
+                        };
+                        results.push(TestResult {
+                            name: name.clone(),
+                            passed,
+                            failing_cycle: (!passed).then_some(c.cycles),
+                            expected: expected_console.clone(),
+                            actual: Some(c.console),
+                            detail,
+                        });
+                    }
+                    Err(diags) => {
+                        all_passed = false;
+                        first_failure_cycle.get_or_insert(0);
+                        results.push(TestResult {
+                            name: name.clone(),
+                            passed: false,
+                            failing_cycle: Some(0),
+                            expected: Some("Valid RV32IM CPU bus".into()),
+                            actual: Some("Compile error".into()),
+                            detail: format_diags(&diags),
+                        });
+                    }
+                }
+            }
+            Rv32CheckKind::KitGroups { groups, max_cycles } => {
+                for &(group, bin) in test_kit() {
+                    if !groups.iter().any(|g| g == group) {
+                        continue;
+                    }
+                    match check_cpu_with_budgets(&flat_nl, bin, *max_cycles, *max_cycles) {
+                        Ok(c) => {
+                            total_cycles = total_cycles.saturating_add(c.cycles);
+                            if !c.passed {
+                                all_passed = false;
+                                first_failure_cycle.get_or_insert(c.cycles);
+                            }
+                            let detail = if c.passed {
+                                format!("Passed {group} kit group in {} cycles.", c.cycles)
+                            } else {
+                                c.failure_message.unwrap_or_else(|| {
+                                    format!("RV32 kit group '{group}' did not halt with 0.")
+                                })
+                            };
+                            results.push(TestResult {
+                                name: format!("rv32_kit_{group}"),
+                                passed: c.passed,
+                                failing_cycle: (!c.passed).then_some(c.cycles),
+                                expected: Some(format!("{group} lockstep match")),
+                                actual: Some(if c.passed {
+                                    "matched".into()
+                                } else {
+                                    "diverged".into()
+                                }),
+                                detail,
+                            });
+                        }
+                        Err(diags) => {
+                            all_passed = false;
+                            first_failure_cycle.get_or_insert(0);
+                            results.push(TestResult {
+                                name: format!("rv32_kit_{group}"),
+                                passed: false,
+                                failing_cycle: Some(0),
+                                expected: Some("Valid RV32IM CPU bus".into()),
+                                actual: Some("Compile error".into()),
+                                detail: format_diags(&diags),
+                            });
+                        }
+                    }
+                }
+            }
+            // Verify runs on the UI thread: a CPU that already failed the kit would only burn the
+            // whole boot budget before failing here too.
+            Rv32CheckKind::DoomBoot { .. } if !all_passed => {
+                results.push(TestResult {
+                    name: "doom_boot".into(),
+                    passed: false,
+                    failing_cycle: None,
+                    expected: Some("Doom boots to Z_Init / IWAD prompt with 0 unmapped writes".into()),
+                    actual: Some("skipped".into()),
+                    detail: "Skipped: fix the failing checks above first.".into(),
+                });
+            }
+            Rv32CheckKind::DoomBoot { max_cycles } => {
+                use bitlevel_sim::MemoryBus as _;
+                match TurboSim::compile_cpu_with_library(nl, lib) {
+                    Ok(mut sim) => {
+                        sim.reset_cpu();
+                        let mut machine = DoomMachine::new(doom_cartridge());
+                        let mut ran = 0u64;
+                        while ran < *max_cycles {
+                            let step = (*max_cycles - ran).min(100_000);
+                            let took = sim.run_cpu(&mut machine, step);
+                            ran = ran.saturating_add(took);
+                            let console = machine.console();
+                            if machine.frames() >= 1
+                                || (console.contains("Z_Init")
+                                    && console.contains("IWAD file 'doom1.wad' not found!"))
+                                || machine.halted().is_some()
+                                || took == 0
+                            {
+                                break;
+                            }
+                        }
+                        total_cycles = total_cycles.saturating_add(ran);
+                        let console = machine.console();
+                        let unmapped = machine.unmapped_writes();
+                        let booted = (machine.frames() >= 1
+                            || (console.contains("Z_Init")
+                                && console.contains("IWAD file 'doom1.wad' not found!")))
+                            && unmapped == 0;
+                        if !booted {
+                            all_passed = false;
+                            first_failure_cycle.get_or_insert(ran);
+                        }
+                        results.push(TestResult {
+                            name: "doom_boot".into(),
+                            passed: booted,
+                            failing_cycle: (!booted).then_some(ran),
+                            expected: Some("Doom boots to Z_Init / IWAD prompt with 0 unmapped writes".into()),
+                            actual: Some(if booted {
+                                format!("booted in {ran} cycles")
+                            } else {
+                                format!("stopped after {ran} cycles ({unmapped} unmapped writes)")
+                            }),
+                            detail: if booted {
+                                format!("Doom booted cleanly in {ran} cycles.")
+                            } else if unmapped > 0 {
+                                format!("Doom startup performed {unmapped} unmapped bus write(s).")
+                            } else {
+                                format!(
+                                    "CPU did not reach Doom startup within {max_cycles} cycles."
+                                )
+                            },
+                        });
+                    }
+                    Err(diags) => {
+                        all_passed = false;
+                        first_failure_cycle.get_or_insert(0);
+                        results.push(TestResult {
+                            name: "doom_boot".into(),
+                            passed: false,
+                            failing_cycle: Some(0),
+                            expected: Some("Valid RV32IM CPU bus".into()),
+                            actual: Some("Compile error".into()),
+                            detail: format_diags(&diags),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let passed_tests = results.iter().filter(|r| r.passed).count();
+    let total_tests = results.len().max(1);
+    let passed = all_passed && !results.is_empty();
+    let metrics = CellMetrics::estimate_from_netlist(nl);
+    let earned_medals = sim_thresholds.compute_medals(passed, &metrics, total_cycles);
+
+    VerificationReport {
+        level_id: spec.id.clone(),
+        passed,
+        total_tests,
+        passed_tests,
+        total_cycles,
+        first_failure_cycle,
+        metrics,
+        netlist_hash: Some(nl.structural_hash()),
+        earned_medals,
+        results,
+        diagnostics: diagnostics.to_vec(),
         waveform: None,
     }
 }
@@ -3826,41 +3961,56 @@ pub fn default_geometry_for_kind(
         SchematicNodeKind::Note { .. } => (Vec2::new(192.0, 96.0), Vec::new()),
         SchematicNodeKind::CustomComponent(comp_ref) => {
             if let Some(def) = library.get(comp_ref) {
-                let mut ins = Vec::new();
-                let mut outs = Vec::new();
-                for p in &def.ports {
-                    if p.dir == PortDir::Output {
-                        outs.push(p);
-                    } else {
-                        ins.push(p);
-                    }
-                }
-                let rows = ins.len().max(outs.len()).max(2);
-                let h = (rows as f32) * 24.0 + 24.0;
-                let w = 112.0;
-                let mut pins = Vec::new();
-                for (i, p) in ins.iter().enumerate() {
-                    pins.push(PinLayout {
-                        name: p.name.clone(),
-                        dir: p.dir,
-                        width: p.width,
-                        offset: Vec2::new(0.0, 20.0 + (i as f32) * 24.0),
-                    });
-                }
-                for (i, p) in outs.iter().enumerate() {
-                    pins.push(PinLayout {
-                        name: p.name.clone(),
-                        dir: p.dir,
-                        width: p.width,
-                        offset: Vec2::new(w, 20.0 + (i as f32) * 24.0),
-                    });
-                }
-                (Vec2::new(w, h), pins)
+                board::custom_component_geometry(def)
             } else {
-                (Vec2::new(96.0, 56.0), Vec::new())
+                (Vec2::new(128.0, 50.0), Vec::new())
             }
         }
     }
+}
+
+fn doom_cpu_starter_schematic(
+    name: &str,
+    ports: &[bitlevel_core::PortDef],
+    lib: &ComponentLibrary,
+) -> SchematicGraph {
+    let mut g = SchematicGraph::new(name);
+    let mut in_idx = 0usize;
+    let mut out_idx = 0usize;
+    for port in ports {
+        match port.dir {
+            PortDir::Input | PortDir::InOut => {
+                let kind = if port.dir == PortDir::InOut {
+                    SchematicNodeKind::InOutPort {
+                        name: port.name.clone(),
+                        width: port.width,
+                        pullup: false,
+                    }
+                } else {
+                    SchematicNodeKind::InputPort {
+                        name: port.name.clone(),
+                        width: port.width,
+                        key: None,
+                    }
+                };
+                let (sz, pins) = default_geometry_for_kind(&kind, lib);
+                let pos = Vec2::new(544.0, 64.0 + (in_idx as f32) * 80.0);
+                g.add_node(&port.name, kind, pos, sz, pins);
+                in_idx += 1;
+            }
+            PortDir::Output => {
+                let kind = SchematicNodeKind::OutputPort {
+                    name: port.name.clone(),
+                    width: port.width,
+                };
+                let (sz, pins) = default_geometry_for_kind(&kind, lib);
+                let pos = Vec2::new(960.0, 64.0 + (out_idx as f32) * 80.0);
+                g.add_node(&port.name, kind, pos, sz, pins);
+                out_idx += 1;
+            }
+        }
+    }
+    g
 }
 
 /// Bits shown on a splitter / joiner card in the tray; placing one resizes it to the mission's bus.
@@ -4490,9 +4640,9 @@ endmodule
         assert!(ctrl.synth_error.is_none(), "{:?}", ctrl.synth_error);
         assert!(ctrl.synth_layout.is_some(), "the CPU is drawn on the board");
         assert_eq!(ctrl.bench_mode, BenchMode::VerilogHw);
-        ctrl.set_bench_mode(BenchMode::Build); // locked here: stays Verilog
+        ctrl.set_bench_mode(BenchMode::Firmware); // locked here: stays hardware
         assert_eq!(ctrl.bench_mode, BenchMode::VerilogHw);
-        ctrl.active_tab = EditorTab::Schematic; // e.g. after ⌘B; the Doom CPU still comes from Verilog
+        ctrl.active_tab = EditorTab::Schematic; // e.g. after ⌘B; in VerilogHw the Doom CPU still comes from Verilog
         ctrl.sync_and_simulate();
         let (nl, _) = ctrl.doom_cpu().expect("reference CPU netlist");
         let (_, alu) = bitlevel_sim::rv32_kit::test_kit()[0];
@@ -4854,5 +5004,163 @@ endmodule
 
         let _ = fs::remove_dir_all(&src_dir);
         let _ = fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn tier7_missions_and_fast_track_load_and_verify_in_controller() {
+        let (mut ctrl, dir) = temp_controller("tier7_ui");
+
+        let summary = ctrl.campaign_summary();
+        let t7 = summary
+            .tiers
+            .iter()
+            .find(|t| t.tier == TierId::Tier7Machine32)
+            .expect("Tier 7 present in campaign summary");
+        assert_eq!(t7.total_levels, 11);
+        assert_ne!(
+            crate::theme::tier_color(TierId::Tier7Machine32),
+            crate::theme::tier_color(TierId::Tier6ProtocolAsic)
+        );
+
+        let ids = [
+            "7.01", "7.02", "7.03", "7.04", "7.05", "7.06", "7.07", "7.08", "7.09", "7.10",
+            "T7-SKIP",
+        ];
+        for id in ids {
+            ctrl.select_level(LevelId::new(id));
+            let spec = ctrl.active_level().expect("active level");
+            assert_eq!(spec.tier, TierId::Tier7Machine32);
+            assert!(
+                ctrl.allowed_bench_modes()
+                    .iter()
+                    .any(|(m, lock)| *m == BenchMode::Firmware && lock.is_some()),
+                "Firmware mode should be locked on {id}"
+            );
+            if id != "T7-SKIP" {
+                assert!(
+                    ctrl.allowed_bench_modes()
+                        .contains(&(BenchMode::Build, None)),
+                    "Build mode should be unlocked on {id} per allowed_modes"
+                );
+            }
+        }
+
+        // Verify `verify_rv32_checks` flattens `CustomInst` cells when verifying a schematic CPU.
+        ctrl.select_level(LevelId::new("7.04"));
+        ctrl.set_bench_mode(BenchMode::Build);
+        assert_eq!(ctrl.bench_mode, BenchMode::Build);
+        ctrl.load_reference_solution();
+        let ref_synth = synthesize_verilog_with_options(
+            "rv32_core",
+            &ctrl.verilog_source,
+            SynthOptions {
+                lower_arithmetic_to_gates: false,
+                run_linter: true,
+            },
+        );
+        let core_nl = ref_synth.netlist.expect("reference core netlist");
+        let core_def = CustomComponentDef {
+            component_ref: ComponentRef::new("WrapCore", 1),
+            display_name: "WrapCore".into(),
+            description: "Wrapped RV32IM core".into(),
+            is_reference_library: false,
+            ports: core_nl.ports.clone(),
+            metrics: Default::default(),
+            netlist: core_nl,
+            schematic: None,
+        };
+        let wrap_ref = ctrl.save_bundle.user_components.publish_version(core_def);
+        ctrl.refresh_component_library();
+        let lib = ctrl.build_component_library();
+        let mut wrap_nl = Netlist::new("rv32_top");
+        let mut ins = BTreeMap::new();
+        let mut outs = BTreeMap::new();
+        for p in &ctrl.active_level().unwrap().ports {
+            let nid = wrap_nl.add_net(&p.name, p.width);
+            wrap_nl.ports.push(p.clone());
+            wrap_nl.port_nets.insert(p.name.clone(), nid);
+            if p.dir == PortDir::Output {
+                outs.insert(p.name.clone(), nid);
+            } else {
+                ins.insert(p.name.clone(), nid);
+            }
+        }
+        wrap_nl.add_cell(
+            "u_core",
+            CellKind::CustomInst {
+                component_id: wrap_ref.id.0,
+                version: wrap_ref.version,
+            },
+            1,
+            ins,
+            outs,
+        );
+        let spec_704 = ctrl.active_level().unwrap().clone();
+        if let VerificationSpec::Rv32Core { checks } = &spec_704.verification_spec {
+            let rep = verify_rv32_checks(
+                &spec_704,
+                &wrap_nl,
+                &lib,
+                checks,
+                MedalThresholds::default(),
+                &[],
+            );
+            assert!(rep.passed, "CustomInst 7.04 failed: {:#?}", rep.results);
+        } else {
+            panic!("expected Rv32Core spec on 7.04");
+        }
+
+        // Reference solutions for VerilogRtl (7.01, 7.07 mul/div) and Rv32Core (7.04, 7.10 Doom)
+        // synthesize word-level and pass `verify_current_level()` cleanly through GameController.
+        for id in ["7.01", "7.04", "7.07", "7.10"] {
+            ctrl.select_level(LevelId::new(id));
+            let starter_hash = ctrl.verilog_source_hash();
+            ctrl.load_reference_solution();
+            assert_ne!(
+                ctrl.verilog_source_hash(),
+                starter_hash,
+                "verilog_source_hash must update when load_reference_solution updates verilog_source on {id}"
+            );
+            assert!(
+                ctrl.synth_error.is_none(),
+                "{id} synth_error: {:?}",
+                ctrl.synth_error
+            );
+            let report = ctrl.verify_current_level();
+            assert!(
+                report.passed,
+                "{id} failed verify_current_level: {:#?}",
+                report.results
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn board_revision_is_constant_across_sim_ticks_and_inputs() {
+        let (mut ctrl, dir) = temp_controller("board_rev_stability");
+        ctrl.select_level(LevelId::new("2.01"));
+        let rev0 = ctrl.board_revision();
+        let sim0 = ctrl.sim_revision();
+
+        ctrl.set_input_value("d", LogicVec::from_u64(1, 1));
+        assert_eq!(ctrl.board_revision(), rev0, "set_input_value must not bust geometry caches");
+        assert!(ctrl.sim_revision() > sim0);
+
+        let sim1 = ctrl.sim_revision();
+        ctrl.step_clock();
+        assert_eq!(ctrl.board_revision(), rev0, "step_clock must not bust geometry caches");
+        assert!(ctrl.sim_revision() > sim1);
+
+        let sim2 = ctrl.sim_revision();
+        ctrl.run_cycles(4);
+        assert_eq!(ctrl.board_revision(), rev0, "run_cycles must not bust geometry caches");
+        assert!(ctrl.sim_revision() > sim2);
+
+        ctrl.scrub_to_cycle(Some(1));
+        assert_eq!(ctrl.board_revision(), rev0);
+        assert_eq!(ctrl.verilog_source_hash(), ctrl.verilog_source_hash());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1416,4 +1416,130 @@ endmodule
         let res = synthesize_verilog("a", src);
         assert!(res.diagnostics.iter().any(|d| d.code == "HDL-E230"));
     }
+
+    #[test]
+    fn array_port_conflict_emits_e231() {
+        let src = "module a(input [7:0] m, output [7:0] q); reg [7:0] m [0:3]; assign q = m[0]; endmodule";
+        let res = synthesize_verilog("a", src);
+        assert!(res.diagnostics.iter().any(|d| d.code == "HDL-E231"), "{:?}", res.diagnostics);
+    }
+
+    #[test]
+    fn array_descending_range_and_net_names() {
+        let src = "module a(input clk, input [1:0] wi, input [1:0] ri, input [7:0] d, output [7:0] q, output [7:0] q_const);
+            reg [7:0] m [3:0];
+            always @(posedge clk) m[wi] <= d;
+            assign q = m[ri];
+            assign q_const = m[2];
+        endmodule";
+        let res = synthesize_verilog("a", src);
+        assert!(res.diagnostics.iter().all(|d| !d.is_error()), "{:?}", res.diagnostics);
+        let nl = res.netlist.unwrap();
+        for k in 0..4 {
+            assert!(nl.nets.iter().any(|n| n.name == format!("m[{k}]")), "missing net m[{k}]");
+        }
+        let mut sim = bitlevel_sim::SimEngine::new(nl);
+        let step = |sim: &mut bitlevel_sim::SimEngine, wi, ri, d| {
+            let m = BTreeMap::from([
+                ("wi".to_string(), LogicVec::from_u64(wi, 2)),
+                ("ri".to_string(), LogicVec::from_u64(ri, 2)),
+                ("d".to_string(), LogicVec::from_u64(d, 8)),
+            ]);
+            sim.step(&m);
+        };
+        step(&mut sim, 2, 2, 0xAB);
+        step(&mut sim, 3, 2, 0xCD);
+        assert_eq!(sim.get_output("q").unwrap().to_u64(), Some(0xAB));
+        assert_eq!(sim.get_output("q_const").unwrap().to_u64(), Some(0xAB));
+        step(&mut sim, 0, 3, 0x11);
+        assert_eq!(sim.get_output("q").unwrap().to_u64(), Some(0xCD));
+    }
+
+    #[test]
+    fn array_nonzero_base_and_const_write_and_read() {
+        for range in ["[2:5]", "[5:2]"] {
+            let src = format!(
+                "module a(input clk, input we, input [2:0] wi, input [2:0] ri, input [7:0] d,
+                          output [7:0] q, output [7:0] q3, output [7:0] q_oor);
+                    reg [7:0] m {range};
+                    always @(posedge clk) begin
+                        if (we) m[wi] <= d;
+                        else m[3] <= d;
+                    end
+                    assign q = m[ri];
+                    assign q3 = m[3];
+                    assign q_oor = m[1];
+                endmodule"
+            );
+            let res = synthesize_verilog("a", &src);
+            assert!(res.diagnostics.iter().all(|d| !d.is_error()), "{range}: {:?}", res.diagnostics);
+            let nl = res.netlist.unwrap();
+            for k in 2..=5 {
+                assert!(nl.nets.iter().any(|n| n.name == format!("m[{k}]")), "{range}: missing m[{k}]");
+            }
+            assert!(!nl.nets.iter().any(|n| n.name == "m[0]"), "{range}: unexpected m[0]");
+            let mut sim = bitlevel_sim::SimEngine::new(nl);
+            let step = |sim: &mut bitlevel_sim::SimEngine, we, wi, ri, d| {
+                let m = BTreeMap::from([
+                    ("we".to_string(), LogicVec::from_u64(we, 1)),
+                    ("wi".to_string(), LogicVec::from_u64(wi, 3)),
+                    ("ri".to_string(), LogicVec::from_u64(ri, 3)),
+                    ("d".to_string(), LogicVec::from_u64(d, 8)),
+                ]);
+                sim.step(&m);
+            };
+            // Const write to m[3] (we=0)
+            step(&mut sim, 0, 0, 3, 0x42);
+            // Dynamic write to m[5] (we=1)
+            step(&mut sim, 1, 5, 3, 0x99);
+            assert_eq!(sim.get_output("q").unwrap().to_u64(), Some(0x42), "{range}");
+            assert_eq!(sim.get_output("q3").unwrap().to_u64(), Some(0x42), "{range}");
+            assert_eq!(sim.get_output("q_oor").unwrap().to_u64(), Some(0), "{range}");
+            // Dynamic read at index 5
+            step(&mut sim, 1, 2, 5, 0x77);
+            assert_eq!(sim.get_output("q").unwrap().to_u64(), Some(0x99), "{range}");
+            // Out-of-range dynamic read (index 1 < base 2, and index 6 > 5) -> 0
+            step(&mut sim, 1, 2, 1, 0x77);
+            assert_eq!(sim.get_output("q").unwrap().to_u64(), Some(0), "{range}");
+            step(&mut sim, 1, 2, 6, 0x77);
+            assert_eq!(sim.get_output("q").unwrap().to_u64(), Some(0), "{range}");
+        }
+    }
+
+    #[test]
+    fn array_invalid_index_emits_diagnostic() {
+        let src_w = "module a(input clk, input [7:0] d, output [7:0] q);
+            reg [7:0] m [0:3];
+            always @(posedge clk) m[missing_idx] <= d;
+            assign q = m[0];
+        endmodule";
+        let res_w = synthesize_verilog("a", src_w);
+        assert!(res_w.diagnostics.iter().any(|d| d.is_error()), "{:?}", res_w.diagnostics);
+
+        let src_r = "module a(output [7:0] q);
+            reg [7:0] m [0:3];
+            assign q = m[missing_idx];
+        endmodule";
+        let res_r = synthesize_verilog("a", src_r);
+        assert!(res_r.diagnostics.iter().any(|d| d.code == "HDL-E206"), "{:?}", res_r.diagnostics);
+
+        let src_range = "module a(output [7:0] q);
+            reg [7:0] m [BAD_PARAM:0];
+            assign q = m[0];
+        endmodule";
+        let res_range = synthesize_verilog("a", src_range);
+        assert!(res_range.diagnostics.iter().any(|d| d.code == "HDL-E232"), "{:?}", res_range.diagnostics);
+    }
+
+    #[test]
+    fn signedness_covers_signed_literals_and_unary_neg() {
+        let src = "module s(input signed [7:0] a, output lt_neg, output div_neg);
+            assign lt_neg = (-a) < 8'sd0;
+            assign div_neg = (-a) / 8'sd2;
+        endmodule";
+        let opts = SynthOptions { lower_arithmetic_to_gates: false, run_linter: true };
+        let nl = synthesize_verilog_with_options("s", src, opts).netlist.unwrap();
+        assert!(nl.cells.iter().any(|c| c.kind == CellKind::Lt));
+        assert!(nl.cells.iter().any(|c| c.kind == CellKind::Div));
+    }
 }

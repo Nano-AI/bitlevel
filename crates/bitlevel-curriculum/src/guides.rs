@@ -283,6 +283,49 @@ pub fn guided_steps(id: &LevelId) -> Vec<GuideStep> {
             s("Wire all seven results to SEGMENTS", vec![drives("seg")]),
             test("Press Test (⌘⏎) to check all sixteen digits"),
         ],
+        "7.01" => vec![
+            s("Implement ADD/SUB, shifts, XOR/OR/AND, and SLT/SLTU in rv32_alu", vec![any(1)]),
+            test("Press Test (⌘⏎) to verify all 32-bit ALU operations"),
+        ],
+        "7.02" => vec![
+            s("Declare reg [31:0] x [0:31] with x0 hardwired to zero", vec![any(1)]),
+            test("Press Test (⌘⏎) to check dual reads and x0 protection"),
+        ],
+        "7.03" => vec![
+            s("Slice opcode/rd/funct3/rs1/rs2/funct7 and build all 5 immediates", vec![any(1)]),
+            test("Press Test (⌘⏎) to verify every immediate format"),
+        ],
+        "7.04" => vec![
+            s("Wire pc, decoder, regfile, and SW onto the 9-port bus", vec![any(1)]),
+            test("Press Test (⌘⏎) to boot First Light in lockstep"),
+        ],
+        "7.05" => vec![
+            s("Add full RV32I ALU ops, branches, AUIPC, JAL, and JALR", vec![any(1)]),
+            test("Press Test (⌘⏎) to pass branch and jump suites"),
+        ],
+        "7.06" => vec![
+            s("Shift byte/half lanes for LB/LH/LW/LBU/LHU and SB/SH/SW", vec![any(1)]),
+            test("Press Test (⌘⏎) to pass load, store, and x0 suites"),
+        ],
+        "7.07" => vec![
+            s("Implement 64-bit MUL* products and RISC-V DIV/REM edge rules", vec![any(1)]),
+            test("Press Test (⌘⏎) to verify all 8 RV32M instructions"),
+        ],
+        "7.08" => vec![
+            s("Connect rv32_muldiv when funct7 == 7'b0000001", vec![any(1)]),
+            test("Press Test (⌘⏎) to certify all 10 RV32IM compliance tests"),
+        ],
+        "7.09" => vec![
+            s("Ensure AUIPC, stack loads/stores, and byte stores are ready", vec![any(1)]),
+            test("Press Test (⌘⏎) to run the compiled C console test"),
+        ],
+        "7.10" => vec![
+            s("Confirm your 9-port rv32_core compiles cleanly for Turbo JIT", vec![any(1)]),
+            test("Press Test (⌘⏎) to pass the kit and boot DOOM"),
+        ],
+        "T7-SKIP" => vec![
+            test("Paste or build your RV32IM core, then press Test (⌘⏎)"),
+        ],
         _ => generic_steps(level_by_id(id).map(|l| l.mode)),
     }
 }

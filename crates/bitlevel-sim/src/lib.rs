@@ -12,6 +12,8 @@ pub mod protocols;
 pub mod schematic_compile;
 pub mod timing;
 pub mod turbo;
+#[cfg(feature = "jit")]
+mod turbo_jit;
 pub mod verify;
 
 pub use cpu::{
@@ -20,9 +22,10 @@ pub use cpu::{
 };
 pub use doom_machine::{
     DeviceMap, DoomMachine, MemoryBus, CONSOLE_ADDR, FB_BASE, FB_PIXELS, FRAME_FLIP_ADDR, HALT_ADDR, is_wad,
-    KEYBOARD_ADDR, NOMINAL_HZ, RAM_BYTES, ROM_BASE, TIMER_MS_ADDR, WAD_SIZE_ADDR,
+    KEYBOARD_ADDR, NOMINAL_HZ, RAM_BYTES, ROM_BASE, SOUND_ADDR, SOUND_CHANNELS, SOUND_START, SOUND_STOP,
+    SoundEvent, TIMER_MS_ADDR, WAD_SIZE_ADDR,
 };
-pub use lockstep::{check_cpu, CpuCheck, Divergence, StoreEvent};
+pub use lockstep::{check_cpu, check_cpu_with_budgets, CpuCheck, Divergence, StoreEvent};
 pub use engine::{ContentionEvent, SimConfig, SimEngine, SimSnapshot, MAX_SETTLE_ITERS};
 pub use pio::{
     decode_bitpio_word, BitPioBlock, BitPioBlockSnapshot, BitPioMachine, PinMapping, PioPinBus,

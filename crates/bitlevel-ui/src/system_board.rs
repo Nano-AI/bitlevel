@@ -8,18 +8,20 @@
 
 use crate::app::{BitLevelApp, file_label};
 use crate::board_overlays::node_rect;
-use crate::controller::EditorTab;
+use crate::controller::{BenchMode, EditorTab, GameController};
 use crate::doom_runner::{DoomCommand, DoomRunner, DoomStatus, PausedView, fetch_problem};
-use crate::gate_shapes::PANEL_TITLE_H;
-use crate::keys;
-use crate::materials::{self, PlateKind};
+use crate::gate_shapes::{PANEL_TITLE_H, TERMINAL_PIN_GUTTER, zoom_px, zoom_text_px};
+use crate::keys::{self, PressedKeyInfo};
+use crate::materials::{self, Elevation, PlateKind};
 use crate::theme;
 use bitlevel_core::{
-    DeviceKind, LogicVec, MEMORY_BUS_CPU_PINS, Netlist, NetlistHash, NodeId, PinId,
-    SchematicGraph, SchematicNode, SchematicNodeKind,
+    CellKind, DeviceKind, LogicVec, MEMORY_BUS_CPU_PINS, NetId, Netlist, NetlistHash, NodeId,
+    PinId, PortDir, SchematicGraph, SchematicNode, SchematicNodeKind,
 };
 use bitlevel_sim::rv32_kit::{doom_cartridge, test_kit};
-use bitlevel_sim::{DeviceMap, Divergence, StoreEvent, TurboSim, check_cpu, is_wad};
+use bitlevel_sim::{
+    ComponentLibrary, DeviceMap, Divergence, StoreEvent, TurboSim, check_cpu, is_wad,
+};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -32,19 +34,17 @@ use std::time::{Duration, Instant};
 
 const SCREEN_W: f32 = 320.0;
 const SCREEN_H: f32 = 200.0;
-/// Status poll while running; the runner publishes every ~30 ms (Fast run: every 250 ms) and
-/// frames come ~1 s apart.
-const POLL: Duration = Duration::from_millis(100);
+/// Status poll while running: a display frame, since the runner publishes each new Doom frame
+/// (up to 60 Hz) as soon as it is drawn.
+const POLL: Duration = Duration::from_millis(16);
 /// Keep polling this long after a command so its effect (e.g. Run starting) is picked up.
 const COMMAND_GRACE: Duration = Duration::from_millis(500);
 /// Cycle budget per kit program (the reference CPU needs well under 1M).
 const KIT_MAX_CYCLES: u64 = 2_000_000;
 /// Console lines the Terminal node shows (the newest that fit).
 const TERMINAL_LINES: usize = 40;
-/// One `x10 00000104` register cell in the CPU strip.
+/// One `x10 00000104` register cell in the CPU strip (world units).
 const REG_CELL_W: f32 = 92.0;
-/// Below this zoom the Control and Cartridge buttons are hidden (too small to use).
-const BUTTONS_MIN_ZOOM: f32 = 0.45;
 /// CPU ports the machine drives or reads itself; every other port is the player's own I/O.
 const MACHINE_PORTS: [&str; 9] = [
     "clk",
@@ -58,6 +58,85 @@ const MACHINE_PORTS: [&str; 9] = [
     "dmem_we",
 ];
 
+struct CachedBoardMeta {
+    board_revision: u64,
+    map_res: Result<DeviceMap, String>,
+    own_inputs: Vec<String>,
+    own_outputs: BTreeMap<String, usize>,
+    ram: Option<NodeId>,
+    cart: Option<NodeId>,
+    screen: Option<SchematicNode>,
+    terminal: Option<SchematicNode>,
+    control: Option<SchematicNode>,
+    cartridge: Option<SchematicNode>,
+    has_keyboard: bool,
+    circuit_rect: Option<(bitlevel_core::Vec2, bitlevel_core::Vec2)>,
+}
+
+impl CachedBoardMeta {
+    fn build(ctrl: &GameController) -> Self {
+        let board = ctrl.board_graph();
+        let board_revision = ctrl.board_revision();
+        let map_res = device_map(board);
+        let mut own_inputs = Vec::new();
+        let mut own_outputs = BTreeMap::new();
+        let mut ram = None;
+        let mut cart = None;
+        let mut screen = None;
+        let mut terminal = None;
+        let mut control = None;
+        let mut cartridge = None;
+        let mut has_keyboard = false;
+
+        for n in &board.nodes {
+            match &n.kind {
+                SchematicNodeKind::InputPort { name, .. }
+                    if !MACHINE_PORTS.contains(&name.as_str()) =>
+                {
+                    own_inputs.push(name.clone());
+                }
+                SchematicNodeKind::OutputPort { name, width }
+                    if !MACHINE_PORTS.contains(&name.as_str()) =>
+                {
+                    own_outputs.insert(name.clone(), *width);
+                }
+                SchematicNodeKind::Device(d) => match d {
+                    DeviceKind::Ram { .. } if ram.is_none() => ram = Some(n.id),
+                    DeviceKind::Cartridge { .. } if cart.is_none() => {
+                        cart = Some(n.id);
+                        cartridge = Some(n.clone());
+                    }
+                    DeviceKind::Screen { .. } if screen.is_none() => screen = Some(n.clone()),
+                    DeviceKind::Terminal { .. } if terminal.is_none() => terminal = Some(n.clone()),
+                    DeviceKind::Control { .. } if control.is_none() => control = Some(n.clone()),
+                    DeviceKind::Keyboard { .. }
+                        if !has_keyboard && keyboard_wired_to_bus(board, n.id) =>
+                    {
+                        has_keyboard = true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        Self {
+            board_revision,
+            map_res,
+            own_inputs,
+            own_outputs,
+            ram,
+            cart,
+            screen,
+            terminal,
+            control,
+            cartridge,
+            has_keyboard,
+            circuit_rect: ctrl.circuit_rect(),
+        }
+    }
+}
+
 pub struct SystemBoard {
     runner: DoomRunner,
     status: DoomStatus,
@@ -65,21 +144,34 @@ pub struct SystemBoard {
     last_command: Instant,
     /// Netlist the runner's CPU was started from.
     started: Option<NetlistHash>,
-    /// Machine last sent with `Configure`: the map and the RAM program's file (`None`: default).
+    /// Machine last sent with `Configure`: `(map, ram_program_file)`.
     configured: Option<(DeviceMap, Option<PathBuf>)>,
+    /// Fast key `(board_revision, ram_program_file)` matching `configured` in O(1).
+    configured_key: Option<(u64, Option<PathBuf>)>,
+    /// Cached device scan + `device_map` keyed by `board_revision`.
+    board_meta: Option<CachedBoardMeta>,
     /// Cartridge file the runner holds.
     cartridge: Option<PathBuf>,
     check: KitCheck,
+    /// Generation and CPU fingerprint for invalidating stale kit results when the CPU changes.
+    check_gen: u64,
+    check_source_hash: Option<u64>,
+    check_netlist_hash: Option<NetlistHash>,
+    /// Last-seen Verilog source & netlist hash to detect CPU edits.
+    last_source_hash: Option<u64>,
+    last_netlist_hash: Option<NetlistHash>,
     /// Framebuffer the image was built from, and the image.
     image: Option<(Arc<Vec<u32>>, Arc<RenderImage>)>,
     /// Status update last copied onto the board (terminal text, lamps).
     shown_updates: Option<u64>,
     /// Doom keys pressed through the Keyboard node and not yet released.
     held: BTreeSet<u8>,
+    /// Order of currently held bus-wired Keyboard presses `(node, gpui_key, doom_key)`.
+    held_stack: Vec<(NodeId, String, u8)>,
     mods: Modifiers,
     /// Values last sent to the CPU's own input ports.
     sent_inputs: BTreeMap<String, u64>,
-    /// Keys belong to the machine right now (its Keyboard is selected alone on a focused board).
+    /// Keys belong to the machine right now (its bus-wired Keyboard is selected alone on a focused board).
     keys_live: bool,
 }
 
@@ -105,16 +197,42 @@ impl SystemBoard {
             last_command: Instant::now(),
             started: None,
             configured: None,
+            configured_key: None,
+            board_meta: None,
             cartridge: None,
             check: KitCheck::Idle,
+            check_gen: 0,
+            check_source_hash: None,
+            check_netlist_hash: None,
+            last_source_hash: None,
+            last_netlist_hash: None,
             image: None,
             shown_updates: None,
             held: BTreeSet::new(),
+            held_stack: Vec::new(),
             mods: Modifiers::default(),
             sent_inputs: BTreeMap::new(),
             keys_live: false,
         }
     }
+}
+
+/// Drop the [`SystemBoard`] and explicitly release its cached `RenderImage` from the window's
+/// GPU atlas so leaving the Doom board or switching modes never leaks texture memory.
+pub(crate) fn clear_system(app: &mut BitLevelApp, window: &mut Window) {
+    if let Some(mut sys) = app.system.take() {
+        if let Some((_, img)) = sys.image.take() {
+            let _ = window.drop_image(img);
+        }
+        app.controller.machine_outputs.clear();
+    }
+}
+
+/// Whether Fast run is currently running on the machine (used to freeze the CPU circuit view).
+pub(crate) fn is_fast_run_active(app: &BitLevelApp) -> bool {
+    app.system
+        .as_ref()
+        .is_some_and(|p| p.status.running && p.status.fast_run)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -180,6 +298,7 @@ pub fn device_map(board: &SchematicGraph) -> Result<DeviceMap, String> {
         timer: None,
         frame_flip: None,
         halt: None,
+        sound: None,
     };
     let devices = pin_named(hub, "devices").into_iter().flat_map(|pin| wired_to(board, pin));
     for n in devices {
@@ -208,6 +327,9 @@ pub fn device_map(board: &SchematicGraph) -> Result<DeviceMap, String> {
             }
             DeviceKind::Timer { base } => {
                 map.timer.get_or_insert(base);
+            }
+            DeviceKind::Speaker { base } => {
+                map.sound.get_or_insert(base);
             }
             DeviceKind::Control { halt } => {
                 map.halt.get_or_insert(halt);
@@ -249,7 +371,25 @@ pub fn stall_sentence(status: &DoomStatus, threshold: u64) -> Option<String> {
 }
 
 pub fn readout(status: &DoomStatus) -> String {
-    format!("{:.1} MHz · {:.1} frames/s", status.mhz, status.fps)
+    let turbo = if status.turbo { "Turbo · " } else { "" };
+    format!("{turbo}{:.1} MHz · {:.1} frames/s", status.mhz, status.fps)
+}
+
+/// Turbo unlocks once "Check my CPU" passed every kit group for the CPU on the board (the
+/// result is cleared whenever the CPU changes).
+fn kit_passed(check: &KitCheck) -> bool {
+    matches!(check, KitCheck::Done(Ok(lines)) if !lines.is_empty() && lines.iter().all(|l| l.passed))
+}
+
+/// Toggle Turbo, or say how to unlock it.
+fn toggle_turbo(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) {
+    let Some(p) = app.system.as_ref() else { return };
+    let on = !p.status.turbo;
+    if on && !kit_passed(&p.check) {
+        app.set_status("Turbo unlocks once your CPU passes Check my CPU.", false, cx);
+        return;
+    }
+    send(app, DoomCommand::SetTurbo(on), window, cx);
 }
 
 /// `0x0000_0104`
@@ -281,10 +421,154 @@ pub fn divergence_sentence(d: &Divergence) -> String {
     )
 }
 
+/// Flatten `CellKind::CustomInst` cells against `library` so `bitlevel_sim::check_cpu`
+/// can evaluate hierarchical schematic CPUs without modifying `bitlevel-sim`.
+pub(crate) fn flatten_netlist_custom_insts(
+    netlist: &Netlist,
+    library: &ComponentLibrary,
+    visiting: &mut Vec<(String, u32)>,
+) -> Result<Netlist, String> {
+    if !netlist
+        .cells
+        .iter()
+        .any(|c| matches!(c.kind, CellKind::CustomInst { .. }))
+    {
+        return Ok(netlist.clone());
+    }
+    let mut flat = Netlist {
+        module_name: netlist.module_name.clone(),
+        ports: netlist.ports.clone(),
+        nets: netlist.nets.clone(),
+        port_nets: netlist.port_nets.clone(),
+        cells: Vec::new(),
+    };
+    let mut used_names: std::collections::HashSet<String> =
+        netlist.cells.iter().map(|c| c.name.clone()).collect();
+
+    for (idx, cell) in netlist.cells.iter().enumerate() {
+        let CellKind::CustomInst {
+            component_id,
+            version,
+        } = &cell.kind
+        else {
+            flat.add_cell(
+                cell.name.clone(),
+                cell.kind.clone(),
+                cell.width,
+                cell.inputs.clone(),
+                cell.outputs.clone(),
+            );
+            continue;
+        };
+
+        let def = library
+            .get_by_id(component_id, *version)
+            .ok_or_else(|| format!("Unknown custom component '{component_id}@v{version}'."))?;
+        let key = (component_id.clone(), *version);
+        if visiting.contains(&key) {
+            return Err(format!(
+                "Recursive custom component '{component_id}@v{version}' on cell '{}'.",
+                cell.name
+            ));
+        }
+        visiting.push(key);
+        let sub = flatten_netlist_custom_insts(&def.netlist, library, visiting);
+        visiting.pop();
+        let sub = sub?;
+
+        let prefix = if used_names.insert(format!("{}/", cell.name)) {
+            cell.name.clone()
+        } else {
+            format!("{}_{idx}", cell.name)
+        };
+        let mut sub_net_map = Vec::with_capacity(sub.nets.len());
+        for sub_net in &sub.nets {
+            let name = if let Some(rest) = sub_net.name.strip_prefix("__") {
+                format!("__{prefix}_{rest}")
+            } else {
+                format!("{prefix}/{}", sub_net.name)
+            };
+            let new_id = flat.add_net(name, sub_net.width);
+            if let Some(dst) = flat.nets.get_mut(new_id.0 as usize) {
+                dst.pullup = sub_net.pullup;
+                dst.pulldown = sub_net.pulldown;
+                dst.is_clock = sub_net.is_clock;
+            }
+            sub_net_map.push(new_id);
+        }
+
+        let mut sub_driven = vec![false; sub.nets.len()];
+        for sub_cell in &sub.cells {
+            if !matches!(sub_cell.kind, CellKind::PullUp | CellKind::PullDown) {
+                for &nid in sub_cell.outputs.values() {
+                    if let Some(d) = sub_driven.get_mut(nid.0 as usize) {
+                        *d = true;
+                    }
+                }
+            }
+            let remap = |m: &BTreeMap<String, NetId>| {
+                m.iter()
+                    .filter_map(|(k, &v)| sub_net_map.get(v.0 as usize).map(|&n| (k.clone(), n)))
+                    .collect()
+            };
+            flat.add_cell(
+                format!("{prefix}/{}", sub_cell.name),
+                sub_cell.kind.clone(),
+                sub_cell.width,
+                remap(&sub_cell.inputs),
+                remap(&sub_cell.outputs),
+            );
+        }
+
+        for port in &sub.ports {
+            let Some(&sub_net) = sub.port_nets.get(&port.name) else {
+                continue;
+            };
+            let Some(&mapped_sub) = sub_net_map.get(sub_net.0 as usize) else {
+                continue;
+            };
+            let w = port.width.max(1);
+            let drive_in = matches!(port.dir, PortDir::Input)
+                || (matches!(port.dir, PortDir::InOut)
+                    && !sub_driven.get(sub_net.0 as usize).copied().unwrap_or(false));
+            let drive_out = matches!(port.dir, PortDir::Output)
+                || (matches!(port.dir, PortDir::InOut)
+                    && sub_driven.get(sub_net.0 as usize).copied().unwrap_or(false));
+            if drive_in && let Some(&parent_in) = cell.inputs.get(&port.name) {
+                flat.add_cell(
+                    format!("{prefix}/__in_{}", port.name),
+                    CellKind::Buf,
+                    w,
+                    BTreeMap::from([("a".into(), parent_in)]),
+                    BTreeMap::from([("y".into(), mapped_sub)]),
+                );
+            }
+            if drive_out && let Some(&parent_out) = cell.outputs.get(&port.name) {
+                flat.add_cell(
+                    format!("{prefix}/__out_{}", port.name),
+                    CellKind::Buf,
+                    w,
+                    BTreeMap::from([("a".into(), mapped_sub)]),
+                    BTreeMap::from([("y".into(), parent_out)]),
+                );
+            }
+        }
+    }
+    Ok(flat)
+}
+
 /// Every kit program against `netlist` in lockstep with the RISC-V model. `Err` when the CPU
 /// can't run at all (e.g. a missing bus port).
 pub fn run_kit(netlist: &Netlist) -> Result<Vec<KitLine>, String> {
-    let mut sim = TurboSim::compile_cpu(netlist).map_err(|diags| {
+    run_kit_with_library(netlist, &ComponentLibrary::new())
+}
+
+/// Like [`run_kit`], resolving `CellKind::CustomInst` cells against `library`.
+pub fn run_kit_with_library(
+    netlist: &Netlist,
+    library: &ComponentLibrary,
+) -> Result<Vec<KitLine>, String> {
+    let mut sim = TurboSim::compile_cpu_with_library(netlist, library).map_err(|diags| {
         diags
             .iter()
             .map(|d| d.message.as_str())
@@ -295,10 +579,12 @@ pub fn run_kit(netlist: &Netlist) -> Result<Vec<KitLine>, String> {
     if let Some(why) = fetch_problem(&mut sim) {
         return Err(why);
     }
+    let mut visiting = Vec::new();
+    let flat = flatten_netlist_custom_insts(netlist, library, &mut visiting)?;
     test_kit()
         .iter()
         .map(|&(group, bin)| {
-            let c = check_cpu(netlist, bin, KIT_MAX_CYCLES).map_err(|diags| {
+            let c = check_cpu(&flat, bin, KIT_MAX_CYCLES).map_err(|diags| {
                 diags
                     .iter()
                     .map(|d| d.message.as_str())
@@ -320,9 +606,9 @@ pub fn run_kit(netlist: &Netlist) -> Result<Vec<KitLine>, String> {
 
 /// Largest whole-pixel scale of the 320×200 screen that fits `w`×`h`; shrinks below 1 only
 /// when even 1× doesn't fit.
+/// Fill the node (aspect kept): snapping to whole multiples made the picture jump while zooming.
 fn screen_scale(w: f32, h: f32) -> f32 {
-    let fit = (w / SCREEN_W).min(h / SCREEN_H).max(0.0);
-    if fit >= 1.0 { fit.floor() } else { fit }
+    (w / SCREEN_W).min(h / SCREEN_H).max(0.0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -377,6 +663,10 @@ fn send(app: &mut BitLevelApp, cmd: DoomCommand, window: &mut Window, cx: &mut C
                     let Some(p) = app.system.as_mut() else {
                         return false;
                     };
+                    if p.runner.updates() == p.status.updates {
+                        p.polling = p.status.running || p.last_command.elapsed() < COMMAND_GRACE;
+                        return p.polling;
+                    }
                     let status = p.runner.status();
                     // With Fast run on, the board redraws only for what its parts show (a new
                     // frame, console text, lamps, run state); the CPU circuit holds still.
@@ -403,16 +693,29 @@ fn send(app: &mut BitLevelApp, cmd: DoomCommand, window: &mut Window, cx: &mut C
     .detach();
 }
 
-/// The CPU in the Verilog editor right now, synthesized for turbo, or `None` (with a toast)
-/// if it doesn't build.
+fn cpu_source_hash(ctrl: &GameController) -> u64 {
+    if ctrl.bench_mode == BenchMode::Build {
+        ctrl.board_revision()
+    } else {
+        ctrl.verilog_source_hash()
+    }
+}
+
+/// The active CPU (Verilog editor in `VerilogHw`, or board schematic in `Build`), compiled for
+/// turbo, or `None` (with a toast) if it doesn't build.
 fn current_cpu(
     app: &mut BitLevelApp,
     cx: &mut Context<BitLevelApp>,
-) -> Option<(Netlist, Option<NetlistHash>)> {
-    let text = app.verilog_editor.read(cx).value().to_string();
-    app.controller.set_code_for_tab(EditorTab::Verilog, text);
+) -> Option<(Netlist, Option<NetlistHash>, std::sync::Arc<ComponentLibrary>)> {
+    if app.controller.bench_mode != BenchMode::Build {
+        let text = app.verilog_editor.read(cx).value().to_string();
+        app.controller.set_code_for_tab(EditorTab::Verilog, text);
+    }
     match app.controller.machine_cpu() {
-        Ok(cpu) => Some(cpu),
+        Ok((nl, hash)) => {
+            let lib = app.controller.build_component_library();
+            Some((nl, hash, lib))
+        }
         Err(why) => {
             app.set_status(why, true, cx);
             None
@@ -425,13 +728,13 @@ fn run(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>
         app.set_status(why, true, cx);
         return;
     }
-    let Some((netlist, hash)) = current_cpu(app, cx) else {
+    let Some((netlist, hash, lib)) = current_cpu(app, cx) else {
         return;
     };
     let Some(p) = app.system.as_mut() else { return };
     // A new or edited CPU (or one that failed to start) powers the machine on from scratch.
     if hash.is_none() || p.started != hash || p.status.error.is_some() {
-        p.runner.send(DoomCommand::Start(netlist));
+        p.runner.send(DoomCommand::StartWithLibrary(netlist, lib));
         p.started = hash;
     }
     send(app, DoomCommand::Run, window, cx);
@@ -448,18 +751,27 @@ pub(crate) fn check_my_cpu(app: &mut BitLevelApp, window: &mut Window, cx: &mut 
     if matches!(p.check, KitCheck::Running) {
         return;
     }
-    let Some((netlist, _)) = current_cpu(app, cx) else {
+    let Some((netlist, net_hash, lib)) = current_cpu(app, cx) else {
         return;
     };
+    let src_hash = cpu_source_hash(&app.controller);
     let Some(p) = app.system.as_mut() else { return };
     p.check = KitCheck::Running;
+    p.check_gen = p.check_gen.wrapping_add(1);
+    let check_gen = p.check_gen;
+    p.check_source_hash = Some(src_hash);
+    p.check_netlist_hash = net_hash;
+    p.last_source_hash = Some(src_hash);
+    p.last_netlist_hash = net_hash;
     let task = cx
         .background_executor()
-        .spawn(async move { run_kit(&netlist) });
+        .spawn(async move { run_kit_with_library(&netlist, &lib) });
     cx.spawn_in(window, async move |this, cx| {
         let result = task.await;
         let _ = this.update(cx, |app, cx| {
-            if let Some(p) = app.system.as_mut() {
+            if let Some(p) = app.system.as_mut()
+                && p.check_gen == check_gen
+            {
                 p.check = KitCheck::Done(result);
             }
             cx.notify();
@@ -521,7 +833,7 @@ fn remember_cartridge(app: &mut BitLevelApp, path: &Path) {
     if let Some(key) = device_node(board, |d| matches!(d, DeviceKind::Cartridge { .. }))
         .and_then(|id| app.controller.device_file_key(id))
     {
-        app.controller.device_files.insert(key, path.to_path_buf());
+        app.controller.set_device_file(key, path.to_path_buf());
     }
 }
 
@@ -554,6 +866,40 @@ pub(crate) fn key(app: &mut BitLevelApp, key: &str, mods: Modifiers, down: bool)
     true
 }
 
+/// Forward a key event directly to Doom when a `Screen` node is in fullscreen mode.
+/// Preserves `Escape` (unmodified) so Doom's in-game menu works; `Shift+Esc` and `⌘` shortcuts
+/// stay reserved for app fullscreen/command controls.
+pub(crate) fn screen_key_should_forward(key: &str, mods: Modifiers) -> bool {
+    !mods.platform
+        && !key.eq_ignore_ascii_case("f11")
+        && !(key == "escape" && mods.shift)
+}
+
+pub(crate) fn fullscreen_screen_key(
+    app: &mut BitLevelApp,
+    key: &str,
+    mods: Modifiers,
+    down: bool,
+) -> bool {
+    if app.system.is_none() || !screen_key_should_forward(key, mods) {
+        return false;
+    }
+    send_key(app, key, down);
+    true
+}
+
+/// Forward `Control` (fire) and `Shift` (run) changes to Doom while `Screen` is fullscreened.
+pub(crate) fn fullscreen_screen_modifiers(app: &mut BitLevelApp, mods: Modifiers) {
+    let Some(p) = app.system.as_mut() else { return };
+    let was = std::mem::replace(&mut p.mods, mods);
+    if was.control != mods.control {
+        send_key(app, "control", mods.control);
+    }
+    if was.shift != mods.shift {
+        send_key(app, "shift", mods.shift);
+    }
+}
+
 /// Ctrl is fire and Shift is run: modifier changes count as keys while the Keyboard has them.
 pub(crate) fn modifiers(app: &mut BitLevelApp, mods: Modifiers) {
     let live = keyboard_selected(app);
@@ -570,7 +916,26 @@ pub(crate) fn modifiers(app: &mut BitLevelApp, mods: Modifiers) {
     }
 }
 
-/// The machine's Keyboard node is selected on its own (keys go to the machine).
+/// Whether `id` is a Keyboard node wired to the Memory bus hub's `devices` pin.
+/// A gate-wired Keyboard (even on a board that also has a Memory bus) returns `false` so its
+/// keys stay on its gate-level `key[8]` output instead of going to the Doom runner.
+pub(crate) fn keyboard_wired_to_bus(board: &SchematicGraph, id: NodeId) -> bool {
+    let Some(hub) = board
+        .nodes
+        .iter()
+        .find(|n| matches!(n.kind, SchematicNodeKind::Device(DeviceKind::MemoryBus)))
+    else {
+        return false;
+    };
+    let Some(devices_pin) = pin_named(hub, "devices") else {
+        return false;
+    };
+    wired_to(board, devices_pin).any(|n| {
+        n.id == id && matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Keyboard { .. }))
+    })
+}
+
+/// The machine's bus-wired Keyboard node is selected on its own (keys go to the machine).
 fn keyboard_selected(app: &BitLevelApp) -> bool {
     if app.system.is_none() || app.controller.selected.len() != 1 {
         return false;
@@ -579,8 +944,7 @@ fn keyboard_selected(app: &BitLevelApp) -> bool {
     app.controller
         .selected
         .first()
-        .and_then(|id| board.node(*id))
-        .is_some_and(|n| matches!(n.kind, SchematicNodeKind::Device(DeviceKind::Keyboard { .. })))
+        .is_some_and(|&id| keyboard_wired_to_bus(board, id))
 }
 
 /// Keys belong to the machine (so ⌘⏎ and Ctrl+Enter stay with the game).
@@ -588,8 +952,27 @@ pub(crate) fn keys_live(app: &BitLevelApp) -> bool {
     app.system.as_ref().is_some_and(|p| p.keys_live)
 }
 
+/// Live pressed-key snapshot for a Keyboard node (bus-wired Doom Keyboard or gate-wired Keyboard).
+pub(crate) fn keyboard_readout(app: &BitLevelApp, node_id: NodeId) -> Option<PressedKeyInfo> {
+    if let Some(p) = app.system.as_ref()
+        && let Some((_, key, doom_key)) = p.held_stack.iter().rfind(|(id, _, _)| *id == node_id)
+    {
+        return Some(PressedKeyInfo {
+            label: keys::key_display_label(key),
+            ascii_or_code: keys::ascii_for_key(key).unwrap_or(*doom_key),
+            doom_key_code: Some(*doom_key),
+            doom_name: keys::doom_key_name(*doom_key),
+        });
+    }
+    app.controller.held_keyboard_key(node_id)
+}
+
 fn send_key(app: &mut BitLevelApp, key: &str, pressed: bool) {
-    let (Some(p), Some(doom_key)) = (app.system.as_mut(), keys::doom_key_for(key)) else {
+    let Some(doom_key) = keys::doom_key_for(key) else {
+        return;
+    };
+    let selected_kbd = app.controller.selected.first().copied();
+    let Some(p) = app.system.as_mut() else {
         return;
     };
     let changed = if pressed {
@@ -597,6 +980,14 @@ fn send_key(app: &mut BitLevelApp, key: &str, pressed: bool) {
     } else {
         p.held.remove(&doom_key)
     };
+    if pressed {
+        if let Some(kbd_id) = selected_kbd {
+            p.held_stack.retain(|(_, _, dk)| *dk != doom_key);
+            p.held_stack.push((kbd_id, key.to_string(), doom_key));
+        }
+    } else {
+        p.held_stack.retain(|(_, _, dk)| *dk != doom_key);
+    }
     if changed {
         p.runner.send(DoomCommand::Key { doom_key, pressed });
     }
@@ -616,6 +1007,7 @@ pub(crate) fn release_held(app: &mut BitLevelApp) {
             pressed: false,
         });
     }
+    p.held_stack.clear();
     p.mods = Modifiers::default();
 }
 
@@ -623,65 +1015,115 @@ pub(crate) fn release_held(app: &mut BitLevelApp) {
 // Keeping the runner in step with the board
 // ---------------------------------------------------------------------------------------------
 
+fn ensure_board_meta<'a>(p: &'a mut SystemBoard, ctrl: &GameController) -> &'a CachedBoardMeta {
+    let rev = ctrl.board_revision();
+    let stale = p
+        .board_meta
+        .as_ref()
+        .is_none_or(|m| m.board_revision != rev);
+    if stale {
+        p.board_meta = Some(CachedBoardMeta::build(ctrl));
+    }
+    // `board_meta` was just populated above when stale.
+    p.board_meta.as_ref().expect("board_meta populated")
+}
+
 /// Map, RAM program, cartridge file, the CPU's own inputs; then copy the latest status onto the
 /// board (terminal text, lamps).
 fn sync(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) {
     let doom = app.controller.is_doom_sandbox();
-    let board = app.controller.board_graph();
-    let ram = device_node(board, |d| matches!(d, DeviceKind::Ram { .. }));
-    let cart = device_node(board, |d| matches!(d, DeviceKind::Cartridge { .. }));
-    let map = device_map(board);
-    // The CPU's own ports (spec 8c): inputs to drive, outputs to light.
-    let mut own_inputs = Vec::new();
-    let mut own_outputs = BTreeMap::new();
-    for n in &board.nodes {
-        match &n.kind {
-            SchematicNodeKind::InputPort { name, .. } if !MACHINE_PORTS.contains(&name.as_str()) => {
-                own_inputs.push(name.clone());
+    let src_hash = cpu_source_hash(&app.controller);
+    let net_hash = app.controller.netlist_hash;
+    let board_rev = app.controller.board_revision();
+
+    let (ram, cart, has_own_inputs, needs_configure, fresh_outputs) = {
+        let Some(p) = app.system.as_mut() else { return };
+        if p.last_source_hash != Some(src_hash) || p.last_netlist_hash != net_hash {
+            let cpu_changed = p.check_source_hash.is_some_and(|h| h != src_hash)
+                || (p.check_netlist_hash.is_some() && net_hash != p.check_netlist_hash);
+            if cpu_changed && !matches!(p.check, KitCheck::Idle) {
+                p.check = KitCheck::Idle;
+                p.check_gen = p.check_gen.wrapping_add(1);
             }
-            SchematicNodeKind::OutputPort { name, width } if !MACHINE_PORTS.contains(&name.as_str()) => {
-                own_outputs.insert(name.clone(), *width);
-            }
-            _ => {}
+            p.last_source_hash = Some(src_hash);
+            p.last_netlist_hash = net_hash;
         }
-    }
-    let program_file = ram.and_then(|id| app.controller.device_file(id).cloned());
+        let meta = ensure_board_meta(p, &app.controller);
+        let ram = meta.ram;
+        let cart = meta.cart;
+        let has_own_inputs = !meta.own_inputs.is_empty();
+        let program_file = ram.and_then(|id| app.controller.device_file(id).cloned());
+        let needs_configure = p
+            .configured_key
+            .as_ref()
+            .is_none_or(|(r, f)| *r != board_rev || *f != program_file);
+        let fresh = p.shown_updates != Some(p.status.updates);
+        p.shown_updates = Some(p.status.updates);
+        (ram, cart, has_own_inputs, needs_configure, fresh)
+    };
+
+    let program_file = if needs_configure {
+        ram.and_then(|id| app.controller.device_file(id).cloned())
+    } else {
+        None
+    };
     let cart_file = cart.and_then(|id| app.controller.device_file(id).cloned());
-    let inputs: Vec<(String, u64)> = own_inputs
-        .into_iter()
-        .map(|name| {
-            let v = app.controller.input_value(&name).and_then(|v| v.to_u64()).unwrap_or(0);
-            (name, v)
-        })
-        .collect();
+    let inputs: Vec<(String, u64)> = if has_own_inputs {
+        let Some(p) = app.system.as_ref() else { return };
+        let Some(meta) = p.board_meta.as_ref() else { return };
+        meta.own_inputs
+            .iter()
+            .map(|name| {
+                let v = app
+                    .controller
+                    .input_value(name)
+                    .and_then(|v| v.to_u64())
+                    .unwrap_or(0);
+                (name.clone(), v)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let Some(p) = app.system.as_mut() else { return };
-    if let Ok(map) = map {
-        let want = (map, program_file);
-        if p.configured.as_ref() != Some(&want) {
-            p.configured = Some(want.clone());
-            // The program file is read off the UI thread; a newer machine wins over a slow read.
-            let file = want.1.clone();
-            let read = cx
-                .background_executor()
-                .spawn(async move { machine_program(file.as_deref(), doom) });
-            cx.spawn_in(window, async move |this, cx| {
-                let program = read.await;
-                let _ = this.update(cx, |app, cx| {
-                    if let Some(p) = app.system.as_mut()
-                        && p.configured.as_ref() == Some(&want)
-                    {
-                        p.runner.send(DoomCommand::Configure { map: want.0, program });
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+    if needs_configure {
+        let map_opt = p
+            .board_meta
+            .as_ref()
+            .and_then(|m| m.map_res.as_ref().ok().cloned());
+        if let Some(map) = map_opt {
+            p.configured_key = Some((board_rev, program_file.clone()));
+            let want = (map, program_file);
+            if p.configured.as_ref() != Some(&want) {
+                p.configured = Some(want.clone());
+                // The program file is read off the UI thread; a newer machine wins over a slow read.
+                let file = want.1.clone();
+                let read = cx
+                    .background_executor()
+                    .spawn(async move { machine_program(file.as_deref(), doom) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let program = read.await;
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(p) = app.system.as_mut()
+                            && p.configured.as_ref() == Some(&want)
+                        {
+                            p.runner.send(DoomCommand::Configure {
+                                map: want.0,
+                                program,
+                            });
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
         }
     }
     for (name, v) in inputs {
         if p.sent_inputs.get(&name) != Some(&v) {
-            p.runner.send(DoomCommand::SetInput { port: name.clone(), value: v });
+            p.runner
+                .send(DoomCommand::SetInput { port: name.clone(), value: v });
             p.sent_inputs.insert(name, v);
         }
     }
@@ -706,16 +1148,21 @@ fn sync(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp
             .detach();
         }
     }
-    let fresh = p.shown_updates != Some(p.status.updates);
-    p.shown_updates = Some(p.status.updates);
-    if fresh {
-        let lamps: BTreeMap<String, LogicVec> = p
-            .status
-            .outputs
-            .iter()
-            .filter_map(|(name, &v)| Some((name.clone(), LogicVec::from_u64(v, *own_outputs.get(name)?))))
-            .collect();
-        app.controller.machine_outputs = lamps;
+    if fresh_outputs {
+        let lamps: BTreeMap<String, LogicVec> = {
+            let Some(meta) = p.board_meta.as_ref() else { return };
+            p.status
+                .outputs
+                .iter()
+                .filter_map(|(name, &v)| {
+                    Some((name.clone(), LogicVec::from_u64(v, *meta.own_outputs.get(name)?)))
+                })
+                .collect()
+        };
+        if app.controller.machine_outputs != lamps {
+            app.controller.machine_outputs = lamps;
+            app.controller.bump_sim_revision();
+        }
     }
 }
 
@@ -743,11 +1190,6 @@ fn kit_summary(lines: &[KitLine]) -> (String, bool, Option<String>) {
         .find(|l| !l.passed)
         .map(|l| format!("{}: {}", l.group, l.why.as_deref().unwrap_or("failed")));
     (summary, all, first_fail)
-}
-
-/// Whether the Cartridge's button fits inside its node at this size on screen.
-fn cartridge_button_fits(w: f32, h: f32) -> bool {
-    w >= 104.0 && h >= 56.0
 }
 
 /// Why ⌘⏎ / Check my CPU can't run on a board without a machine, in plain words.
@@ -780,24 +1222,25 @@ fn body_rect(vp: bitlevel_core::Viewport, n: &SchematicNode) -> (f32, f32, f32, 
     (x + pad, y + title, (w - 2.0 * pad).max(0.0), (h - title - pad * 0.5).max(0.0))
 }
 
-/// Overlays for a board with a machine on it (none otherwise; the runner stops when the
-/// machine leaves the board).
-pub(crate) fn overlays(
+/// Ensure `app.system` exists, is synced with the board, and holds an up-to-date `RenderImage`.
+fn ensure_synced_system(
     app: &mut BitLevelApp,
     canvas_focused: bool,
+    force_keys_live: bool,
     window: &mut Window,
     cx: &mut Context<BitLevelApp>,
-) -> Vec<AnyElement> {
-    if !app.controller.is_layered() || !has_machine(app.controller.board_graph()) {
-        if app.system.take().is_some() {
-            app.controller.machine_outputs.clear();
-        }
-        return Vec::new();
+) -> bool {
+    if !app.controller.hosts_system_machine() || !has_machine(app.controller.board_graph()) {
+        clear_system(app, window);
+        return false;
     }
     if app.system.is_none() {
         app.system = Some(SystemBoard::new());
         // Run Doom remembers its WAD (often 12 MB, read off the UI thread by `sync`).
-        let cart = device_node(app.controller.board_graph(), |d| matches!(d, DeviceKind::Cartridge { .. }));
+        let cart = device_node(
+            app.controller.board_graph(),
+            |d| matches!(d, DeviceKind::Cartridge { .. }),
+        );
         if app.controller.is_doom_sandbox()
             && cart.is_some_and(|id| app.controller.device_file(id).is_none())
             && let Some(path) = remembered_wad()
@@ -806,9 +1249,12 @@ pub(crate) fn overlays(
         }
     }
     sync(app, window, cx);
-    let live = canvas_focused && keyboard_selected(app);
+    let live = force_keys_live || (canvas_focused && keyboard_selected(app));
+    if !live && app.system.as_ref().is_some_and(|p| !p.held.is_empty()) {
+        release_held(app);
+    }
     let Some(p) = app.system.as_mut() else {
-        return Vec::new();
+        return false;
     };
     p.keys_live = live;
     if p.image
@@ -820,37 +1266,51 @@ pub(crate) fn overlays(
             let _ = window.drop_image(old);
         }
     }
-    let image = p.image.as_ref().map(|(_, img)| img.clone());
-    let status = p.status.clone();
-    let stall = stall_sentence(&status, p.runner.stall_threshold());
-    let checking = matches!(p.check, KitCheck::Running);
-    let check_view = render_check(&p.check);
+    true
+}
 
-    let vp = app.controller.viewport;
-    let board = app.controller.board_graph();
-    let map_problem = device_map(board).err();
-    let first = |is: fn(&DeviceKind) -> bool| {
-        board
-            .nodes
-            .iter()
-            .find(|n| matches!(&n.kind, SchematicNodeKind::Device(d) if is(d)))
-            .cloned()
+/// Overlays for a board with a machine on it (none otherwise; the runner stops when the
+/// machine leaves the board).
+pub(crate) fn overlays(
+    app: &mut BitLevelApp,
+    canvas_focused: bool,
+    window: &mut Window,
+    cx: &mut Context<BitLevelApp>,
+) -> Vec<AnyElement> {
+    if !ensure_synced_system(app, canvas_focused, false, window, cx) {
+        return Vec::new();
+    }
+    let Some(p) = app.system.as_ref() else {
+        return Vec::new();
     };
-    let screen = first(|d| matches!(d, DeviceKind::Screen { .. }));
-    let terminal = first(|d| matches!(d, DeviceKind::Terminal { .. }));
-    let control = first(|d| matches!(d, DeviceKind::Control { .. }));
-    let has_keyboard = first(|d| matches!(d, DeviceKind::Keyboard { .. })).is_some();
-    let cartridge = first(|d| matches!(d, DeviceKind::Cartridge { .. }));
-    let no_cart_file = cartridge
-        .as_ref()
-        .is_none_or(|n| app.controller.device_file(n.id).is_none());
-    let circuit = app.controller.circuit_rect();
+    let vp = app.controller.viewport;
+    let zoom = vp.zoom;
     let doom = app.controller.is_doom_sandbox();
+    let no_cart_file = p
+        .board_meta
+        .as_ref()
+        .and_then(|m| m.cartridge.as_ref())
+        .is_none_or(|n| app.controller.device_file(n.id).is_none());
+
+    let live = p.keys_live;
+    let image = p.image.as_ref().map(|(_, img)| img.clone());
+    let status = &p.status;
+    let stall = stall_sentence(status, p.runner.stall_threshold());
+    let checking = matches!(p.check, KitCheck::Running);
+    let check_view = render_check(&p.check, zoom);
+    let meta = p.board_meta.as_ref().expect("board_meta populated by sync");
+    let map_problem = meta.map_res.as_ref().err().cloned();
+    let screen = meta.screen.as_ref();
+    let terminal = meta.terminal.as_ref();
+    let control = meta.control.as_ref();
+    let has_keyboard = meta.has_keyboard;
+    let cartridge = meta.cartridge.as_ref();
+    let circuit = meta.circuit_rect;
     let mut out = Vec::new();
 
-    // Screen: the framebuffer at the largest whole scale that fits the node.
+    // Screen: the framebuffer filling the node body (aspect kept), so it zooms with the board.
     if let (Some(n), Some(image)) = (screen, image) {
-        let (x, y, w, h) = body_rect(vp, &n);
+        let (x, y, w, h) = body_rect(vp, n);
         out.push(
             div()
                 .absolute()
@@ -881,51 +1341,88 @@ pub(crate) fn overlays(
         );
     }
 
-    // Terminal: the console's last lines at a readable size, newest at the bottom (the board
-    // paints its own text at the zoom's size, which a fitted board would hide).
+    // Terminal: the console's last lines scaled proportionally with zoom, keeping clear of the
+    // left pin gutter (`TERMINAL_PIN_GUTTER` reserved for `data[8]` and `we`).
     if let Some(n) = terminal {
-        let (x, y, w, h) = body_rect(vp, &n);
-        let gutter = (44.0 + 6.0) * vp.zoom; // the `data` / `we` pin names
-        let lines: Vec<&str> = status.console_tail.lines().collect();
-        let tail = &lines[lines.len().saturating_sub(TERMINAL_LINES)..];
+        let (x, y, w, h) = body_rect(vp, n);
+        let gutter = (TERMINAL_PIN_GUTTER + 6.0) * zoom;
+        let trimmed = status.console_tail.trim_end_matches('\n');
+        let mut tail: Vec<&str> = if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            trimmed.rsplit('\n').take(TERMINAL_LINES).collect()
+        };
+        tail.reverse();
         out.push(
             div()
                 .absolute()
                 .left(px(x + gutter))
-                .top(px(y + 4.0 * vp.zoom))
-                .w(px((w - gutter - 6.0 * vp.zoom).max(0.0)))
-                .h(px((h - 8.0 * vp.zoom).max(0.0)))
+                .top(px(y + 4.0 * zoom))
+                .w(px((w - gutter - 6.0 * zoom).max(0.0)))
+                .h(px((h - 8.0 * zoom).max(0.0)))
                 .overflow_hidden()
                 .v_flex()
                 .justify_end()
-                .children(tail.iter().map(|l| mono_line(l.to_string(), theme::SIG_ONE)))
+                .children(tail.into_iter().map(|l| mono_line(l.to_string(), theme::SIG_ONE, zoom)))
                 .into_any_element(),
         );
     }
 
-    // Control: Run / Pause, Reset, Fast run, Check my CPU, the readout and what to fix.
-    if let Some(n) = control.filter(|_| vp.zoom >= BUTTONS_MIN_ZOOM) {
-        let (x, y, w, h) = body_rect(vp, &n);
+    // Control: Run / Pause, Reset, Fast run, Check my CPU, readout and hints, always visible and
+    // scaled proportionally with zoom.
+    if let Some(n) = control {
+        let (x, y, w, h) = body_rect(vp, n);
         let running = status.running;
         let fast_run = status.fast_run;
-        let stop = |b: Stateful<Div>| b.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let buttons = div()
+        let turbo = status.turbo;
+        let turbo_ready = kit_passed(&p.check);
+        let btn = |id: &'static str, label: &'static str, kind: PlateKind, pressed: bool| {
+            materials::plate_button(id, label, kind, pressed)
+                .h(zoom_px(26.0, zoom))
+                .px(zoom_px(10.0, zoom))
+                .gap(zoom_px(4.0, zoom))
+                .rounded(zoom_px(4.0, zoom))
+                .text_size(zoom_text_px(theme::T13, zoom))
+                .flex_1()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        let row_gap = zoom_px(6.0, zoom);
+        let row1 = div()
             .h_flex()
-            .flex_wrap()
-            .gap_1p5()
-            .child(stop(if running {
-                materials::plate_button("sys-pause", "Pause", PlateKind::Secondary, false)
+            .w_full()
+            .gap(row_gap)
+            .child(if running {
+                btn("sys-pause", "Pause", PlateKind::Secondary, false)
                     .on_click(cx.listener(|app, _, window, cx| send(app, DoomCommand::Pause, window, cx)))
             } else {
-                materials::plate_button("sys-run", "Run", PlateKind::Primary, false)
+                btn("sys-run", "Run", PlateKind::Primary, false)
                     .on_click(cx.listener(|app, _, window, cx| run(app, window, cx)))
-            }))
-            .child(stop(
-                materials::plate_button("sys-reset", "Reset", PlateKind::Secondary, false)
+            })
+            .child(
+                btn("sys-reset", "Reset", PlateKind::Secondary, false)
                     .on_click(cx.listener(|app, _, window, cx| send(app, DoomCommand::Reset, window, cx))),
-            ))
-            .child(stop(
-                materials::plate_button("sys-fast-run", "Fast run", PlateKind::Secondary, fast_run)
+            )
+            .child(
+                btn("sys-turbo", "Turbo", PlateKind::Secondary, turbo)
+                    .opacity(if turbo || turbo_ready { 1.0 } else { 0.5 })
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(if turbo {
+                            "Turbo is on: the RV32IM spec your CPU passed runs in its place, in real time"
+                        } else if turbo_ready {
+                            "Run Doom at full speed on the RV32IM spec your CPU passed (reboots Doom)"
+                        } else {
+                            "Unlocks once your CPU passes Check my CPU"
+                        })
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|app, _, window, cx| toggle_turbo(app, window, cx))),
+            );
+        let row2 = div()
+            .h_flex()
+            .w_full()
+            .gap(row_gap)
+            .child(
+                btn("sys-fast-run", "Fast run", PlateKind::Secondary, fast_run)
                     .tooltip(move |window, cx| {
                         Tooltip::new(if fast_run {
                             "Fast run is on: the CPU and its registers update when you pause"
@@ -937,9 +1434,9 @@ pub(crate) fn overlays(
                     .on_click(cx.listener(move |app, _, window, cx| {
                         send(app, DoomCommand::SetFastRun(!fast_run), window, cx)
                     })),
-            ))
-            .child(stop(
-                materials::plate_button(
+            )
+            .child(
+                btn(
                     "sys-check-cpu",
                     if checking { "Checking…" } else { "Check my CPU" },
                     PlateKind::Secondary,
@@ -948,10 +1445,11 @@ pub(crate) fn overlays(
                 .when(!checking, |b| {
                     b.on_click(cx.listener(|app, _, window, cx| check_my_cpu(app, window, cx)))
                 }),
-            ));
+            );
         let note = |text: String, color: u32| {
             div()
-                .text_size(px(theme::T13))
+                .text_size(zoom_text_px(theme::T13, zoom))
+                .line_height(zoom_text_px(17.0, zoom))
                 .text_color(rgb(color))
                 .child(text)
         };
@@ -977,10 +1475,10 @@ pub(crate) fn overlays(
                 .h(px(h))
                 .overflow_hidden() // everything stays inside the Control node
                 .v_flex()
-                .gap_1p5()
-                .child(buttons)
+                .gap(row_gap)
+                .child(div().v_flex().w_full().gap(row_gap).child(row1).child(row2))
                 .when(status.cycles > 0, |c| {
-                    c.child(mono_line(readout(&status), theme::INK_2))
+                    c.child(mono_line(readout(status), theme::INK_2, zoom))
                 })
                 .children(check_view)
                 .when_some(error, |c, e| c.child(note(e, theme::SIG_X)))
@@ -993,8 +1491,7 @@ pub(crate) fn overlays(
 
     // Cartridge: Load WAD… (any file elsewhere: Load file… on its card); drop a file on it.
     if let Some(n) = cartridge {
-        let (x, y, w, h) = node_rect(vp, &n);
-        let fits = vp.zoom >= BUTTONS_MIN_ZOOM && cartridge_button_fits(w, h);
+        let (x, y, w, h) = node_rect(vp, n);
         let label = if doom { "Load WAD…" } else { "Load file…" };
         let id = n.id;
         out.push(
@@ -1011,30 +1508,36 @@ pub(crate) fn overlays(
                         drop_on_cartridge(app, path, window, cx);
                     }
                 }))
-                // Too small for the button: double-click the node or use its card instead.
-                .when(fits, |d| d.child(
-                    div().absolute().right(px(8.0 * vp.zoom)).bottom(px(8.0 * vp.zoom)).child(
-                        materials::plate_button("sys-load-cart", label, PlateKind::Secondary, false)
-                            .h(px(24.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if app.controller.is_doom_sandbox() {
-                                    prompt_for_wad(window, cx);
-                                } else {
-                                    crate::board_overlays::prompt_device_file(id, "Load file", window, cx);
-                                }
-                            })),
-                    ),
-                ))
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(8.0 * zoom))
+                        .bottom(px(8.0 * zoom))
+                        .child(
+                            materials::plate_button("sys-load-cart", label, PlateKind::Secondary, false)
+                                .h(zoom_px(24.0, zoom))
+                                .px(zoom_px(10.0, zoom))
+                                .rounded(zoom_px(4.0, zoom))
+                                .text_size(zoom_text_px(theme::T13, zoom))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.controller.is_doom_sandbox() {
+                                        prompt_for_wad(window, cx);
+                                    } else {
+                                        crate::board_overlays::prompt_device_file(id, "Load file", window, cx);
+                                    }
+                                })),
+                        ),
+                )
                 .into_any_element(),
         );
     }
 
     // PC and registers under the CPU circuit.
     if let Some((lo, hi)) = circuit {
-        let x = vp.pan.x + lo.x * vp.zoom;
-        let y = vp.pan.y + (hi.y + 24.0) * vp.zoom;
-        let w = ((hi.x - lo.x) * vp.zoom).max(REG_CELL_W * 4.0);
+        let x = vp.pan.x + lo.x * zoom;
+        let y = vp.pan.y + (hi.y + 24.0) * zoom;
+        let w = ((hi.x - lo.x) * zoom).max(REG_CELL_W * 4.0 * zoom);
         out.push(
             div()
                 .absolute()
@@ -1044,6 +1547,7 @@ pub(crate) fn overlays(
                 .child(render_cpu_strip(
                     status.paused_view.as_ref(),
                     status.running && status.fast_run,
+                    zoom,
                 ))
                 .into_any_element(),
         );
@@ -1051,10 +1555,482 @@ pub(crate) fn overlays(
     out
 }
 
-fn mono_line(text: String, color: u32) -> Div {
+/// Full-window views for `SystemBoard`-hosted devices (`Screen`, `Terminal`, `Control`,
+/// `Cartridge`), rendered at steady UI font sizes independent of canvas zoom.
+pub(crate) fn render_fullscreen_device(
+    app: &mut BitLevelApp,
+    id: NodeId,
+    window: &mut Window,
+    cx: &mut Context<BitLevelApp>,
+) -> Option<AnyElement> {
+    let (label, device) = app.controller.board_graph().node(id).and_then(|n| {
+        if let SchematicNodeKind::Device(d) = &n.kind {
+            Some((n.label.clone(), d.clone()))
+        } else {
+            None
+        }
+    })?;
+
+    match device {
+        DeviceKind::Screen { .. } => {
+            if !ensure_synced_system(app, true, true, window, cx) {
+                return None;
+            }
+            let p = app.system.as_ref()?;
+            let image = p.image.as_ref().map(|(_, img)| img.clone())?;
+            let running = p.status.running;
+            let status_text = if p.status.cycles > 0 {
+                readout(&p.status)
+            } else {
+                "Paused — press Run to start Doom".into()
+            };
+            let error = p
+                .board_meta
+                .as_ref()
+                .and_then(|m| m.map_res.as_ref().err().cloned())
+                .or_else(|| p.status.error.clone());
+            let no_wad = app.controller.is_doom_sandbox()
+                && p.board_meta
+                    .as_ref()
+                    .and_then(|m| m.cartridge.as_ref())
+                    .is_none_or(|c| app.controller.device_file(c.id).is_none());
+
+            let focus_handle = app.focus_handle.clone();
+            Some(
+                div()
+                    .id("fs-screen")
+                    .relative()
+                    .size_full()
+                    .bg(rgb(0x050608))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        window.focus(&focus_handle, cx);
+                    })
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let w = bounds.size.width.as_f32();
+                                let h = bounds.size.height.as_f32();
+                                let scale = (w / SCREEN_W).min(h / SCREEN_H).max(0.0);
+                                let sw = SCREEN_W * scale;
+                                let sh = SCREEN_H * scale;
+                                let rect = Bounds::new(
+                                    point(
+                                        bounds.origin.x + px((w - sw) * 0.5),
+                                        bounds.origin.y + px((h - sh) * 0.5),
+                                    ),
+                                    size(px(sw), px(sh)),
+                                );
+                                let _ = window.paint_image(
+                                    rect,
+                                    rect,
+                                    Corners::default(),
+                                    image,
+                                    0,
+                                    false,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(12.0))
+                            .left(px(12.0))
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(rgba(0x0C1016D8))
+                            .child(
+                                materials::plate_button(
+                                    "fs-scr-run-toggle",
+                                    if running { "Pause" } else { "Run" },
+                                    if running {
+                                        PlateKind::Secondary
+                                    } else {
+                                        PlateKind::Primary
+                                    },
+                                    false,
+                                )
+                                .h(px(26.0))
+                                .px_2p5()
+                                .text_size(px(theme::T13))
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if running {
+                                        send(app, DoomCommand::Pause, window, cx);
+                                    } else {
+                                        run(app, window, cx);
+                                    }
+                                    window.focus(&app.focus_handle, cx);
+                                })),
+                            )
+                            .when(no_wad, |bar| {
+                                bar.child(
+                                    materials::plate_button(
+                                        "fs-scr-wad",
+                                        "Load WAD…",
+                                        PlateKind::Secondary,
+                                        false,
+                                    )
+                                    .h(px(26.0))
+                                    .px_2p5()
+                                    .text_size(px(theme::T13))
+                                    .on_click(cx.listener(|_, _, window, cx| {
+                                        prompt_for_wad(window, cx);
+                                    })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .font(theme::mono_font(FontWeight::NORMAL))
+                                    .text_size(px(theme::T11))
+                                    .text_color(rgb(theme::INK_2))
+                                    .child(status_text),
+                            )
+                            .when_some(error, |bar, err| {
+                                bar.child(
+                                    div()
+                                        .text_size(px(theme::T11))
+                                        .text_color(rgb(theme::SIG_X))
+                                        .child(err),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        }
+        DeviceKind::Terminal { .. } => {
+            let synced = ensure_synced_system(app, false, false, window, cx);
+            let bus_wired = synced
+                && app
+                    .system
+                    .as_ref()
+                    .and_then(|p| p.board_meta.as_ref())
+                    .is_some_and(|m| m.terminal.as_ref().is_some_and(|t| t.id == id));
+            let text = if bus_wired {
+                app.system
+                    .as_ref()
+                    .map(|p| p.status.console_tail.clone())
+                    .unwrap_or_default()
+            } else {
+                app.controller.terminal_text(id).to_string()
+            };
+            let lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+            Some(
+                div()
+                    .id("fs-terminal")
+                    .v_flex()
+                    .size_full()
+                    .bg(rgb(theme::STEEL_950))
+                    .p_6()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(px(theme::T15))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::INK))
+                            .child(format!("Terminal · {label}")),
+                    )
+                    .child(
+                        materials::well()
+                            .id("fs-terminal-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .p_4()
+                            .v_flex()
+                            .gap_1()
+                            .overflow_y_scroll()
+                            .when(lines.is_empty(), |w| {
+                                w.child(
+                                    div()
+                                        .font(theme::mono_font(FontWeight::NORMAL))
+                                        .text_size(px(theme::T13))
+                                        .text_color(rgb(theme::INK_3))
+                                        .child("(no terminal output yet)"),
+                                )
+                            })
+                            .children(lines.into_iter().map(|line| {
+                                div()
+                                    .font(theme::mono_font(FontWeight::NORMAL))
+                                    .text_size(px(theme::T13))
+                                    .line_height(px(18.0))
+                                    .text_color(rgb(theme::SIG_ONE))
+                                    .child(line)
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        }
+        DeviceKind::Control { .. } => {
+            if !ensure_synced_system(app, false, false, window, cx) {
+                return None;
+            }
+            let p = app.system.as_ref()?;
+            let running = p.status.running;
+            let fast_run = p.status.fast_run;
+            let turbo = p.status.turbo;
+            let turbo_ready = kit_passed(&p.check);
+            let checking = matches!(p.check, KitCheck::Running);
+            let cycles = p.status.cycles;
+            let readout_line = readout(&p.status);
+            let stall = stall_sentence(&p.status, p.runner.stall_threshold());
+            let error = p
+                .board_meta
+                .as_ref()
+                .and_then(|m| m.map_res.as_ref().err().cloned())
+                .or_else(|| p.status.error.clone());
+            type KitCheckSnapshot = Result<Vec<(&'static str, bool, Option<String>)>, String>;
+            let check_lines: Option<KitCheckSnapshot> = match &p.check {
+                KitCheck::Idle | KitCheck::Running => None,
+                KitCheck::Done(Err(e)) => Some(Err(e.clone())),
+                KitCheck::Done(Ok(lines)) => Some(Ok(lines
+                    .iter()
+                    .map(|l| (l.group, l.passed, l.why.clone()))
+                    .collect())),
+            };
+            let reg_view = p.status.paused_view.clone();
+
+            Some(
+                div()
+                    .id("fs-control")
+                    .v_flex()
+                    .size_full()
+                    .bg(rgb(theme::STEEL_950))
+                    .p_6()
+                    .gap_4()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_size(px(theme::T15))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::INK))
+                                    .child(format!("Control · {label}")),
+                            )
+                            .when(cycles > 0, |row| {
+                                row.child(
+                                    div()
+                                        .font(theme::mono_font(FontWeight::NORMAL))
+                                        .text_size(px(theme::T13))
+                                        .text_color(rgb(theme::INK_2))
+                                        .child(readout_line),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                materials::plate_button(
+                                    "fs-ctrl-run",
+                                    if running { "Pause" } else { "Run" },
+                                    if running {
+                                        PlateKind::Secondary
+                                    } else {
+                                        PlateKind::Primary
+                                    },
+                                    false,
+                                )
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if running {
+                                        send(app, DoomCommand::Pause, window, cx);
+                                    } else {
+                                        run(app, window, cx);
+                                    }
+                                    window.focus(&app.focus_handle, cx);
+                                })),
+                            )
+                            .child(
+                                materials::plate_button(
+                                    "fs-ctrl-reset",
+                                    "Reset",
+                                    PlateKind::Secondary,
+                                    false,
+                                )
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    send(app, DoomCommand::Reset, window, cx);
+                                })),
+                            )
+                            .child(
+                                materials::plate_button(
+                                    "fs-ctrl-fast",
+                                    "Fast run",
+                                    PlateKind::Secondary,
+                                    fast_run,
+                                )
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    send(app, DoomCommand::SetFastRun(!fast_run), window, cx);
+                                })),
+                            )
+                            .child(
+                                materials::plate_button("fs-ctrl-turbo", "Turbo", PlateKind::Secondary, turbo)
+                                    .opacity(if turbo || turbo_ready { 1.0 } else { 0.5 })
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        toggle_turbo(app, window, cx);
+                                    })),
+                            )
+                            .child(
+                                materials::plate_button(
+                                    "fs-ctrl-kit",
+                                    if checking { "Checking…" } else { "Check my CPU" },
+                                    PlateKind::Secondary,
+                                    checking,
+                                )
+                                .when(!checking, |b| {
+                                    b.on_click(cx.listener(|app, _, window, cx| {
+                                        check_my_cpu(app, window, cx);
+                                    }))
+                                }),
+                            ),
+                    )
+                    .when_some(error, |c, err| {
+                        c.child(
+                            div()
+                                .text_size(px(theme::T13))
+                                .text_color(rgb(theme::SIG_X))
+                                .child(err),
+                        )
+                    })
+                    .when_some(stall, |c, s| {
+                        c.child(
+                            div()
+                                .text_size(px(theme::T13))
+                                .text_color(rgb(theme::AMBER))
+                                .child(s),
+                        )
+                    })
+                    .when_some(check_lines, |c, res| match res {
+                        Err(e) => c.child(
+                            materials::panel(Elevation::Flush).p_3().child(
+                                div()
+                                    .text_size(px(theme::T13))
+                                    .text_color(rgb(theme::SIG_X))
+                                    .child(e),
+                            ),
+                        ),
+                        Ok(lines) => c.child(
+                            materials::panel(Elevation::Flush)
+                                .v_flex()
+                                .p_3()
+                                .gap_1p5()
+                                .children(lines.into_iter().map(|(group, ok, why)| {
+                                    div()
+                                        .h_flex()
+                                        .gap_2()
+                                        .text_size(px(theme::T13))
+                                        .text_color(rgb(if ok {
+                                            theme::SIG_ONE
+                                        } else {
+                                            theme::SIG_X
+                                        }))
+                                        .child(format!(
+                                            "{} {group}",
+                                            if ok { "PASS" } else { "FAIL" }
+                                        ))
+                                        .when_some(why, |r, w| {
+                                            r.child(
+                                                div()
+                                                    .text_color(rgb(theme::INK_2))
+                                                    .child(w),
+                                            )
+                                        })
+                                })),
+                        ),
+                    })
+                    .child(render_cpu_strip(reg_view.as_ref(), running && fast_run, 1.0))
+                    .into_any_element(),
+            )
+        }
+        DeviceKind::Cartridge { .. } => {
+            let _ = ensure_synced_system(app, false, false, window, cx);
+            let doom = app.controller.is_doom_sandbox();
+            let file_name = app
+                .controller
+                .device_file(id)
+                .map(|p| file_label(p))
+                .unwrap_or_else(|| "None loaded".into());
+            let btn_label = if doom { "Load WAD…" } else { "Load file…" };
+            Some(
+                div()
+                    .id("fs-cartridge")
+                    .v_flex()
+                    .size_full()
+                    .bg(rgb(theme::STEEL_950))
+                    .p_6()
+                    .gap_4()
+                    .on_drop(cx.listener(|app, paths: &ExternalPaths, window, cx| {
+                        if let Some(path) = paths.paths().first() {
+                            drop_on_cartridge(app, path, window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(theme::T15))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::INK))
+                            .child(format!("Cartridge · {label}")),
+                    )
+                    .child(
+                        materials::panel(Elevation::Flush)
+                            .v_flex()
+                            .p_4()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .font(theme::mono_font(FontWeight::NORMAL))
+                                    .text_size(px(theme::T13))
+                                    .text_color(rgb(theme::INK_2))
+                                    .child(format!("Loaded file: {file_name}")),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .gap_2()
+                                    .child(
+                                        materials::plate_button(
+                                            "fs-cart-load",
+                                            btn_label,
+                                            PlateKind::Primary,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(
+                                            move |app, _, window, cx| {
+                                                if app.controller.is_doom_sandbox() {
+                                                    prompt_for_wad(window, cx);
+                                                } else {
+                                                    crate::board_overlays::prompt_device_file(
+                                                        id,
+                                                        "Load file",
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        )),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn mono_line(text: String, color: u32, zoom: f32) -> Div {
     div()
         .font(theme::mono_font(FontWeight::NORMAL))
-        .text_size(px(theme::T11))
+        .text_size(zoom_text_px(theme::T11, zoom))
+        .line_height(zoom_text_px(14.0, zoom))
         .text_color(rgb(color))
         .whitespace_nowrap()
         .child(text)
@@ -1062,36 +2038,37 @@ fn mono_line(text: String, color: u32) -> Div {
 
 /// `pc` and `x0`..`x31` of the running (or stopped) CPU, wrapping to the circuit's width.
 /// `held`: Fast run is holding the values from the last stop.
-fn render_cpu_strip(view: Option<&PausedView>, held: bool) -> Div {
+fn render_cpu_strip(view: Option<&PausedView>, held: bool, zoom: f32) -> Div {
     let strip = materials::well()
         .h_flex()
         .flex_wrap()
-        .gap_x_3()
-        .gap_y_0p5()
-        .p_2();
+        .gap_x(zoom_px(12.0, zoom))
+        .gap_y(zoom_px(2.0, zoom))
+        .p(zoom_px(8.0, zoom))
+        .rounded(zoom_px(4.0, zoom));
     let Some(view) = view else {
         return strip.child(
             div()
-                .text_size(px(theme::T13))
+                .text_size(zoom_text_px(theme::T13, zoom))
                 .text_color(rgb(theme::INK_3))
                 .child("The PC and registers show here once the CPU runs."),
         );
     };
     let pc = view.pc.map_or("–".to_string(), |pc| format!("{pc:08x}"));
     let strip = strip
-        .child(mono_line(format!("pc {pc}"), theme::INK))
+        .child(mono_line(format!("pc {pc}"), theme::INK, zoom))
         .when(held, |s| {
-            s.child(mono_line("updates on Pause".into(), theme::INK_3))
+            s.child(mono_line("updates on Pause".into(), theme::INK_3, zoom))
         });
     match view.regs {
         Some(regs) => {
             strip.children(regs.iter().enumerate().map(|(k, r)| {
-                mono_line(format!("x{k:<2} {r:08x}"), theme::INK_2).w(px(REG_CELL_W))
+                mono_line(format!("x{k:<2} {r:08x}"), theme::INK_2, zoom).w(px(REG_CELL_W * zoom))
             }))
         }
         None => strip.child(
             div()
-                .text_size(px(theme::T13))
+                .text_size(zoom_text_px(theme::T13, zoom))
                 .text_color(rgb(theme::INK_3))
                 .child("Name the register file x (reg [31:0] x [0:31]) to see the registers."),
         ),
@@ -1099,18 +2076,24 @@ fn render_cpu_strip(view: Option<&PausedView>, held: bool) -> Div {
 }
 
 /// The kit result inside the Control: a summary and the first failure (it must fit the node).
-fn render_check(check: &KitCheck) -> Option<Div> {
+fn render_check(check: &KitCheck, zoom: f32) -> Option<Div> {
     let KitCheck::Done(result) = check else {
         return None;
     };
-    let text = |s: String, color: u32| div().text_size(px(theme::T13)).text_color(rgb(color)).child(s);
+    let text = |s: String, color: u32| {
+        div()
+            .text_size(zoom_text_px(theme::T13, zoom))
+            .line_height(zoom_text_px(17.0, zoom))
+            .text_color(rgb(color))
+            .child(s)
+    };
     Some(match result {
         Err(e) => div().child(text(e.clone(), theme::SIG_X)),
         Ok(lines) => {
             let (summary, all, first_fail) = kit_summary(lines);
             div()
                 .v_flex()
-                .gap_0p5()
+                .gap(zoom_px(2.0, zoom))
                 .child(text(summary, if all { theme::SIG_ONE } else { theme::SIG_X }))
                 .when_some(first_fail, |d, why| d.child(text(why, theme::INK_2)))
         }
@@ -1215,7 +2198,7 @@ mod tests {
         }
         let (w, h) = (1440.0 - 14.0, 900.0 - 52.0);
         let vp = crate::schematic_canvas::open_fit_viewport(&c, None, size(px(w), px(h)));
-        assert!(vp.zoom >= BUTTONS_MIN_ZOOM, "opens at zoom {}", vp.zoom);
+        assert!(vp.zoom > 0.0, "opens at zoom {}", vp.zoom);
         for n in c.layer.nodes.iter().filter(|n| matches!(n.kind, SchematicNodeKind::Device(_))) {
             let (x, y, nw, nh) = node_rect(vp, n);
             assert!(x >= 0.0 && y >= 0.0 && x + nw <= w && y + nh <= h, "{} off screen", n.label);
@@ -1260,9 +2243,52 @@ mod tests {
         assert_eq!(s, "1 of 3 test groups pass");
         assert!(!all);
         assert_eq!(fail.as_deref(), Some("load: At store #1, …"));
-        // Cartridge 208×80 world units: the button shows at the fitted zoom, not when tiny.
-        assert!(cartridge_button_fits(208.0 * 0.8, 80.0 * 0.8));
-        assert!(!cartridge_button_fits(208.0 * 0.45, 80.0 * 0.45));
+        let _ = (line, fail);
+    }
+
+    #[::core::prelude::v1::test]
+    fn gate_wired_keyboard_on_bus_board_is_not_bus_wired() {
+        let (mut c, dir) = doom("gate_kbd_bus");
+        let bus_kbd = node_of(&c, |k| matches!(k, SchematicNodeKind::Device(DeviceKind::Keyboard { .. })));
+        assert!(keyboard_wired_to_bus(c.board_graph(), bus_kbd));
+
+        // Place a second Keyboard with only gate-level wiring (bus pin left unwired).
+        let gate_kbd = c.place_component_at(
+            SchematicNodeKind::Device(DeviceKind::Keyboard { base: 0 }),
+            Vec2::new(-800.0, 500.0),
+        );
+        assert!(!keyboard_wired_to_bus(c.board_graph(), gate_kbd));
+        c.click_node(gate_kbd, false);
+        assert!(c.key_event("a", true));
+        let readout = c.held_keyboard_key(gate_kbd).expect("gate keyboard readout");
+        assert_eq!(readout.label, "A");
+        assert_eq!(readout.ascii_or_code, b'a');
+        assert_eq!(readout.doom_key_code, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn emptied_doom_board_reopens_empty() {
+        let (mut c, dir) = doom("emptied_doom");
+        let all_layer_ids: Vec<NodeId> = c.layer.nodes.iter().map(|n| n.id).collect();
+        assert!(!all_layer_ids.is_empty());
+        c.delete_nodes(&all_layer_ids);
+        assert!(c.layer.nodes.is_empty());
+
+        let project = c.export_project("Empty Doom");
+        assert!(project.layer.as_ref().is_some_and(|l| l.nodes.is_empty()));
+        let back = crate::project_file::ProjectFile::from_json(&project.to_json()).unwrap();
+        let (mut reopened, dir2) = controller("emptied_doom_reopen");
+        reopened.import_project(back);
+        assert!(reopened.is_doom_sandbox());
+        assert!(
+            reopened.layer.nodes.is_empty(),
+            "emptied Doom board must not reload the preset layer: {:?}",
+            reopened.layer.nodes.len()
+        );
+        assert!(!has_machine(reopened.board_graph()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[::core::prelude::v1::test]
@@ -1392,10 +2418,10 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn screen_scale_is_the_largest_whole_multiple_that_fits() {
-        assert_eq!(screen_scale(700.0, 450.0), 2.0);
+    fn screen_scale_fills_the_node_keeping_aspect() {
+        assert_eq!(screen_scale(700.0, 450.0), 2.1875);
         assert_eq!(screen_scale(960.0, 600.0), 3.0);
-        assert_eq!(screen_scale(959.0, 1000.0), 2.0);
+        assert_eq!(screen_scale(640.0, 1000.0), 2.0);
         assert_eq!(screen_scale(160.0, 200.0), 0.5);
     }
 
@@ -1454,5 +2480,254 @@ mod tests {
         for l in &lines {
             assert!(l.passed, "{}: {:?}", l.group, l.why);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn doom_build_mode_compiles_board_schematic_with_custom_inst_into_turbo_and_runner() {
+        use bitlevel_core::{CellKind, ComponentRef, CustomComponentDef, LogicVec, Netlist, PinId, PortDef, Vec2};
+        use crate::controller::{BenchMode, GameController};
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bitlevel_doom_build_custom_inst_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = bitlevel_curriculum::ProgressStore::at_path(dir.join("save.json"));
+        let mut ctrl = GameController::with_progress_store(store);
+        ctrl.select_sandbox(4);
+        assert!(ctrl.is_doom_sandbox());
+
+        // Both Build and VerilogHw are unlocked; Firmware stays locked.
+        let modes = ctrl.allowed_bench_modes();
+        assert!(modes.contains(&(BenchMode::Build, None)));
+        assert!(modes.contains(&(BenchMode::VerilogHw, None)));
+        assert!(modes.iter().any(|(m, why)| *m == BenchMode::Firmware && why.is_some()));
+
+        ctrl.set_bench_mode(BenchMode::Build);
+        assert_eq!(ctrl.bench_mode, BenchMode::Build);
+        // Combined board still keeps the Doom machine hosted (`hosts_system_machine`) and has a
+        // non-empty `circuit_rect` for the PC/register strip.
+        assert!(ctrl.hosts_system_machine());
+        assert!(ctrl.circuit_rect().is_some());
+        assert!(has_machine(ctrl.board_graph()));
+        assert!(device_map(ctrl.board_graph()).is_ok());
+
+        // Register a reusable 32-bit pass-through/adder-like CustomComponent and wire a
+        // schematic counter driving `imem_addr` so `fetch_problem` passes on DoomRunner.
+        let mut sub_nl = Netlist::new("PcStep");
+        let a_net = sub_nl.add_net("a", 32);
+        let y_net = sub_nl.add_net("y", 32);
+        let four = sub_nl.add_net("four", 32);
+        sub_nl.ports.push(PortDef::input("a", 32));
+        sub_nl.ports.push(PortDef::output("y", 32));
+        sub_nl.port_nets.insert("a".into(), a_net);
+        sub_nl.port_nets.insert("y".into(), y_net);
+        sub_nl.add_cell(
+            "c4",
+            CellKind::Const(LogicVec::from_u64(4, 32)),
+            32,
+            BTreeMap::new(),
+            BTreeMap::from([("y".into(), four)]),
+        );
+        sub_nl.add_cell(
+            "add4",
+            CellKind::Add,
+            32,
+            BTreeMap::from([("a".into(), a_net), ("b".into(), four)]),
+            BTreeMap::from([("y".into(), y_net)]),
+        );
+        let step_def = CustomComponentDef {
+            component_ref: ComponentRef::new("PcStep", 1),
+            display_name: "PcStep".into(),
+            description: "Adds 4".into(),
+            is_reference_library: false,
+            ports: sub_nl.ports.clone(),
+            metrics: Default::default(),
+            netlist: sub_nl,
+            schematic: None,
+        };
+        let step_ref = ctrl.save_bundle.user_components.publish_version(step_def);
+        ctrl.refresh_component_library();
+
+        let port_id = |ctrl: &GameController, name: &str| {
+            ctrl.schematic
+                .nodes
+                .iter()
+                .find(|n| match &n.kind {
+                    SchematicNodeKind::InputPort { name: pn, .. }
+                    | SchematicNodeKind::OutputPort { name: pn, .. } => pn == name,
+                    _ => false,
+                })
+                .map(|n| n.id)
+                .unwrap()
+        };
+        let clk = port_id(&ctrl, "clk");
+        let rst = port_id(&ctrl, "rst");
+        let imem_addr = port_id(&ctrl, "imem_addr");
+
+        let dff = ctrl.place_component(
+            SchematicNodeKind::Primitive(CellKind::Dff {
+                async_reset: false,
+                reset_value: LogicVec::zeros(32),
+            }),
+            "PC",
+            Vec2::new(720.0, 128.0),
+        );
+        let step_inst = ctrl
+            .place_custom_component(step_ref, Vec2::new(720.0, 256.0))
+            .unwrap();
+        // Connect PC.q (pin 3) -> PcStep.a (pin 0) -> PC.d (pin 2) and imem_addr (pin 0).
+        // Dff pins: 0=clk, 1=rst, 2=d, 3=q
+        assert!(ctrl.connect_pins(PinId { node: clk, index: 0 }, PinId { node: dff, index: 0 }).is_some());
+        assert!(ctrl.connect_pins(PinId { node: rst, index: 0 }, PinId { node: dff, index: 1 }).is_some());
+        // Resize splitter/adapt or direct 32-bit? Dff width comes from wire/compiler, or check Dff pin widths:
+        // Wait: Dff default pin width is 1; wire width check refuses 1 vs 32 unless BusAdapter or 1-bit!
+        // Instead drive Dff directly? Better: put the 32-bit Dff inside `PcCounter` CustomComponent!
+        let _ = (step_inst, imem_addr);
+
+        let mut pc_nl = Netlist::new("PcCounter");
+        let p_clk = pc_nl.add_net("clk", 1);
+        let p_rst = pc_nl.add_net("rst", 1);
+        let p_q = pc_nl.add_net("q", 32);
+        let p_next = pc_nl.add_net("next", 32);
+        let p_c4 = pc_nl.add_net("c4", 32);
+        pc_nl.ports = vec![
+            PortDef::input("clk", 1),
+            PortDef::input("rst", 1),
+            PortDef::output("q", 32),
+        ];
+        pc_nl.port_nets.insert("clk".into(), p_clk);
+        pc_nl.port_nets.insert("rst".into(), p_rst);
+        pc_nl.port_nets.insert("q".into(), p_q);
+        pc_nl.add_cell(
+            "c4",
+            CellKind::Const(LogicVec::from_u64(4, 32)),
+            32,
+            BTreeMap::new(),
+            BTreeMap::from([("y".into(), p_c4)]),
+        );
+        pc_nl.add_cell(
+            "add4",
+            CellKind::Add,
+            32,
+            BTreeMap::from([("a".into(), p_q), ("b".into(), p_c4)]),
+            BTreeMap::from([("y".into(), p_next)]),
+        );
+        pc_nl.add_cell(
+            "reg",
+            CellKind::Dff {
+                async_reset: false,
+                reset_value: LogicVec::zeros(32),
+            },
+            32,
+            BTreeMap::from([("clk".into(), p_clk), ("rst".into(), p_rst), ("d".into(), p_next)]),
+            BTreeMap::from([("q".into(), p_q)]),
+        );
+        let pc_def = CustomComponentDef {
+            component_ref: ComponentRef::new("PcCounter", 1),
+            display_name: "PcCounter".into(),
+            description: "32-bit PC counter".into(),
+            is_reference_library: false,
+            ports: pc_nl.ports.clone(),
+            metrics: Default::default(),
+            netlist: pc_nl,
+            schematic: None,
+        };
+        let pc_ref = ctrl.save_bundle.user_components.publish_version(pc_def);
+        ctrl.refresh_component_library();
+        ctrl.undo();
+        ctrl.undo();
+        ctrl.undo();
+        let pc_node = ctrl
+            .place_custom_component(pc_ref, Vec2::new(720.0, 128.0))
+            .unwrap();
+        assert!(ctrl.connect_pins(PinId { node: clk, index: 0 }, PinId { node: pc_node, index: 0 }).is_some());
+        assert!(ctrl.connect_pins(PinId { node: rst, index: 0 }, PinId { node: pc_node, index: 1 }).is_some());
+        assert!(ctrl.connect_pins(PinId { node: pc_node, index: 2 }, PinId { node: imem_addr, index: 0 }).is_some());
+
+        let (nl, _) = ctrl.doom_cpu().expect("schematic CPU builds");
+        assert!(nl.cells.iter().any(|c| matches!(c.kind, CellKind::CustomInst { .. })));
+        let lib = ctrl.build_component_library();
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::StartWithLibrary(nl, lib));
+        runner.send(DoomCommand::Run);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let s = runner.status();
+            assert!(s.error.is_none(), "unexpected runner error: {:?}", s.error);
+            if s.cycles > 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "runner did not advance");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        runner.send(DoomCommand::Pause);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn system_board_per_frame_meta_and_source_hash_are_cached_under_doom_reference_cpu() {
+        let (mut ctrl, dir) = {
+            let d = std::env::temp_dir().join(format!(
+                "bitlevel_sys_perf_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let store = bitlevel_curriculum::ProgressStore::at_path(d.join("save.json"));
+            (GameController::with_progress_store(store), d)
+        };
+        ctrl.select_sandbox(4);
+        ctrl.load_reference_solution();
+        assert!(ctrl.board_graph().nodes.len() > 100);
+
+        let mut sys = SystemBoard::new();
+        let rev0 = ctrl.board_revision();
+        let _ = ensure_board_meta(&mut sys, &ctrl);
+
+        let started = std::time::Instant::now();
+        let mut checksum = 0u64;
+        for _ in 0..1_000 {
+            assert_eq!(ctrl.board_revision(), rev0);
+            let meta = ensure_board_meta(&mut sys, &ctrl);
+            checksum = checksum
+                .wrapping_add(meta.board_revision)
+                .wrapping_add(cpu_source_hash(&ctrl))
+                .wrapping_add(ctrl.component_library().all().len() as u64);
+        }
+        let elapsed = started.elapsed();
+        assert_ne!(checksum, 0);
+        // 1,000 steady-state frames must stay well under 0.1 ms/frame (< 100 ms total).
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "1,000 steady-state frame meta/hash/lib queries took {:?}",
+            elapsed
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn fullscreen_screen_key_preserves_plain_escape_for_doom_and_reserves_shift_escape() {
+        let mut sys = SystemBoard::new();
+        let plain = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        assert!(screen_key_should_forward("escape", plain));
+        assert!(!screen_key_should_forward("escape", shift));
+        assert!(!screen_key_should_forward("escape", cmd));
+        assert!(!screen_key_should_forward("f11", plain));
+        assert!(screen_key_should_forward("w", plain));
+        sys.held.insert(keys::doom_key_for("escape").unwrap());
+        let released = release_all(&mut sys.held);
+        assert_eq!(released.len(), 1);
+        assert!(sys.held.is_empty());
     }
 }

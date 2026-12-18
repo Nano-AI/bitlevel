@@ -1,13 +1,15 @@
 //! Runs the player's CPU against the Doom machine on a background thread. The UI sends
 //! [`DoomCommand`]s and polls a [`DoomStatus`] snapshot; the thread owns the `TurboSim` and the
 //! `DoomMachine` and runs in chunks while running: 100k cycles, or with Fast run on (the
-//! default) about 100 ms of work, with status going out at most 4 times a second.
+//! default) about 10 ms of work. Each new Doom frame goes out as soon as it's drawn (up to
+//! 60 Hz); other status at most 4 times a second with Fast run on.
+//! Turbo swaps the circuit for the RV32IM model once the CPU passed the kit, paced in real time.
 
-use bitlevel_core::Netlist;
+use bitlevel_core::{Netlist, PortDir};
 use bitlevel_sim::rv32_kit::doom_cartridge;
-use bitlevel_core::PortDir;
-use bitlevel_sim::{DeviceMap, DoomMachine, FB_PIXELS, MemoryBus, TurboSim};
+use bitlevel_sim::{ComponentLibrary, DeviceMap, DoomMachine, FB_PIXELS, MemoryBus, Rv32, TurboSim};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -17,14 +19,26 @@ use std::time::{Duration, Instant};
 /// 3.8M cycles on the reference CPU, so at 100 MHz each drawn frame advances about one game tic
 /// (1/35 s) and Doom never spirals into catch-up tics. Tests keep the 1 MHz default.
 pub const DOOM_NOMINAL_HZ: u64 = 100_000_000;
-/// Cycles between command checks and status updates with Fast run off (~30 ms on the
-/// reference CPU); also Fast run's chunk until the first MHz reading.
+/// Upper cycle cap per chunk with Fast run off (and Fast run's initial chunk before MHz settles).
 const CHUNK: u64 = 100_000;
+/// Wall-clock budget per chunk when Fast run is off so slow CPUs stay responsive to Pause/Stop.
+const SLOW_CHUNK_BUDGET: Duration = Duration::from_millis(16);
+const SLOW_STEP_MIN: u64 = 256;
+const SLOW_STEP_MAX: u64 = 25_000;
 /// Fast run: seconds of work per chunk (sized from the measured MHz), its upper bound in
-/// cycles, and the shortest gap between status updates while running.
-const FAST_CHUNK_SECS: f64 = 0.1;
-const FAST_CHUNK_MAX: u64 = 100_000_000;
+/// cycles, and the shortest gap between status updates while running. Chunks stay under a
+/// display frame so each new Doom frame can go out as soon as it is drawn.
+const FAST_CHUNK_SECS: f64 = 0.01;
+const FAST_CHUNK_MAX: u64 = 10_000_000;
 const FAST_PUBLISH_EVERY: Duration = Duration::from_millis(250);
+/// A freshly drawn frame goes out at most this often (60 Hz), Fast run or not.
+const FRAME_PUBLISH_EVERY: Duration = Duration::from_micros(16_600);
+/// Turbo: the RV32IM model stands in for a CPU that passed the kit, paced in real time at
+/// this virtual clock. A gameplay frame is ~3.8M cycles, so Doom reaches its 35 fps tic cap.
+pub const TURBO_HZ: u64 = 200_000_000;
+/// Turbo work per slice, and how far behind real time it may fall before it stops catching up.
+const TURBO_SLICE: u64 = TURBO_HZ / 240;
+const TURBO_MAX_LAG: u64 = TURBO_HZ / 4;
 /// No frame flip for this many cycles: the panel suggests "Check my CPU".
 pub const STALL_THRESHOLD: u64 = 50_000_000;
 /// MHz and frames/s are averaged over this window.
@@ -34,6 +48,8 @@ const CONSOLE_TAIL_BYTES: usize = 4096;
 pub enum DoomCommand {
     /// Compile `Netlist` as the CPU (bus ports required) and power the machine on, paused.
     Start(Netlist),
+    /// Compile `Netlist` as the CPU, resolving `CustomInst` cells via `ComponentLibrary`.
+    StartWithLibrary(Netlist, std::sync::Arc<ComponentLibrary>),
     Run,
     Pause,
     /// Power-cycle CPU and machine (the WAD stays), paused.
@@ -54,6 +70,9 @@ pub enum DoomCommand {
     /// Fast run (on by default): bigger chunks, status at most 4×/s, and the PC/registers
     /// read back only while stopped.
     SetFastRun(bool),
+    /// Turbo: run the RV32IM model in place of the circuit (only for a CPU that passed the
+    /// kit; the UI enforces that). Reboots the machine; a new CPU turns it off.
+    SetTurbo(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +95,8 @@ pub struct DoomStatus {
     pub updates: u64,
     /// The CPU's own output ports (everything but the bus), by name.
     pub outputs: BTreeMap<String, u64>,
+    /// The RV32IM model is running in place of the circuit.
+    pub turbo: bool,
 }
 
 impl Default for DoomStatus {
@@ -94,6 +115,7 @@ impl Default for DoomStatus {
             fast_run: true,
             updates: 0,
             outputs: BTreeMap::new(),
+            turbo: false,
         }
     }
 }
@@ -153,6 +175,8 @@ pub fn fetch_problem(sim: &mut TurboSim) -> Option<String> {
 pub struct DoomRunner {
     tx: Option<Sender<DoomCommand>>,
     status: Arc<Mutex<DoomStatus>>,
+    updates: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     stall_threshold: u64,
 }
@@ -172,14 +196,20 @@ impl DoomRunner {
     pub fn with_stall_threshold(stall_threshold: u64) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(DoomStatus::default()));
+        let updates = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
         let shared = status.clone();
+        let updates_seq = updates.clone();
+        let stop_flag = stop.clone();
         let thread = std::thread::Builder::new()
             .name("doom-runner".into())
-            .spawn(move || Worker::new(shared).run(rx))
+            .spawn(move || Worker::new(shared, updates_seq, stop_flag).run(rx))
             .expect("spawn doom runner thread");
         Self {
             tx: Some(tx),
             status,
+            updates,
+            stop,
             thread: Some(thread),
             stall_threshold,
         }
@@ -189,6 +219,11 @@ impl DoomRunner {
         if let Some(tx) = &self.tx {
             let _ = tx.send(cmd);
         }
+    }
+
+    /// Lock-free counter bumped each time `status()` publishes a newer snapshot.
+    pub fn updates(&self) -> u64 {
+        self.updates.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> DoomStatus {
@@ -202,15 +237,17 @@ impl DoomRunner {
 
 impl Drop for DoomRunner {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         drop(self.tx.take()); // the thread sees the channel close after its current chunk
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        // Detach the join handle so dropping SystemBoard inside render/switch never blocks the UI.
+        drop(self.thread.take());
     }
 }
 
 struct Worker {
     shared: Arc<Mutex<DoomStatus>>,
+    updates_seq: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
     sim: Option<TurboSim>,
     machine: DoomMachine,
     map: DeviceMap,
@@ -234,24 +271,30 @@ struct Worker {
     /// When status last went out, with the `(running, fast_run)` it showed.
     published: (Instant, bool, bool),
     updates: u64,
+    /// `Some` while Turbo is on, with the real-time anchor `(when, machine cycle)`.
+    turbo: Option<(Rv32, Instant, u64)>,
+    /// The Speaker's audio output (opened on the first sound).
+    sound: crate::sound_out::SoundOut,
 }
 
 /// Bus ports every CPU has; any other port is the player's own I/O.
 const BUS_OUTPUTS: [&str; 5] = ["imem_addr", "dmem_addr", "dmem_wdata", "dmem_wmask", "dmem_we"];
 
-fn boot_machine(map: &DeviceMap, program: &[u8], cartridge: &[u8]) -> DoomMachine {
+fn boot_machine(map: &DeviceMap, program: &[u8], cartridge: &[u8], hz: u64) -> DoomMachine {
     let mut m = DoomMachine::with_map(program, map.clone());
-    m.set_nominal_hz(DOOM_NOMINAL_HZ);
+    m.set_nominal_hz(hz);
     m.load_cartridge(cartridge.to_vec());
     m
 }
 
 impl Worker {
-    fn new(shared: Arc<Mutex<DoomStatus>>) -> Self {
+    fn new(shared: Arc<Mutex<DoomStatus>>, updates_seq: Arc<AtomicU64>, stop: Arc<AtomicBool>) -> Self {
         Self {
             shared,
+            updates_seq,
+            stop,
             sim: None,
-            machine: boot_machine(&DeviceMap::reference(), doom_cartridge(), &[]),
+            machine: boot_machine(&DeviceMap::reference(), doom_cartridge(), &[], DOOM_NOMINAL_HZ),
             map: DeviceMap::reference(),
             program: doom_cartridge().to_vec(),
             wad: Vec::new(),
@@ -267,11 +310,16 @@ impl Worker {
             fast_run: true,
             published: (Instant::now(), false, true),
             updates: 0,
+            turbo: None,
+            sound: Default::default(),
         }
     }
 
     fn run(mut self, rx: Receiver<DoomCommand>) {
         loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let cmd = if self.running {
                 match rx.try_recv() {
                     Ok(c) => Some(c),
@@ -298,7 +346,9 @@ impl Worker {
     /// every [`FAST_PUBLISH_EVERY`] unless running or Fast run just changed.
     fn publish_due(&self) -> bool {
         let (at, running, fast_run) = self.published;
-        !self.fast_run
+        let fresh_frame = self.published_frames != Some(self.machine.frames());
+        (fresh_frame && at.elapsed() >= FRAME_PUBLISH_EVERY)
+            || !self.fast_run
             || !self.running
             || (running, fast_run) != (self.running, self.fast_run)
             || at.elapsed() >= FAST_PUBLISH_EVERY
@@ -313,36 +363,44 @@ impl Worker {
         }
     }
 
+    fn start_cpu(&mut self, netlist: Netlist, library: &ComponentLibrary) {
+        self.extra_outputs = netlist
+            .ports
+            .iter()
+            .filter(|p| p.dir == PortDir::Output && !BUS_OUTPUTS.contains(&p.name.as_str()))
+            .map(|p| p.name.clone())
+            .collect();
+        self.turbo = None; // a new CPU hasn't passed the kit
+        let started = TurboSim::compile_cpu_with_library(&netlist, library)
+            .map_err(|diags| {
+                let msgs: Vec<_> = diags.iter().map(|d| d.message.as_str()).collect();
+                msgs.join("\n")
+            })
+            .and_then(|mut sim| match fetch_problem(&mut sim) {
+                Some(why) => Err(why),
+                None => Ok(sim),
+            });
+        match started {
+            Ok(sim) => {
+                self.sim = Some(sim);
+                self.error = None;
+                self.reboot();
+            }
+            Err(why) => {
+                self.sim = None;
+                self.running = false;
+                self.error = Some(why);
+            }
+        }
+    }
+
     fn handle(&mut self, cmd: DoomCommand) {
         match cmd {
             DoomCommand::Start(netlist) => {
-                self.extra_outputs = netlist
-                    .ports
-                    .iter()
-                    .filter(|p| p.dir == PortDir::Output && !BUS_OUTPUTS.contains(&p.name.as_str()))
-                    .map(|p| p.name.clone())
-                    .collect();
-                let started = TurboSim::compile_cpu(&netlist)
-                    .map_err(|diags| {
-                        let msgs: Vec<_> = diags.iter().map(|d| d.message.as_str()).collect();
-                        msgs.join("\n")
-                    })
-                    .and_then(|mut sim| match fetch_problem(&mut sim) {
-                        Some(why) => Err(why),
-                        None => Ok(sim),
-                    });
-                match started {
-                    Ok(sim) => {
-                        self.sim = Some(sim);
-                        self.error = None;
-                        self.reboot();
-                    }
-                    Err(why) => {
-                        self.sim = None;
-                        self.running = false;
-                        self.error = Some(why);
-                    }
-                }
+                self.start_cpu(netlist, &ComponentLibrary::new());
+            }
+            DoomCommand::StartWithLibrary(netlist, library) => {
+                self.start_cpu(netlist, &library);
             }
             DoomCommand::Run => {
                 if self.sim.is_none() {
@@ -355,8 +413,14 @@ impl Worker {
                 }
                 self.running = true;
                 self.rate_mark = (Instant::now(), self.machine.cycles(), self.machine.frames());
+                if let Some((_, at, c)) = &mut self.turbo {
+                    (*at, *c) = (Instant::now(), self.machine.cycles());
+                }
             }
-            DoomCommand::Pause => self.running = false,
+            DoomCommand::Pause => {
+                self.running = false;
+                self.sound.silence();
+            }
             DoomCommand::Reset => self.reboot(),
             DoomCommand::Key { doom_key, pressed } => self.machine.push_key(doom_key, pressed),
             DoomCommand::LoadWad(bytes) => match self.machine.load_wad(bytes.clone()) {
@@ -383,6 +447,14 @@ impl Worker {
                 self.inputs.insert(port, value);
             }
             DoomCommand::SetFastRun(on) => self.fast_run = on,
+            DoomCommand::SetTurbo(on) => {
+                if on != self.turbo.is_some() && self.sim.is_some() {
+                    self.turbo = on.then(|| (Rv32::new(), Instant::now(), 0));
+                    let running = self.running;
+                    self.reboot();
+                    self.running = running;
+                }
+            }
         }
     }
 
@@ -397,7 +469,12 @@ impl Worker {
 
     /// Fresh machine (same map, program and cartridge) and CPU reset; stops running.
     fn reboot(&mut self) {
-        self.machine = boot_machine(&self.map, &self.program, &self.wad);
+        self.sound.silence();
+        let hz = if self.turbo.is_some() { TURBO_HZ } else { DOOM_NOMINAL_HZ };
+        self.machine = boot_machine(&self.map, &self.program, &self.wad, hz);
+        if let Some(t) = &mut self.turbo {
+            *t = (Rv32::new(), Instant::now(), 0);
+        }
         if let Some(sim) = &mut self.sim {
             sim.reset_cpu();
             for (port, &value) in &self.inputs {
@@ -412,15 +489,76 @@ impl Worker {
         self.published_frames = None;
     }
 
+    /// Turbo: run the model up to where real time says the virtual clock should be, then rest.
+    fn run_turbo_slice(&mut self) {
+        let Some((model, at, base)) = &mut self.turbo else { return };
+        let cycles = self.machine.cycles();
+        let mut due = *base + (at.elapsed().as_secs_f64() * TURBO_HZ as f64) as u64;
+        if due.saturating_sub(cycles) > TURBO_MAX_LAG {
+            // Too slow to keep up (or just resumed): re-anchor instead of racing to catch up.
+            (*at, *base) = (Instant::now(), cycles);
+            due = cycles + TURBO_SLICE;
+        }
+        if cycles >= due {
+            std::thread::sleep(Duration::from_millis(1));
+            return;
+        }
+        match model.run(&mut self.machine, (due - cycles).min(TURBO_SLICE)) {
+            None | Some(bitlevel_sim::Rv32Stop::Halted(_)) => {}
+            Some(stop) => {
+                self.running = false;
+                self.error = Some(format!("Turbo stopped: {stop:?}"));
+            }
+        }
+    }
+
     fn run_chunk(&mut self) {
-        let chunk = self.chunk();
+        if self.turbo.is_some() {
+            self.run_turbo_slice();
+            self.after_chunk();
+            return;
+        }
+        let fast_chunk = self.chunk();
+        let fast_run = self.fast_run;
+        let mhz = self.mhz;
         let Some(sim) = &mut self.sim else {
             self.running = false;
             return;
         };
-        sim.run_cpu(&mut self.machine, chunk);
+        if fast_run {
+            sim.run_cpu(&mut self.machine, fast_chunk);
+        } else {
+            // Size non-fast chunks by wall-clock budget so slow CPUs respond promptly to Pause/Stop.
+            let started = Instant::now();
+            let mut ran = 0u64;
+            let mut step = if mhz > 0.0 {
+                ((mhz * 1e6 * 0.004) as u64).clamp(SLOW_STEP_MIN, SLOW_STEP_MAX)
+            } else {
+                SLOW_STEP_MIN
+            };
+            while ran < CHUNK
+                && self.machine.halted().is_none()
+                && !self.stop.load(Ordering::Relaxed)
+            {
+                let todo = step.min(CHUNK - ran);
+                sim.run_cpu(&mut self.machine, todo);
+                ran += todo;
+                if started.elapsed() >= SLOW_CHUNK_BUDGET {
+                    break;
+                }
+                if mhz <= 0.0 {
+                    step = (step * 2).min(SLOW_STEP_MAX);
+                }
+            }
+        }
+        self.after_chunk();
+    }
+
+    fn after_chunk(&mut self) {
+        self.sound.play(self.machine.take_sound_events());
         if self.machine.halted().is_some() {
             self.running = false;
+            self.sound.silence();
         }
         let (cycles, frames) = (self.machine.cycles(), self.machine.frames());
         if frames != self.last_frame.0 {
@@ -477,6 +615,9 @@ impl Worker {
         s.fast_run = self.fast_run;
         s.updates = self.updates;
         s.outputs = outputs;
+        s.turbo = self.turbo.is_some();
+        drop(s);
+        self.updates_seq.store(self.updates, Ordering::Release);
     }
 }
 
@@ -562,6 +703,43 @@ mod tests {
         });
         assert!(s.console_tail.contains("Z_Init"), "{s:#?}");
         assert!(s.error.is_none(), "{:?}", s.error);
+    }
+
+    #[test]
+    fn turbo_boots_doom_on_the_model_and_a_new_cpu_turns_it_off() {
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::Start(reference_cpu()));
+        runner.send(DoomCommand::SetTurbo(true));
+        runner.send(DoomCommand::Run);
+        // No WAD: Doom boots, prints Z_Init and quits asking for the IWAD.
+        let s = wait(&runner, Duration::from_secs(30), |s| {
+            s.console_tail.contains("IWAD file") && !s.running
+        });
+        assert!(s.turbo, "{s:#?}");
+        assert!(s.console_tail.contains("Z_Init"), "{s:#?}");
+        assert!(s.error.is_none(), "{:?}", s.error);
+
+        runner.send(DoomCommand::Start(reference_cpu()));
+        let s = wait(&runner, Duration::from_secs(30), |s| !s.turbo);
+        assert!(!s.turbo, "a new CPU must drop Turbo");
+    }
+
+    #[test]
+    #[ignore = "needs BITLEVEL_DOOM_WAD; run with --release --ignored --nocapture"]
+    fn turbo_plays_doom_at_30_fps_or_more() {
+        let wad = std::fs::read(std::env::var("BITLEVEL_DOOM_WAD").expect("set BITLEVEL_DOOM_WAD"))
+            .expect("read WAD");
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::Start(reference_cpu()));
+        runner.send(DoomCommand::LoadWad(wad));
+        runner.send(DoomCommand::SetTurbo(true));
+        runner.send(DoomCommand::Run);
+        // Past boot and into the demo loop, then read the windowed rate.
+        let _ = wait(&runner, Duration::from_secs(20), |s| s.frames > 60);
+        std::thread::sleep(Duration::from_secs(3));
+        let s = runner.status();
+        println!("turbo: {:.1} MHz, {:.1} frames/s, {} frames", s.mhz, s.fps, s.frames);
+        assert!(s.fps >= 30.0, "{:.1} frames/s", s.fps);
     }
 
     #[test]
@@ -696,5 +874,35 @@ mod tests {
         let regs = view.regs.expect("x[0]..x[31] nets");
         assert_eq!(regs[0], 0);
         assert!(regs[1..].iter().any(|&r| r != 0), "{regs:?}");
+    }
+
+    #[test]
+    fn slow_mode_pauses_promptly() {
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::Start(synth("rv32_core", LOOPING_CPU)));
+        runner.send(DoomCommand::SetFastRun(false));
+        runner.send(DoomCommand::Run);
+        let s = wait(&runner, Duration::from_secs(10), |s| s.running && !s.fast_run);
+        assert!(s.running && !s.fast_run);
+        let pause_sent = Instant::now();
+        runner.send(DoomCommand::Pause);
+        let paused = wait(&runner, Duration::from_secs(2), |s| !s.running);
+        assert!(!paused.running);
+        assert!(pause_sent.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn dropping_runner_does_not_block_caller() {
+        let runner = DoomRunner::new();
+        runner.send(DoomCommand::Start(synth("rv32_core", LOOPING_CPU)));
+        runner.send(DoomCommand::Run);
+        let _ = wait(&runner, Duration::from_secs(10), |s| s.running);
+        let t0 = Instant::now();
+        drop(runner);
+        assert!(
+            t0.elapsed() < Duration::from_millis(20),
+            "drop stalled for {:?}",
+            t0.elapsed()
+        );
     }
 }

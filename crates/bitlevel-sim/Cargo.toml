@@ -4,10 +4,25 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["jit"]
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
+
 [dependencies]
 bitlevel-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+cranelift-codegen = { version = "0.138.1", optional = true }
+cranelift-frontend = { version = "0.138.1", optional = true }
+cranelift-jit = { version = "0.138.1", optional = true }
+cranelift-module = { version = "0.138.1", optional = true }
+cranelift-native = { version = "0.138.1", optional = true }
 
 [dev-dependencies]
 bitlevel-hdl.workspace = true

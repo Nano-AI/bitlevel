@@ -4,7 +4,7 @@
 //! Restyled in the Solder-Mask Flight Bench material system: zero circles, beveled steel plates,
 //! bundled Barlow Condensed display headings, and JetBrains Mono telemetry.
 
-use crate::app::BitLevelApp;
+use crate::app::{BitLevelApp, FullscreenTarget};
 use crate::materials::{self, Elevation, PlateKind};
 use crate::theme;
 use bitlevel_core::{LevelId, LevelMode, LevelTrack, Medal, PlayMode, TierId};
@@ -92,6 +92,9 @@ pub fn render(
                         .justify_between()
                         .items_start()
                         .gap_4()
+                        .when(app.is_fullscreen_target(&FullscreenTarget::CampaignMap), |h| {
+                            h.pr(px(284.0))
+                        })
                         .child(
                             div()
                                 .v_flex()
@@ -159,7 +162,26 @@ pub fn render(
                                     format!("{} XP", summary.total_xp),
                                     theme::AMBER,
                                     theme::STEEL_500,
-                                )),
+                                ))
+                                .child({
+                                    let is_fs =
+                                        app.is_fullscreen_target(&FullscreenTarget::CampaignMap);
+                                    materials::plate_button(
+                                        "tech-tree-fullscreen",
+                                        if is_fs { "Exit Fullscreen" } else { "Fullscreen" },
+                                        PlateKind::Secondary,
+                                        is_fs,
+                                    )
+                                    .h(px(28.0))
+                                    .px_2p5()
+                                    .text_size(px(theme::T11))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.toggle_fullscreen_target(
+                                            FullscreenTarget::CampaignMap,
+                                            cx,
+                                        );
+                                    }))
+                                }),
                         ),
                 )
                 // Progress Bar + Rectangular Medal Summary
@@ -669,6 +691,7 @@ fn tier_short_name(tier: TierId) -> &'static str {
         TierId::Tier4CpuArch => "T4 BL-16 CPU",
         TierId::Tier5AssemblyC => "T5 ASM & C",
         TierId::Tier6ProtocolAsic => "T6 ASIC",
+        TierId::Tier7Machine32 => "T7 32-BIT",
     }
 }
 

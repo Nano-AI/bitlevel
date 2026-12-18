@@ -257,7 +257,9 @@ pub(crate) fn build_payoff_script(controller: &GameController) -> Vec<PayoffStep
             vectors.as_slice(),
             u32::from(level.ports.iter().any(|p| p.name == "clk")),
         ),
-        VerificationSpec::Bl16Program { .. } | VerificationSpec::ProtocolAsic { .. } => {
+        VerificationSpec::Bl16Program { .. }
+        | VerificationSpec::ProtocolAsic { .. }
+        | VerificationSpec::Rv32Core { .. } => {
             return Vec::new();
         }
     };

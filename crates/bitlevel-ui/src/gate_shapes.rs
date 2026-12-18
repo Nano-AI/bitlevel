@@ -2,9 +2,130 @@
 //! tone, no shadows, gradients or glow): ANSI gates, slide switches, round LED lamps, clock and
 //! rail parts, DIP IC packages, the edge-pulse polyline sampler and inline bus value plates.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use crate::theme;
 use bitlevel_core::{CellKind, LogicBit, LogicVec, PortDir, SchematicNodeKind, Vec2};
 use gpui_kit::*;
+
+const SHAPE_CACHE_MAX_ENTRIES: usize = 4096;
+const MICRO_TEXT_THRESHOLD_PX: f32 = 3.5;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextShapeKey {
+    text: SharedString,
+    size_q: u32,
+    color_rgba: u32,
+    font_hash: u64,
+}
+
+#[derive(Default)]
+struct TextShapeCache {
+    current: HashMap<TextShapeKey, Rc<ShapedLine>>,
+    previous: HashMap<TextShapeKey, Rc<ShapedLine>>,
+}
+
+thread_local! {
+    static TEXT_SHAPE_CACHE: RefCell<TextShapeCache> = RefCell::new(TextShapeCache::default());
+    static SHAPE_LINE_CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Number of underlying CoreText `shape_line` calls issued on this thread (for perf tests/telemetry).
+#[cfg(test)]
+pub(crate) fn shape_line_call_count() -> u64 {
+    SHAPE_LINE_CALLS.with(Cell::get)
+}
+
+#[inline]
+fn rgba_key(c: Rgba) -> u32 {
+    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (ch(c.r) << 24) | (ch(c.g) << 16) | (ch(c.b) << 8) | ch(c.a)
+}
+
+#[inline]
+fn font_key(font: &Font) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    font.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Look up or shape one line of text through the bounded thread-local `ShapedLine` cache.
+pub(crate) fn shape_line_cached(
+    window: &mut Window,
+    text: SharedString,
+    font_size: f32,
+    font: Font,
+    color: Rgba,
+) -> Rc<ShapedLine> {
+    let clamped = font_size.max(1.5);
+    let key = TextShapeKey {
+        text: text.clone(),
+        size_q: (clamped * 20.0).round().max(1.0) as u32,
+        color_rgba: rgba_key(color),
+        font_hash: font_key(&font),
+    };
+    if let Some(hit) = TEXT_SHAPE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(found) = cache.current.get(&key) {
+            return Some(Rc::clone(found));
+        }
+        if let Some(found) = cache.previous.get(&key).cloned() {
+            if cache.current.len() >= SHAPE_CACHE_MAX_ENTRIES {
+                cache.previous = std::mem::take(&mut cache.current);
+            }
+            cache.current.insert(key.clone(), Rc::clone(&found));
+            return Some(found);
+        }
+        None
+    }) {
+        return hit;
+    }
+
+    SHAPE_LINE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = Rc::new(window.text_system().shape_line(text, px(clamped), &[run], None));
+    TEXT_SHAPE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.current.len() >= SHAPE_CACHE_MAX_ENTRIES {
+            cache.previous = std::mem::take(&mut cache.current);
+        }
+        cache.current.insert(key, Rc::clone(&shaped));
+    });
+    shaped
+}
+
+/// Paint a crisp proportional micro-silkscreen bar when zoomed below 3.5px so labels stay
+/// visibly rendered at overview zoom (#1) without triggering CoreText shaping overhead.
+#[inline]
+pub(crate) fn paint_micro_text_bar(
+    window: &mut Window,
+    origin_left: Point<Pixels>,
+    width_px: f32,
+    font_size: f32,
+    color: Rgba,
+) {
+    let w = width_px.max(2.0);
+    let h = (font_size * 0.56).clamp(0.9, 2.0);
+    let y = origin_left.y.as_f32() + (font_size - h) * 0.5;
+    window.paint_quad(quad(
+        Bounds::new(point(origin_left.x, px(y)), size(px(w), px(h))),
+        px(h * 0.4),
+        color,
+        px(0.0),
+        transparent_black(),
+        BorderStyle::Solid,
+    ));
+}
 
 /// Cubic Bezier circle approximation constant (`4 * (sqrt(2) - 1) / 3`).
 const KAPPA: f32 = 0.552_284_8;
@@ -172,8 +293,55 @@ fn lead_hex(color_hex: u32) -> u32 {
     }
 }
 
-/// Paint flat silkscreen text centered on `center`. Enforces the `>= 11px` floor (`theme::T11`);
-/// hides text when `zoom < 0.6` instead of shrinking it.
+/// World-unit gutter reserved on the left of a Terminal node for its `data[8]` / `we` pin labels.
+pub(crate) const TERMINAL_PIN_GUTTER: f32 = 60.0;
+
+/// Scale a world/design dimension by `zoom` (keeps >= 1 px so frames stay visible).
+#[inline]
+pub(crate) fn zoom_px(base: f32, zoom: f32) -> Pixels {
+    px((base * zoom).max(1.0))
+}
+
+/// Scale a base font size proportionally by `zoom` (clamped at 1.5 px for valid text shaping).
+#[inline]
+pub(crate) fn zoom_text_px(base: f32, zoom: f32) -> Pixels {
+    px((base * zoom).max(1.5))
+}
+
+/// Whether `kind` is rendered as a flat rectangular panel (devices, editor, note).
+pub fn is_panel_kind(kind: &SchematicNodeKind) -> bool {
+    classify_silhouette(kind) == HardwareSilhouetteKind::Panel
+}
+
+/// Canonical instance-label prefix for newly placed components (e.g. `SCR1`, `TMR1`, `U1`).
+pub fn node_label_prefix(kind: &SchematicNodeKind) -> &'static str {
+    match kind {
+        SchematicNodeKind::InputPort { .. } => "in",
+        SchematicNodeKind::OutputPort { .. } => "out",
+        SchematicNodeKind::InOutPort { .. } => "io",
+        SchematicNodeKind::ClockSource { .. } => "CLK",
+        SchematicNodeKind::Probe { .. } => "P",
+        SchematicNodeKind::CustomComponent(_) => "IC",
+        SchematicNodeKind::Primitive(CellKind::Dff { .. } | CellKind::Dlatch) => "FF",
+        SchematicNodeKind::Primitive(CellKind::Sram { .. } | CellKind::Rom { .. }) => "MEM",
+        SchematicNodeKind::Primitive(_) => "U",
+        SchematicNodeKind::Device(d) => match d {
+            bitlevel_core::DeviceKind::MemoryBus => "BUS",
+            bitlevel_core::DeviceKind::Ram { .. } => "RAM",
+            bitlevel_core::DeviceKind::Cartridge { .. } => "CART",
+            bitlevel_core::DeviceKind::Screen { .. } => "SCR",
+            bitlevel_core::DeviceKind::Terminal { .. } => "TERM",
+            bitlevel_core::DeviceKind::Keyboard { .. } => "KBD",
+            bitlevel_core::DeviceKind::Timer { .. } => "TMR",
+            bitlevel_core::DeviceKind::Speaker { .. } => "SPK",
+            bitlevel_core::DeviceKind::Control { .. } => "CTRL",
+        },
+        SchematicNodeKind::Editor { .. } => "ED",
+        SchematicNodeKind::Note { .. } => "NOTE",
+    }
+}
+
+/// Paint flat silkscreen text centered on `center`, scaled proportionally with `zoom` at every level.
 #[allow(clippy::too_many_arguments)]
 fn paint_silk_text(
     window: &mut Window,
@@ -187,21 +355,81 @@ fn paint_silk_text(
     clip: Option<Bounds<Pixels>>,
 ) {
     let s: SharedString = text.into();
-    if s.is_empty() || zoom < 0.60 {
+    if s.is_empty() {
         return;
     }
-    let font_size = (base_px * zoom).max(theme::T11);
-    let run = TextRun {
-        len: s.len(),
-        font,
-        color: color.into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped = window
-        .text_system()
-        .shape_line(s, px(font_size), &[run], None);
+    let font_size = (base_px * zoom).max(1.5);
+    if font_size < MICRO_TEXT_THRESHOLD_PX {
+        let est_w = (s.chars().count().max(1) as f32) * font_size * 0.55;
+        let left = point(
+            px(center.x.as_f32() - est_w * 0.5),
+            px(center.y.as_f32() - font_size * 0.5),
+        );
+        paint_micro_text_bar(window, left, est_w, font_size, color);
+        return;
+    }
+    let shaped = shape_line_cached(window, s, font_size, font, color);
+    let origin = point(
+        px(center.x.as_f32() - shaped.width.as_f32() * 0.5),
+        px(center.y.as_f32() - font_size * 0.62),
+    );
+    let line_h = px(font_size * 1.25);
+    window.with_content_mask(clip.map(|bounds| ContentMask { bounds }), |window| {
+        let _ = shaped.paint(origin, line_h, TextAlign::Left, None, window, cx);
+    });
+}
+
+/// Paint one centered line of text scaled by `zoom`, automatically shrinking proportionally only
+/// if it would exceed `max_width` so full titles never clip or truncate.
+#[allow(clippy::too_many_arguments)]
+fn paint_fitted_silk_text(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    center: Point<Pixels>,
+    max_width: f32,
+    base_px: f32,
+    zoom: f32,
+    font: Font,
+    color: Rgba,
+    clip: Option<Bounds<Pixels>>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let chars = text.chars().count().max(1);
+    let mut font_size = (base_px * zoom).max(1.5);
+    if max_width > 4.0 {
+        let est_w = (chars as f32) * font_size * 0.62;
+        if est_w > max_width {
+            font_size = (font_size * (max_width / est_w) * 0.94).max(1.5);
+        }
+    }
+    if font_size < MICRO_TEXT_THRESHOLD_PX {
+        let est_w = ((chars as f32) * font_size * 0.55).min(if max_width > 4.0 { max_width } else { f32::MAX });
+        let left = point(
+            px(center.x.as_f32() - est_w * 0.5),
+            px(center.y.as_f32() - font_size * 0.5),
+        );
+        paint_micro_text_bar(window, left, est_w, font_size, color);
+        return;
+    }
+    let s: SharedString = text.to_string().into();
+    let mut shaped = shape_line_cached(window, s.clone(), font_size, font.clone(), color);
+    if max_width > 4.0 && shaped.width.as_f32() > max_width {
+        let fit = (max_width / shaped.width.as_f32()) * 0.96;
+        font_size = (font_size * fit).max(1.5);
+        if font_size < MICRO_TEXT_THRESHOLD_PX {
+            let est_w = max_width * 0.9;
+            let left = point(
+                px(center.x.as_f32() - est_w * 0.5),
+                px(center.y.as_f32() - font_size * 0.5),
+            );
+            paint_micro_text_bar(window, left, est_w, font_size, color);
+            return;
+        }
+        shaped = shape_line_cached(window, s, font_size, font, color);
+    }
     let origin = point(
         px(center.x.as_f32() - shaped.width.as_f32() * 0.5),
         px(center.y.as_f32() - font_size * 0.62),
@@ -409,7 +637,10 @@ fn dip_pin1_chamfer_polygon(b: Bounds<Pixels>, chamfer: f32) -> [Point<Pixels>; 
     let y0 = b.origin.y.as_f32();
     let x1 = x0 + b.size.width.as_f32();
     let y1 = y0 + b.size.height.as_f32();
-    let c = chamfer.clamp(2.0, (b.size.width.as_f32() * 0.25).min(b.size.height.as_f32() * 0.25));
+    let max_c = (b.size.width.as_f32() * 0.25)
+        .min(b.size.height.as_f32() * 0.25)
+        .max(0.5);
+    let c = chamfer.clamp(0.5, max_c);
     [
         point(px(x0 + c), px(y0)),
         point(px(x1), px(y0)),
@@ -503,7 +734,7 @@ fn paint_bus_comb_bit_labels(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if style.zoom < 0.8 || node_size.x < 32.0 {
+    if node_size.x < 32.0 {
         return;
     }
     let bit_pins: Vec<&VectorPinStub> = pins.iter().filter(|p| !is_bus_pin(p, split)).collect();
@@ -548,7 +779,7 @@ pub fn paint_hardware_node_body(
 ) {
     let w = bounds.size.width.as_f32();
     let h = bounds.size.height.as_f32();
-    let z = style.zoom.clamp(0.55, 1.8);
+    let z = style.zoom;
     let a = style.alpha;
     let sel_ring = |window: &mut Window, b: Bounds<Pixels>, r: f32| {
         if style.selected {
@@ -556,7 +787,7 @@ pub fn paint_hardware_node_body(
                 b,
                 px(r),
                 transparent_black(),
-                px((1.5 * z).max(1.2)),
+                px((1.5 * z).max(1.0)),
                 scaled_rgba(theme::AMBER, a),
                 BorderStyle::Solid,
             ));
@@ -621,7 +852,7 @@ pub fn paint_hardware_node_body(
                 };
                 paint_flat_rect(window, track, tr, scaled_rgba(track_hex, a));
                 sel_ring(window, track, tr);
-                let inset = (2.5 * z).max(2.0);
+                let inset = (2.5 * z).min(track.size.height.as_f32() * 0.22);
                 let kw = track.size.width.as_f32() * 0.5 - inset;
                 let kh = track.size.height.as_f32() - inset * 2.0;
                 let kx = if style.live_is_high {
@@ -631,7 +862,7 @@ pub fn paint_hardware_node_body(
                 };
                 let knob = Bounds::new(
                     point(px(kx), px(track.origin.y.as_f32() + inset)),
-                    size(px(kw.max(4.0)), px(kh.max(4.0))),
+                    size(px(kw.max(1.5)), px(kh.max(1.5))),
                 );
                 let knob_hex = if style.hovered { theme::INK } else { KNOB_FILL };
                 paint_flat_rect(window, knob, (3.0 * z).min(5.0), scaled_rgba(knob_hex, a));
@@ -666,7 +897,7 @@ pub fn paint_hardware_node_body(
                 } else {
                     theme::STEEL_500
                 };
-                paint_circle(window, c, r - (3.0 * z).max(2.0), scaled_rgba(lens, a));
+                paint_circle(window, c, (r - (3.0 * z).min(r * 0.35)).max(1.0), scaled_rgba(lens, a));
             } else {
                 let plate = Bounds::new(uv(bounds, 0.12, 0.10), size(px(w * 0.85), px(h * 0.80)));
                 paint_flat_rect(window, plate, (3.0 * z).min(5.0), body_fill(style));
@@ -747,39 +978,50 @@ pub fn paint_hardware_node_body(
             }
         }
         HardwareSilhouetteKind::DipIc => {
-            let inset_x = (w * 0.09).clamp(3.0, 9.0);
-            let inset_y = (h * 0.04).clamp(1.5, 4.0);
+            let inset_x = (w * 0.09).clamp(3.0 * z, 9.0 * z);
+            let inset_y = (h * 0.04).clamp(1.5 * z, 4.0 * z);
             let body = Bounds::new(
                 point(
                     px(bounds.origin.x.as_f32() + inset_x),
                     px(bounds.origin.y.as_f32() + inset_y),
                 ),
-                size(px((w - inset_x * 2.0).max(8.0)), px((h - inset_y * 2.0).max(8.0))),
+                size(px((w - inset_x * 2.0).max(2.0)), px((h - inset_y * 2.0).max(2.0))),
             );
-            let poly = dip_pin1_chamfer_polygon(body, (6.0 * z).clamp(3.0, 9.0));
-            let mut fill_pb = PathBuilder::fill();
-            fill_pb.add_polygon(&poly, true);
-            if let Ok(path) = fill_pb.build() {
-                window.paint_path(path, body_fill(style));
-            }
-            if style.selected {
-                let mut rim = PathBuilder::stroke(px((1.5 * z).max(1.2)));
-                rim.add_polygon(&poly, true);
-                if let Ok(path) = rim.build() {
-                    window.paint_path(path, scaled_rgba(theme::AMBER, a));
+            let bw = body.size.width.as_f32();
+            if bw < 20.0 {
+                // Overview fast path: crisp quad avoids 500x PathBuilder + ContentMask overhead.
+                paint_flat_rect(window, body, 1.0, body_fill(style));
+                if style.selected {
+                    sel_ring(window, body, 1.0);
+                }
+            } else {
+                let poly = dip_pin1_chamfer_polygon(body, 6.0 * z);
+                let mut fill_pb = PathBuilder::fill();
+                fill_pb.add_polygon(&poly, true);
+                if let Ok(path) = fill_pb.build() {
+                    window.paint_path(path, body_fill(style));
+                }
+                if style.selected {
+                    let mut rim = PathBuilder::stroke(px((1.5 * z).max(1.0)));
+                    rim.add_polygon(&poly, true);
+                    if let Ok(path) = rim.build() {
+                        window.paint_path(path, scaled_rgba(theme::AMBER, a));
+                    }
+                }
+                // Orientation notch: a half-disc of board color at the top-center edge.
+                let notch_r = (bw * 0.085).clamp(1.0, (6.0 * z).max(1.0));
+                if notch_r >= 1.5 {
+                    let nx = body.origin.x.as_f32() + bw * 0.5;
+                    window.with_content_mask(Some(ContentMask { bounds: body }), |window| {
+                        paint_circle(
+                            window,
+                            point(px(nx), body.origin.y),
+                            notch_r,
+                            scaled_rgba(theme::MASK_DEEP, a),
+                        );
+                    });
                 }
             }
-            // Orientation notch: a half-disc of board color at the top-center edge.
-            let notch_r = (body.size.width.as_f32() * 0.085).clamp(2.5, 6.0);
-            let nx = body.origin.x.as_f32() + body.size.width.as_f32() * 0.5;
-            window.with_content_mask(Some(ContentMask { bounds: body }), |window| {
-                paint_circle(
-                    window,
-                    point(px(nx), body.origin.y),
-                    notch_r,
-                    scaled_rgba(theme::MASK_DEEP, a),
-                );
-            });
         }
     }
 }
@@ -806,7 +1048,7 @@ pub fn paint_hardware_node_full(
     }
     let w = bounds.size.width.as_f32();
     let h = bounds.size.height.as_f32();
-    let z = style.zoom.clamp(0.55, 1.8);
+    let z = style.zoom;
     let a = style.alpha;
     let legend = scaled_rgba(theme::SILK_DIM, a);
 
@@ -874,7 +1116,7 @@ pub fn paint_hardware_node_full(
                 legend,
                 Some(bounds),
             );
-            if tri_state && style.zoom >= 0.80 {
+            if tri_state {
                 paint_silk_text(
                     window,
                     cx,
@@ -900,20 +1142,18 @@ pub fn paint_hardware_node_full(
                 legend,
                 Some(bounds),
             );
-            if style.zoom >= 0.80 {
-                for (txt, u, v) in [("0", 0.23, 0.25), ("1", 0.23, 0.68), ("S", 0.50, 0.80)] {
-                    paint_silk_text(
-                        window,
-                        cx,
-                        txt,
-                        uv(bounds, u, v),
-                        11.0,
-                        style.zoom,
-                        theme::mono_font(FontWeight::MEDIUM),
-                        legend,
-                        Some(bounds),
-                    );
-                }
+            for (txt, u, v) in [("0", 0.23, 0.25), ("1", 0.23, 0.68), ("S", 0.50, 0.80)] {
+                paint_silk_text(
+                    window,
+                    cx,
+                    txt,
+                    uv(bounds, u, v),
+                    11.0,
+                    style.zoom,
+                    theme::mono_font(FontWeight::MEDIUM),
+                    legend,
+                    Some(bounds),
+                );
             }
         }
         HardwareSilhouetteKind::InputSwitch => {
@@ -1094,27 +1334,53 @@ pub fn paint_hardware_node_full(
             paint_bus_comb_bit_labels(kind, bounds, node_size, pins, split, style, window, cx);
         }
         HardwareSilhouetteKind::DipIc => {
-            paint_silk_text(
-                window,
-                cx,
-                dip_ic_title(kind),
-                uv(bounds, 0.50, 0.44),
-                13.0,
-                style.zoom,
-                theme::display_font(FontWeight::SEMIBOLD),
-                scaled_rgba(theme::SILK, a),
-                Some(bounds),
-            );
-            if !label.is_empty() && h >= 44.0 * style.zoom.min(1.0) && style.zoom >= 0.80 {
-                paint_silk_text(
+            let title = dip_ic_authoritative_title(kind, label);
+            let inset_x = (w * 0.09).clamp(3.0 * z, 9.0 * z);
+            let body_w = (w - inset_x * 2.0).max(2.0);
+            let min_pin_y = pins
+                .iter()
+                .map(|p| p.offset.y)
+                .fold(f32::INFINITY, f32::min);
+            // Synthesized chips reserve a 24-unit header strip above pin row 0 (`y >= 30`), so the
+            // title stays cleanly in its own band above all pin labels.
+            if min_pin_y >= 26.0 {
+                let header_h = 22.0 * style.zoom;
+                let rule_y = bounds.origin.y.as_f32() + header_h;
+                paint_flat_rect(
+                    window,
+                    Bounds::new(
+                        point(px(bounds.origin.x.as_f32() + inset_x + 4.0 * style.zoom), px(rule_y)),
+                        size(px((body_w - 8.0 * style.zoom).max(2.0)), px((1.0 * style.zoom).max(0.75))),
+                    ),
+                    0.0,
+                    scaled_rgba(theme::STEEL_800, a),
+                );
+                paint_fitted_silk_text(
                     window,
                     cx,
-                    label.to_string(),
-                    uv(bounds, 0.50, 0.74),
-                    11.0,
+                    &title,
+                    point(
+                        px(bounds.origin.x.as_f32() + w * 0.5),
+                        px(bounds.origin.y.as_f32() + header_h * 0.55),
+                    ),
+                    (body_w - 14.0 * style.zoom).max(4.0),
+                    12.0,
                     style.zoom,
-                    theme::mono_font(FontWeight::MEDIUM),
-                    legend,
+                    theme::display_font(FontWeight::SEMIBOLD),
+                    scaled_rgba(theme::SILK, a),
+                    Some(bounds),
+                );
+            } else {
+                paint_fitted_silk_text(
+                    window,
+                    cx,
+                    &title,
+                    uv(bounds, 0.50, 0.50),
+                    (body_w - 12.0 * style.zoom).max(4.0),
+                    12.5,
+                    style.zoom,
+                    theme::display_font(FontWeight::SEMIBOLD),
+                    scaled_rgba(theme::SILK, a),
                     Some(bounds),
                 );
             }
@@ -1123,10 +1389,10 @@ pub fn paint_hardware_node_full(
             for pin in pins {
                 if pin.dir == PortDir::Input && pin.name.eq_ignore_ascii_case("clk") {
                     let v = (pin.offset.y / nh).clamp(0.1, 0.9);
-                    let mut chev = PathBuilder::stroke(px((1.4 * z).max(1.0)));
-                    chev.move_to(uv(bounds, 0.10, v - 0.08));
-                    chev.line_to(uv(bounds, 0.18, v));
-                    chev.line_to(uv(bounds, 0.10, v + 0.08));
+                    let mut chev = PathBuilder::stroke(px((1.4 * style.zoom).max(0.8)));
+                    chev.move_to(uv(bounds, 0.10, v - 0.06));
+                    chev.line_to(uv(bounds, 0.17, v));
+                    chev.line_to(uv(bounds, 0.10, v + 0.06));
                     if let Ok(path) = chev.build() {
                         window.paint_path(path, scaled_rgba(theme::AMBER, a));
                     }
@@ -1160,7 +1426,7 @@ pub fn paint_dock_drag_ghost(
         label.to_uppercase(),
         uv(bounds, 0.46, 0.50),
         12.0,
-        zoom.max(0.75),
+        zoom,
         theme::display_font(FontWeight::SEMIBOLD),
         scaled_rgba(theme::SILK, 0.8),
         Some(bounds),
@@ -1192,7 +1458,7 @@ pub fn paint_blueprint_ghost(
         label.to_string(),
         uv(bounds, 0.46, 0.50),
         12.0,
-        zoom.max(0.75),
+        zoom,
         theme::display_font(FontWeight::SEMIBOLD),
         scaled_rgba(theme::AMBER, 0.75),
         Some(bounds),
@@ -1326,35 +1592,36 @@ pub fn format_bus_pill_text(val: Option<&LogicVec>, width: usize) -> String {
     }
 }
 
-/// Paint a crisp 2px-radius rectangular bus value plate (`STEEL_900` fill, 1px `accent_hex` border,
-/// `T11` mono) directly onto the longest straight segment of a multi-bit trace (`width > 1`).
-pub fn paint_bus_value_pill(
-    points: &[Point<Pixels>],
+/// World-space `(width, height)` of a bus value/width pill for `label`.
+pub fn bus_pill_world_size(label: &str) -> Vec2 {
+    let base_font = 10.0_f32;
+    let w = ((label.len() as f32) * base_font * 0.64 + 10.0).max(32.0);
+    let h = base_font + 6.0;
+    Vec2::new(w, h)
+}
+
+/// Paint a crisp 3px-radius rectangular bus value plate at a pre-computed screen `center`.
+pub fn paint_bus_value_pill_at(
+    center: Point<Pixels>,
     label: &str,
     accent_hex: u32,
     zoom: f32,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if zoom < 0.60 {
-        return;
-    }
-    let Some(mid) = longest_segment_midpoint(points) else {
-        return;
-    };
-    let font_sz = (11.0 * zoom.clamp(0.85, 1.25)).max(theme::T11);
-    let pill_w = ((label.len() as f32) * font_sz * 0.64 + 10.0).max(34.0);
-    let pill_h = (font_sz + 6.0).max(17.0);
+    let world = bus_pill_world_size(label);
+    let pill_w = world.x * zoom;
+    let pill_h = world.y * zoom;
     let rect = Bounds::new(
         point(
-            px(mid.x.as_f32() - pill_w * 0.5),
-            px(mid.y.as_f32() - pill_h * 0.5),
+            px(center.x.as_f32() - pill_w * 0.5),
+            px(center.y.as_f32() - pill_h * 0.5),
         ),
         size(px(pill_w), px(pill_h)),
     );
     window.paint_quad(quad(
         rect,
-        px(3.0),
+        px((3.0 * zoom).max(1.0)),
         rgb(theme::STEEL_900),
         px(0.0),
         transparent_black(),
@@ -1364,13 +1631,29 @@ pub fn paint_bus_value_pill(
         window,
         cx,
         label.to_string(),
-        mid,
-        font_sz,
-        1.0,
+        center,
+        10.0,
+        zoom,
         theme::mono_font(FontWeight::BOLD),
         rgb(accent_hex),
         Some(rect),
     );
+}
+
+/// Paint a crisp 3px-radius rectangular bus value plate directly onto the longest straight segment
+/// of a multi-bit trace (`width > 1`).
+pub fn paint_bus_value_pill(
+    points: &[Point<Pixels>],
+    label: &str,
+    accent_hex: u32,
+    zoom: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(mid) = longest_segment_midpoint(points) else {
+        return;
+    };
+    paint_bus_value_pill_at(mid, label, accent_hex, zoom, window, cx);
 }
 
 /// A flat key cap centred on `center` showing `key` (green text when `lit`, e.g. held down).
@@ -1383,23 +1666,42 @@ pub fn paint_key_cap(
     alpha: f32,
     lit: bool,
 ) {
-    let cap_w = (16.0 + 8.0 * key.chars().count() as f32).max(24.0) * zoom;
+    paint_key_cap_fitted(window, cx, center, key, None, zoom, alpha, lit);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_key_cap_fitted(
+    window: &mut Window,
+    cx: &mut App,
+    center: Point<Pixels>,
+    key: &str,
+    max_width: Option<f32>,
+    zoom: f32,
+    alpha: f32,
+    lit: bool,
+) {
+    let raw_w = (16.0 + 8.0 * key.chars().count() as f32).max(24.0) * zoom;
+    let cap_w = match max_width {
+        Some(m) => raw_w.min(m.max(16.0 * zoom)),
+        None => raw_w,
+    };
     let cap_h = 22.0 * zoom;
     let cap = Bounds::new(
         point(px(center.x.as_f32() - cap_w * 0.5), px(center.y.as_f32() - cap_h * 0.5)),
         size(px(cap_w), px(cap_h)),
     );
     paint_flat_rect(window, cap, 4.0 * zoom, scaled_rgba(theme::STEEL_800, alpha));
-    paint_silk_text(
+    paint_fitted_silk_text(
         window,
         cx,
-        key.to_string(),
+        key,
         center,
+        (cap_w - 8.0 * zoom).max(4.0),
         12.0,
         zoom,
         theme::mono_font(FontWeight::BOLD),
         scaled_rgba(if lit { theme::SIG_ONE } else { theme::INK_2 }, alpha),
-        None,
+        Some(cap),
     );
 }
 
@@ -1424,49 +1726,51 @@ fn paint_panel_node(
     let a = style.alpha;
     let zoom = style.zoom;
     paint_hardware_node_body(kind, bounds, style, window);
-    // Pin dots and names are drawn by the board (and omitted on tray cards).
-    let _ = (node_size, pins);
 
     // Resize grip (Note, Editor): two short diagonals in the bottom-right corner.
     if matches!(kind, SchematicNodeKind::Note { .. } | SchematicNodeKind::Editor { .. })
         && (style.hovered || style.selected)
     {
         let (r, b) = (
-            bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 3.0,
-            bounds.origin.y.as_f32() + bounds.size.height.as_f32() - 3.0,
+            bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 3.0 * zoom,
+            bounds.origin.y.as_f32() + bounds.size.height.as_f32() - 3.0 * zoom,
         );
-        let mut grip = PathBuilder::stroke(px(1.5));
+        let mut grip = PathBuilder::stroke(px((1.5 * zoom).max(0.8)));
         for d in [6.0, 10.0] {
-            grip.move_to(point(px(r - d), px(b)));
-            grip.line_to(point(px(r), px(b - d)));
+            grip.move_to(point(px(r - d * zoom), px(b)));
+            grip.line_to(point(px(r), px(b - d * zoom)));
         }
         if let Ok(path) = grip.build() {
             window.paint_path(path, scaled_rgba(theme::INK_3, a));
         }
     }
 
-    if zoom < 0.6 {
-        return;
-    }
+    let is_keyboard = matches!(kind, SchematicNodeKind::Device(bitlevel_core::DeviceKind::Keyboard { .. }));
     let pad = 10.0 * zoom;
-    let title_h = PANEL_TITLE_H * zoom;
+    let title_pad_x = 8.0 * zoom;
+    let title_h = if is_keyboard { 17.0 * zoom } else { PANEL_TITLE_H * zoom };
+    let title_base_px = if is_keyboard { 10.0 } else { 11.5 };
     let inner = Bounds::new(
         point(px(bounds.origin.x.as_f32() + pad), bounds.origin.y),
         size(px((bounds.size.width.as_f32() - pad * 2.0).max(1.0)), bounds.size.height),
     );
     if !title.is_empty() {
-        // Titles stay at the 11 px floor while zoomed out (clipped to the node) so a fitted
-        // board still says what each part is.
-        paint_text_block(
+        // Fit full title + hex address inside the header and scale strictly with zoom.
+        let title_w = (bounds.size.width.as_f32() - title_pad_x * 2.0).max(4.0);
+        paint_fitted_silk_text(
             window,
             cx,
             title,
-            Bounds::new(inner.origin, size(inner.size.width, px(title_h))),
-            (12.0 * zoom).max(theme::T11),
+            point(
+                px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5),
+                px(bounds.origin.y.as_f32() + title_h * 0.54),
+            ),
+            title_w,
+            title_base_px,
+            zoom,
             theme::mono_font(FontWeight::MEDIUM),
             scaled_rgba(theme::INK_2, a),
-            TextBlockAlign::Center,
-            false,
+            Some(bounds),
         );
     }
     let below = Bounds::new(
@@ -1496,14 +1800,11 @@ fn paint_panel_node(
                 true,
             );
         }
+        SchematicNodeKind::Device(bitlevel_core::DeviceKind::MemoryBus) => {
+            paint_memory_bus_hub(bounds, node_size, pins, zoom, a, window, cx);
+        }
         SchematicNodeKind::Device(bitlevel_core::DeviceKind::Keyboard { .. }) => {
-            // Key cap: the held key, or a dim placeholder.
-            let center = point(
-                px(below.origin.x.as_f32() + below.size.width.as_f32() * 0.5),
-                px(below.origin.y.as_f32() + below.size.height.as_f32() * 0.5),
-            );
-            let held = !body.is_empty();
-            paint_key_cap(window, cx, center, if held { body } else { "–" }, zoom, a, held);
+            paint_keyboard_panel(bounds, node_size, pins, body, zoom, a, window, cx);
         }
         SchematicNodeKind::Device(bitlevel_core::DeviceKind::Screen { .. }) => {
             // 320x200 picture area, letterboxed in the body.
@@ -1519,8 +1820,8 @@ fn paint_panel_node(
             paint_flat_rect(window, scr, 2.0 * zoom, scaled_rgba(0x000000, a));
         }
         SchematicNodeKind::Device(bitlevel_core::DeviceKind::Terminal { .. }) => {
-            // Leave a gutter for the `data` / `we` pin names on the left edge.
-            let gutter = 44.0 * zoom;
+            // Reserve a clean pin gutter for `data[8]` / `we` on the left edge.
+            let gutter = TERMINAL_PIN_GUTTER * zoom;
             let well = Bounds::new(
                 point(px(below.origin.x.as_f32() + gutter), below.origin.y),
                 size(px((below.size.width.as_f32() - gutter).max(1.0)), below.size.height),
@@ -1533,17 +1834,19 @@ fn paint_panel_node(
                     px((well.size.height.as_f32() - 8.0 * zoom).max(1.0)),
                 ),
             );
-            paint_text_block(
-                window,
-                cx,
-                &format!("{body}_"),
-                text_box,
-                12.0 * zoom,
-                theme::mono_font(FontWeight::NORMAL),
-                scaled_rgba(theme::SIG_ONE, a),
-                TextBlockAlign::Bottom,
-                true,
-            );
+            if !body.is_empty() {
+                paint_text_block(
+                    window,
+                    cx,
+                    &format!("{body}_"),
+                    text_box,
+                    11.0 * zoom,
+                    theme::mono_font(FontWeight::NORMAL),
+                    scaled_rgba(theme::SIG_ONE, a),
+                    TextBlockAlign::Bottom,
+                    true,
+                );
+            }
         }
         _ if !body.is_empty() => {
             paint_text_block(
@@ -1551,7 +1854,7 @@ fn paint_panel_node(
                 cx,
                 body,
                 below,
-                12.0 * zoom,
+                11.5 * zoom,
                 ui_font(),
                 scaled_rgba(theme::INK_3, a),
                 TextBlockAlign::Top,
@@ -1560,6 +1863,275 @@ fn paint_panel_node(
         }
         _ => {}
     }
+}
+
+/// Memory bus hub internals: crisp 32-bit internal backplane bar, device feed trace,
+/// color-coded CPU bus lanes, and compact address-space legend.
+#[allow(clippy::too_many_arguments)]
+fn paint_memory_bus_hub(
+    bounds: Bounds<Pixels>,
+    node_size: Vec2,
+    pins: &[VectorPinStub],
+    zoom: f32,
+    alpha: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let bx = bounds.origin.x.as_f32();
+    let by = bounds.origin.y.as_f32();
+    let nw = node_size.x.max(1.0);
+    let nh = node_size.y.max(1.0);
+    let sx = bounds.size.width.as_f32() / nw;
+    let sy = bounds.size.height.as_f32() / nh;
+
+    let spine_x = 58.0;
+    let spine_w = 8.0;
+    let spine_top = 28.0;
+    let spine_bot = 136.0;
+
+    // 1. Left `devices` feed trace into the vertical bus bar
+    let dev_color = pins
+        .iter()
+        .find(|p| p.name == "devices")
+        .map(|p| lead_hex(p.color_hex))
+        .unwrap_or(theme::SIG_BUS);
+    let dev_y = by + 32.0 * sy;
+    paint_lead_segment(
+        point(px(bx), px(dev_y)),
+        point(px(bx + spine_x * sx), px(dev_y)),
+        3.0 * zoom,
+        dev_color,
+        alpha,
+        window,
+    );
+    paint_silk_text(
+        window,
+        cx,
+        "devices",
+        point(px(bx + 29.0 * sx), px(by + 44.0 * sy)),
+        8.5,
+        zoom,
+        theme::mono_font(FontWeight::MEDIUM),
+        scaled_rgba(theme::SILK_DIM, alpha),
+        Some(bounds),
+    );
+
+    // 2. Vertical 32-bit internal bus backbone bar
+    let bar = Bounds::new(
+        point(px(bx + spine_x * sx), px(by + spine_top * sy)),
+        size(px(spine_w * sx), px((spine_bot - spine_top) * sy)),
+    );
+    paint_flat_rect(window, bar, (2.0 * zoom).max(1.0), scaled_rgba(theme::STEEL_800, alpha));
+    let core = Bounds::new(
+        point(px(bx + (spine_x + 3.0) * sx), px(by + (spine_top + 2.0) * sy)),
+        size(px(2.0 * sx), px((spine_bot - spine_top - 4.0) * sy)),
+    );
+    paint_flat_rect(window, core, (1.0 * zoom).max(0.5), scaled_rgba(theme::AMBER, alpha * 0.75));
+
+    // 3. Compact address-map legend on the lower left
+    let legend_rows = [
+        ("0x0.. RAM", theme::INK_3),
+        ("0x1.. CART", theme::INK_3),
+        ("0x2.. SCR", theme::INK_3),
+        ("0x3.. I/O", theme::INK_3),
+    ];
+    for (i, (text, col)) in legend_rows.iter().enumerate() {
+        paint_silk_text(
+            window,
+            cx,
+            *text,
+            point(px(bx + 29.0 * sx), px(by + (74.0 + i as f32 * 14.0) * sy)),
+            8.0,
+            zoom,
+            theme::mono_font(FontWeight::NORMAL),
+            scaled_rgba(*col, alpha),
+            Some(bounds),
+        );
+    }
+
+    // 4. Right CPU bus lanes from spine to each CPU pin
+    let spine_right = bx + (spine_x + spine_w) * sx;
+    let right_edge = bx + bounds.size.width.as_f32();
+    for pin in pins {
+        if pin.name == "devices" {
+            continue;
+        }
+        let py = by + pin.offset.y * sy;
+        let col = lead_hex(pin.color_hex);
+        paint_lead_segment(
+            point(px(spine_right), px(py)),
+            point(px(spine_right + 8.0 * sx), px(py)),
+            (1.6 * zoom).max(0.9),
+            col,
+            alpha,
+            window,
+        );
+        paint_lead_segment(
+            point(px(right_edge - 8.0 * sx), px(py)),
+            point(px(right_edge), px(py)),
+            (1.6 * zoom).max(0.9),
+            col,
+            alpha,
+            window,
+        );
+        let lane_center_x = (spine_right + right_edge) * 0.5;
+        let lane_w = (right_edge - spine_right - 16.0 * sx).max(4.0);
+        paint_fitted_silk_text(
+            window,
+            cx,
+            &pin.name,
+            point(px(lane_center_x), px(py)),
+            lane_w,
+            9.0,
+            zoom,
+            theme::mono_font(FontWeight::MEDIUM),
+            scaled_rgba(theme::SILK_DIM, alpha),
+            Some(bounds),
+        );
+    }
+}
+
+/// Keyboard node body: live pressed key cap + Doom code on the left, clearly separated
+/// `BUS · bus[32]` vs `GATE · key[8]` interface tags on the right.
+#[allow(clippy::too_many_arguments)]
+fn paint_keyboard_panel(
+    bounds: Bounds<Pixels>,
+    node_size: Vec2,
+    pins: &[VectorPinStub],
+    body: &str,
+    zoom: f32,
+    alpha: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let bx = bounds.origin.x.as_f32();
+    let by = bounds.origin.y.as_f32();
+    let sx = bounds.size.width.as_f32() / node_size.x.max(1.0);
+    let sy = bounds.size.height.as_f32() / node_size.y.max(1.0);
+
+    // Left readout zone (`x = 8..126`, `y = 22..76`)
+    let mut lines = body.lines();
+    let primary = lines.next().unwrap_or("");
+    let secondary = lines.next().unwrap_or("");
+    let held = !primary.is_empty();
+    let cap_center_x = bx + 66.0 * sx;
+    let cap_center_y = by + (if secondary.is_empty() { 48.0 } else { 40.0 }) * sy;
+    let cap_text = if held { primary } else { "–" };
+    paint_key_cap_fitted(
+        window,
+        cx,
+        point(px(cap_center_x), px(cap_center_y)),
+        cap_text,
+        Some(114.0 * sx),
+        zoom,
+        alpha,
+        held,
+    );
+    if !secondary.is_empty() {
+        paint_fitted_silk_text(
+            window,
+            cx,
+            secondary,
+            point(px(cap_center_x), px(by + 64.0 * sy)),
+            116.0 * sx,
+            9.5,
+            zoom,
+            theme::mono_font(FontWeight::MEDIUM),
+            scaled_rgba(theme::AMBER, alpha),
+            Some(bounds),
+        );
+    }
+
+    // Vertical divider separating key display from BUS / GATE port rail
+    paint_flat_rect(
+        window,
+        Bounds::new(
+            point(px(bx + 128.0 * sx), px(by + 22.0 * sy)),
+            size(px((1.0 * zoom).max(0.75)), px(52.0 * sy)),
+        ),
+        0.0,
+        scaled_rgba(theme::STEEL_800, alpha),
+    );
+
+    // Horizontal divider between `BUS` (`y = 24`) and `GATE` (`y = 56`) sections
+    paint_flat_rect(
+        window,
+        Bounds::new(
+            point(px(bx + 132.0 * sx), px(by + 41.0 * sy)),
+            size(px(70.0 * sx), px((1.0 * zoom).max(0.75))),
+        ),
+        0.0,
+        scaled_rgba(theme::STEEL_800, alpha),
+    );
+
+    let bus_y = pins
+        .iter()
+        .find(|p| p.name == "bus")
+        .map(|p| p.offset.y)
+        .unwrap_or(24.0);
+    let key_y = pins
+        .iter()
+        .find(|p| p.name == "key")
+        .map(|p| p.offset.y)
+        .unwrap_or(56.0);
+
+    // Top row: BUS interface (`bus[32]`)
+    let bus_badge = Bounds::new(
+        point(px(bx + 133.0 * sx), px(by + (bus_y - 7.0) * sy)),
+        size(px(26.0 * sx), px(14.0 * sy)),
+    );
+    paint_flat_rect(window, bus_badge, (2.5 * zoom).max(1.0), scaled_rgba(theme::STEEL_800, alpha));
+    paint_silk_text(
+        window,
+        cx,
+        "BUS",
+        point(px(bx + 146.0 * sx), px(by + bus_y * sy)),
+        7.5,
+        zoom,
+        theme::mono_font(FontWeight::BOLD),
+        scaled_rgba(theme::AMBER, alpha),
+        Some(bounds),
+    );
+    paint_silk_text(
+        window,
+        cx,
+        "bus[32]",
+        point(px(bx + 182.0 * sx), px(by + bus_y * sy)),
+        8.5,
+        zoom,
+        theme::mono_font(FontWeight::MEDIUM),
+        scaled_rgba(theme::SILK_DIM, alpha),
+        Some(bounds),
+    );
+
+    // Bottom row: GATE interface (`key[8]`)
+    let gate_badge = Bounds::new(
+        point(px(bx + 133.0 * sx), px(by + (key_y - 7.0) * sy)),
+        size(px(28.0 * sx), px(14.0 * sy)),
+    );
+    paint_flat_rect(window, gate_badge, (2.5 * zoom).max(1.0), scaled_rgba(theme::STEEL_800, alpha));
+    paint_silk_text(
+        window,
+        cx,
+        "GATE",
+        point(px(bx + 147.0 * sx), px(by + key_y * sy)),
+        7.5,
+        zoom,
+        theme::mono_font(FontWeight::BOLD),
+        scaled_rgba(theme::SIG_ONE, alpha),
+        Some(bounds),
+    );
+    paint_silk_text(
+        window,
+        cx,
+        "key[8]",
+        point(px(bx + 182.0 * sx), px(by + key_y * sy)),
+        8.5,
+        zoom,
+        theme::mono_font(FontWeight::MEDIUM),
+        scaled_rgba(theme::SILK_DIM, alpha),
+        Some(bounds),
+    );
 }
 
 /// The platform UI sans (body text on notes and device details).
@@ -1571,13 +2143,11 @@ fn ui_font() -> Font {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextBlockAlign {
     Top,
-    Center,
     /// Newest lines stay visible (terminals): overflow is cut at the top.
     Bottom,
 }
 
 /// Left-aligned text inside `area`, clipped to it; `wrap` breaks lines at the area width.
-/// Text below the 11 px floor is not drawn.
 #[allow(clippy::too_many_arguments)]
 fn paint_text_block(
     window: &mut Window,
@@ -1590,7 +2160,7 @@ fn paint_text_block(
     align: TextBlockAlign,
     wrap: bool,
 ) {
-    if text.is_empty() || font_px < theme::T11 {
+    if text.is_empty() || font_px < 1.5 {
         return;
     }
     let run = TextRun {
@@ -1617,7 +2187,6 @@ fn paint_text_block(
     let mut y = area.origin.y.as_f32()
         + match align {
             TextBlockAlign::Top => 0.0,
-            TextBlockAlign::Center => (avail - total) * 0.5,
             TextBlockAlign::Bottom => (avail - total).min(0.0),
         };
     window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
@@ -1652,6 +2221,32 @@ pub fn dock_accent_hex(kind: &SchematicNodeKind) -> u32 {
             CellKind::Const(_) => theme::COPPER,
             _ => theme::STEEL_RIM_HI,
         },
+    }
+}
+
+/// Single authoritative title for a DIP IC: prefers descriptive synthesized `label` (e.g. `DIVU32`,
+/// `DFF pc`) over the generic cell type (`DIVU`, `DFF`) without ever drawing both overlapping.
+pub fn dip_ic_authoritative_title(kind: &SchematicNodeKind, label: &str) -> String {
+    let canonical = dip_ic_title(kind);
+    if !label.is_empty()
+        && (label == canonical
+            || label.starts_with(&canonical)
+            || matches!(
+                kind,
+                SchematicNodeKind::CustomComponent(_)
+                    | SchematicNodeKind::Primitive(
+                        CellKind::CustomInst { .. }
+                            | CellKind::Sram { .. }
+                            | CellKind::Rom { .. }
+                            | CellKind::Bl16Core { .. }
+                            | CellKind::BitPioCore { .. }
+                            | CellKind::Mux { .. }
+                    )
+            ))
+    {
+        label.to_string()
+    } else {
+        canonical
     }
 }
 
@@ -1701,6 +2296,7 @@ pub fn short_dock_glyph(kind: &SchematicNodeKind) -> &'static str {
             bitlevel_core::DeviceKind::Terminal { .. } => "TERM",
             bitlevel_core::DeviceKind::Keyboard { .. } => "KBD",
             bitlevel_core::DeviceKind::Timer { .. } => "TIMER",
+            bitlevel_core::DeviceKind::Speaker { .. } => "SPEAKER",
             bitlevel_core::DeviceKind::Control { .. } => "CTRL",
         },
         SchematicNodeKind::Editor { .. } => "EDITOR",
@@ -1905,5 +2501,66 @@ mod tests {
             "[8] Z"
         );
         assert_eq!(format_bus_pill_text(None, 16), "[16b]");
+    }
+
+    #[::core::prelude::v1::test]
+    fn canonical_panel_prefix_and_authoritative_dip_titles() {
+        use bitlevel_core::{DeviceKind, EditorLanguage};
+        assert!(is_panel_kind(&SchematicNodeKind::Device(DeviceKind::MemoryBus)));
+        assert!(is_panel_kind(&SchematicNodeKind::Editor {
+            language: EditorLanguage::Verilog
+        }));
+        assert!(is_panel_kind(&SchematicNodeKind::Note {
+            text: String::new()
+        }));
+        assert!(!is_panel_kind(&SchematicNodeKind::Primitive(CellKind::DivU)));
+
+        assert_eq!(
+            node_label_prefix(&SchematicNodeKind::Device(DeviceKind::Screen {
+                base: 0,
+                flip: 4
+            })),
+            "SCR"
+        );
+        assert_eq!(
+            node_label_prefix(&SchematicNodeKind::Device(DeviceKind::Timer { base: 8 })),
+            "TMR"
+        );
+        assert_eq!(
+            dip_ic_authoritative_title(&SchematicNodeKind::Primitive(CellKind::DivU), "DIVU32"),
+            "DIVU32"
+        );
+        assert_eq!(
+            dip_ic_authoritative_title(&SchematicNodeKind::Primitive(CellKind::Add), "U1"),
+            "ADD"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn text_shape_cache_key_quantizes_size_and_distinguishes_fonts() {
+        let f_mono = theme::mono_font(FontWeight::MEDIUM);
+        let f_disp = theme::display_font(FontWeight::SEMIBOLD);
+        assert_ne!(font_key(&f_mono), font_key(&f_disp));
+        assert_eq!(rgba_key(rgb(theme::SILK)), rgba_key(rgb(theme::SILK)));
+        assert_ne!(rgba_key(rgb(theme::SILK)), rgba_key(rgb(theme::AMBER)));
+        assert_eq!(shape_line_call_count(), 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn zoom_text_px_is_smooth_and_monotonic_across_all_zooms() {
+        let zooms = [0.15_f32, 0.25, 0.5, 0.79, 0.84, 0.86, 1.0, 1.5, 2.0, 2.75];
+        let mut prev = 0.0_f32;
+        for z in zooms {
+            let sz = zoom_text_px(theme::T13, z).as_f32();
+            assert!(
+                sz >= prev,
+                "zoom_text_px must be monotonically non-decreasing (zoom {z}: {sz} < {prev})"
+            );
+            assert!(
+                (sz - (theme::T13 * z).max(1.5)).abs() < 1e-4,
+                "zoom_text_px must scale linearly without threshold jumps at zoom {z}"
+            );
+            prev = sz;
+        }
     }
 }

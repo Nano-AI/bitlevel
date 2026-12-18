@@ -44,7 +44,7 @@ impl PartCategory {
             Self::Memory => "Memory",
             Self::Displays => "Probes",
             Self::Devices => "Devices",
-            Self::Custom => "My chips",
+            Self::Custom => "Custom ICs",
             Self::Snippets => "Snippets",
         }
     }
@@ -339,6 +339,7 @@ fn device_usage(d: &bitlevel_core::DeviceKind) -> &'static str {
         D::Terminal { .. } => "Prints a character each clock while we is 1.",
         D::Keyboard { .. } => "Click it, then type: key holds that key's code.",
         D::Timer { .. } => "Milliseconds since the machine started.",
+        D::Speaker { .. } => "Plays the sound samples the CPU sends it.",
         D::Control { .. } => "Run, pause and reset the machine.",
     }
 }
@@ -585,26 +586,29 @@ pub(crate) fn splice_verilog_snippet(source: &str, snippet: &str) -> String {
     }
 }
 
-/// Player-made chips (plus the reference library in free play).
+/// Player-made chips (plus unlocked reference library chips, zero per-frame clones).
 fn collect_custom_ics(app: &BitLevelApp, free_mode: bool) -> Vec<ComponentRef> {
     let mut out = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut push = |cref: &ComponentRef| {
-        if seen.insert(cref.display_tag()) {
+        if seen_ids.insert(cref.id.0.clone()) {
             out.push(cref.clone());
         }
     };
-    for versions in app.controller.save_bundle.user_components.versions.values() {
-        for def in versions {
-            push(&def.component_ref);
-        }
-    }
-    for def in app.controller.available_components() {
+    for def in app.controller.user_reusable_components() {
         push(&def.component_ref);
     }
-    if free_mode {
-        for entry in &app.controller.reference_library {
-            push(&entry.component.component_ref);
+    let save = &app.controller.save_bundle;
+    let unlocked_all = free_mode || save.progress.play_mode == bitlevel_core::PlayMode::Sandbox;
+    let level_id = &app.controller.active_level_id.0;
+    let is_tier6 = level_id.starts_with("6.") || level_id == "T6-SKIP";
+    for entry in &app.controller.reference_library {
+        let cref = &entry.component.component_ref;
+        if unlocked_all
+            || save.progress.unlocked_components.contains(&cref.id.0)
+            || (save.progress.play_mode == bitlevel_core::PlayMode::AsicFocus && is_tier6)
+        {
+            push(cref);
         }
     }
     out
@@ -612,7 +616,8 @@ fn collect_custom_ics(app: &BitLevelApp, free_mode: bool) -> Vec<ComponentRef> {
 
 /// Parts per category for the current mission (only non-empty categories, beginner order).
 fn tray_contents(app: &BitLevelApp) -> Vec<(PartCategory, Vec<SchematicNodeKind>)> {
-    if app.controller.bench_mode == BenchMode::VerilogHw {
+    let editing_component = app.controller.editing_component().is_some();
+    if app.controller.bench_mode == BenchMode::VerilogHw && !editing_component {
         // The circuit follows the code; around it a sandbox takes devices, the Editor and Notes.
         let mut out = vec![(PartCategory::Snippets, Vec::new())];
         if app.controller.is_free_build() {
@@ -638,18 +643,43 @@ fn tray_contents(app: &BitLevelApp) -> Vec<(PartCategory, Vec<SchematicNodeKind>
         PartCategory::Displays,
         PartCategory::Devices,
     ] {
-        let kinds: Vec<_> = unlocked
+        // Host devices & board Verilog editors cannot live inside a reusable subcircuit.
+        if editing_component && cat == PartCategory::Devices {
+            continue;
+        }
+        let mut kinds: Vec<_> = unlocked
             .iter()
             .filter(|k| category_for_kind(k) == cat)
             .cloned()
             .collect();
+        if editing_component && cat == PartCategory::Io {
+            let has_in = kinds
+                .iter()
+                .any(|k| matches!(k, SchematicNodeKind::InputPort { .. }));
+            let has_out = kinds
+                .iter()
+                .any(|k| matches!(k, SchematicNodeKind::OutputPort { .. }));
+            if !has_in {
+                kinds.push(SchematicNodeKind::InputPort {
+                    name: "in".into(),
+                    width: 1,
+                    key: None,
+                });
+            }
+            if !has_out {
+                kinds.push(SchematicNodeKind::OutputPort {
+                    name: "out".into(),
+                    width: 1,
+                });
+            }
+        }
         if !kinds.is_empty() {
             out.push((cat, kinds));
         }
     }
     // Skip reference chips that duplicate a part already in the tray (e.g. a packaged NOT).
     let shown: BTreeSet<String> = unlocked.iter().map(gate_shapes::dock_tile_label).collect();
-    let custom: Vec<_> = collect_custom_ics(app, free_mode)
+    let custom: Vec<_> = collect_custom_ics(app, free_mode || editing_component)
         .into_iter()
         .filter(|c| !shown.contains(&c.id.0))
         .map(SchematicNodeKind::CustomComponent)
@@ -847,13 +877,26 @@ pub fn render(
     let cards: Vec<AnyElement> = if category == PartCategory::Snippets {
         snippet_cards(cx)
     } else {
-        let lib = app.controller.build_component_library();
+        let lib = app.controller.component_library();
         kinds
             .into_iter()
             .map(|kind| {
-                let spec = spec_for_kind(&kind);
-                let tag = gate_shapes::dock_tile_label(&kind);
-                let (node_size, pin_layouts) = controller::default_geometry_for_kind(&kind, &lib);
+                let mut spec = spec_for_kind(&kind);
+                let mut tag = gate_shapes::dock_tile_label(&kind);
+                let mut card_key = tag.clone();
+                let mut cycle_blocked = false;
+                if let SchematicNodeKind::CustomComponent(comp_ref) = &kind {
+                    card_key = comp_ref.display_tag();
+                    if let Some(def) = app.controller.custom_component_def(comp_ref) {
+                        spec.title = def.display_name.clone();
+                        tag = def.display_name.clone();
+                    }
+                    cycle_blocked = app.controller.would_component_create_cycle(comp_ref);
+                    if cycle_blocked {
+                        spec.usage = "Cannot place inside itself (would create a cycle).";
+                    }
+                }
+                let (node_size, pin_layouts) = controller::default_geometry_for_kind(&kind, lib);
                 let pins: Vec<VectorPinStub> = pin_layouts
                     .into_iter()
                     .map(|p| VectorPinStub {
@@ -867,7 +910,11 @@ pub fn render(
                         },
                     })
                     .collect();
-                let meta = pin_summary(&pins);
+                let meta = if cycle_blocked {
+                    "Cycle".to_string()
+                } else {
+                    pin_summary(&pins)
+                };
                 let dragging = app
                     .dock_drag
                     .as_ref()
@@ -878,7 +925,10 @@ pub fn render(
                 let focus = canvas_focus.clone();
                 let tip = spec.clone();
 
-                card_shell(format!("part-card-{tag}").into(), dragging || !editable)
+                card_shell(
+                    format!("part-card-{card_key}").into(),
+                    dragging || !editable || cycle_blocked,
+                )
                     .tooltip(move |w, cx| build_part_spec_tooltip(tip.clone(), w, cx))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -892,11 +942,37 @@ pub fn render(
                                 );
                                 return;
                             }
+                            if let SchematicNodeKind::CustomComponent(comp_ref) = &kind_drag
+                                && app.controller.would_component_create_cycle(comp_ref)
+                            {
+                                let name = app
+                                    .controller
+                                    .custom_component_def(comp_ref)
+                                    .map(|d| d.display_name.as_str())
+                                    .unwrap_or(&comp_ref.id.0);
+                                app.set_status(
+                                    format!(
+                                        "Cannot place '{name}': recursive component instantiation would create a cycle."
+                                    ),
+                                    true,
+                                    cx,
+                                );
+                                return;
+                            }
                             window.focus(&focus, cx);
                             if ev.click_count >= 2 {
                                 app.dock_drag = None;
-                                app.controller
-                                    .place_component_at(kind_drag.clone(), Vec2::new(288.0, 176.0));
+                                if let SchematicNodeKind::CustomComponent(comp_ref) = &kind_drag {
+                                    if let Err(err) = app.controller.place_custom_component(
+                                        comp_ref.clone(),
+                                        Vec2::new(288.0, 176.0),
+                                    ) {
+                                        app.set_status(err, true, cx);
+                                    }
+                                } else {
+                                    app.controller
+                                        .place_component_at(kind_drag.clone(), Vec2::new(288.0, 176.0));
+                                }
                                 cx.notify();
                                 return;
                             }
@@ -919,8 +995,17 @@ pub fn render(
                             app.set_status("In Verilog mode the board follows your code.", true, cx);
                             return;
                         }
-                        app.controller
-                            .place_component_at(kind_key.clone(), Vec2::new(288.0, 176.0));
+                        if let SchematicNodeKind::CustomComponent(comp_ref) = &kind_key {
+                            if let Err(err) = app.controller.place_custom_component(
+                                comp_ref.clone(),
+                                Vec2::new(288.0, 176.0),
+                            ) {
+                                app.set_status(err, true, cx);
+                            }
+                        } else {
+                            app.controller
+                                .place_component_at(kind_key.clone(), Vec2::new(288.0, 176.0));
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -1049,6 +1134,12 @@ mod tests {
                 "REG8", 1
             ))),
             PartCategory::Memory
+        );
+        assert_eq!(
+            category_for_kind(&SchematicNodeKind::CustomComponent(ComponentRef::new(
+                "Fn1", 1
+            ))),
+            PartCategory::Custom
         );
         assert_eq!(
             category_for_kind(&SchematicNodeKind::ClockSource { period_ticks: 2 }),

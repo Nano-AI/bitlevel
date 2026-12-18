@@ -174,9 +174,10 @@ struct SynthContext<'a> {
     signals: BTreeMap<String, NetId>,
     /// Tracks signals whose bits are driven individually (e.g. `assign y[0] = ...; assign y[1] = ...;`).
     partial_drivers: BTreeMap<String, Vec<Option<NetId>>>,
-    /// Unpacked arrays (`reg [W-1:0] name [0:N-1]`): name -> word count. Word `k` is the signal
-    /// `name[k]` (registered like any other reg), so env hold/merge logic covers arrays for free.
-    arrays: BTreeMap<String, usize>,
+    /// Unpacked arrays (`reg [W-1:0] name [LO:HI]` or `[HI:LO]`): name -> `(base_index, word_count)`.
+    /// Word `k` (`base_index <= k < base_index + word_count`) is the signal `name[k]` (registered
+    /// like any other reg), so env hold/merge logic covers arrays for free.
+    arrays: BTreeMap<String, (usize, usize)>,
     /// Cache for deduplicated constant nets keyed by `(width, bin_string)`.
     const_cache: HashMap<(usize, String), NetId>,
     /// Deterministic cell / temp net counters.
@@ -432,7 +433,15 @@ impl<'a> SynthContext<'a> {
         self.add_concat(&parts)
     }
 
-    /// `$signed(..)` calls and identifiers declared `signed`; everything else is unsigned.
+    /// Conservative signedness detection matching Verilog's context-independent rules:
+    /// - `$signed(..)` is signed; `$unsigned(..)` is unsigned;
+    /// - identifiers declared `signed` (ports, `wire`, `reg`) are signed;
+    /// - explicitly signed number literals (`'sd...`, `'sh...`) are signed;
+    /// - unary `+`/`-` preserves the operand's signedness;
+    /// - ternary `c ? a : b` is signed only when both branches are signed.
+    ///
+    /// Compound arithmetic expressions, bit/part-selects, concatenations, and plain unmarked
+    /// literals conservatively return `false` (unsigned) unless wrapped in `$signed(..)`.
     fn expr_is_signed(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::SystemCall { name, .. } => name.trim_start_matches('$') == "signed",
@@ -440,6 +449,16 @@ impl<'a> SynthContext<'a> {
                 self.module.ports.iter().any(|p| &p.name == n && p.signed)
                     || self.module.items.iter().any(|i| matches!(i, ModuleItem::Net(d) if &d.name == n && d.signed))
             }
+            ExprKind::Number(lit) => lit.signed,
+            ExprKind::Unary {
+                op: UnaryOp::Plus | UnaryOp::Neg,
+                operand,
+            } => self.expr_is_signed(operand),
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => self.expr_is_signed(then_expr) && self.expr_is_signed(else_expr),
             _ => false,
         }
     }
@@ -524,13 +543,23 @@ impl<'a> SynthContext<'a> {
                         .and_then(|r| eval_range(r, &self.params))
                         .map(|(_, _, w)| w)
                         .unwrap_or(1);
-                    if let Some((_, _, words)) = eval_range(ar, &self.params) {
-                        for k in 0..words {
+                    if let Some((_, lo, words)) = eval_range(ar, &self.params) {
+                        for off in 0..words {
+                            let k = lo + off;
                             let word = format!("{}[{k}]", n.name);
                             let id = self.netlist.add_net(word.clone(), width);
                             self.signals.insert(word, id);
                         }
-                        self.arrays.insert(n.name.clone(), words);
+                        self.arrays.insert(n.name.clone(), (lo, words));
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                SourceKind::Verilog,
+                                "HDL-E232",
+                                format!("Array `{}` range must evaluate to non-negative compile-time constants", n.name),
+                            )
+                            .with_span(n.span),
+                        );
                     }
                     continue;
                 }
@@ -1111,7 +1140,10 @@ impl<'a> SynthContext<'a> {
     }
 
     /// Read `name[idx]`: constant index picks the word, dynamic index builds a binary mux tree.
-    // ponytail: index bits above log2(N) are ignored (no out-of-range zeroing).
+    ///
+    /// Out-of-range constant indices read 0. Dynamic indices on 0-based arrays ignore bits above
+    /// `ceil(log2(N))` (matching power-of-2 register files); non-zero-based arrays subtract the
+    /// base offset and return 0 when out of range.
     fn synth_array_read(
         &mut self,
         name: &str,
@@ -1120,33 +1152,89 @@ impl<'a> SynthContext<'a> {
         int_vars: &HashMap<String, i64>,
         merged_params: &HashMap<String, i64>,
     ) -> Option<NetId> {
-        let words = *self.arrays.get(name)?;
-        let nets: Vec<NetId> = (0..words)
-            .map(|k| env.get(&format!("{name}[{k}]")).copied())
-            .collect::<Option<_>>()?;
+        let Some(&(lo, words)) = self.arrays.get(name) else {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    SourceKind::Verilog,
+                    "HDL-E232",
+                    format!("Unknown array `{name}` in read"),
+                )
+                .with_span(index.span),
+            );
+            return None;
+        };
+        let mut nets = Vec::with_capacity(words);
+        for off in 0..words {
+            let key = format!("{name}[{}]", lo + off);
+            let Some(&nid) = env.get(&key) else {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        SourceKind::Verilog,
+                        "HDL-E232",
+                        format!("Missing element `{key}` in synthesis environment"),
+                    )
+                    .with_span(index.span),
+                );
+                return None;
+            };
+            nets.push(nid);
+        }
+        let word_w = self.net_width(nets[0]);
         if let Some(idx) = eval_const_i64(index, merged_params) {
-            return Some(match nets.get(idx.max(0) as usize) {
-                Some(&n) if idx >= 0 => n,
-                _ => {
-                    let w = self.net_width(nets[0]);
-                    self.add_const(LogicVec::zeros(w))
-                }
+            let off = i128::from(idx) - i128::from(lo as u64);
+            return Some(if off >= 0 && off < words as i128 {
+                nets[off as usize]
+            } else {
+                self.add_const(LogicVec::zeros(word_w))
             });
         }
-        let idx_net = self.synth_expr_with_ints(index, None, env, int_vars)?;
-        let bits = self.split_all_bits(idx_net);
-        let zero = self.add_const(LogicVec::zeros(self.net_width(nets[0])));
+        let diag_before = self.diagnostics.len();
+        let Some(idx_net) = self.synth_expr_with_ints(index, None, env, int_vars) else {
+            if self.diagnostics.len() == diag_before {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        SourceKind::Verilog,
+                        "HDL-E232",
+                        format!("Failed to synthesize index expression for array `{name}`"),
+                    )
+                    .with_span(index.span),
+                );
+            }
+            return None;
+        };
+        let zero = self.add_const(LogicVec::zeros(word_w));
+        let (sel_net, needs_range_check) = if lo == 0 {
+            (idx_net, false)
+        } else {
+            let hi = lo + words.saturating_sub(1);
+            // +1 bit prevents `idx < lo` underflow from wrapping into `0..words`.
+            let sub_w = self.net_width(idx_net).max(bits_needed(hi)) + 1;
+            let idx_ext = self.resize_net(idx_net, sub_w);
+            let lo_const = self.add_const(LogicVec::from_u64(lo as u64, sub_w));
+            (self.synth_sub(idx_ext, lo_const).0, true)
+        };
+        let bits = self.split_all_bits(sel_net);
         let mut layer = nets;
         let mut b = 0;
         while layer.len() > 1 {
-            let sel = bits.get(b).copied().unwrap_or_else(|| self.add_const(LogicVec::zeros(1)));
+            let sel = bits
+                .get(b)
+                .copied()
+                .unwrap_or_else(|| self.add_const(LogicVec::zeros(1)));
             layer = layer
                 .chunks(2)
                 .map(|p| self.add_mux2(sel, p[0], *p.get(1).unwrap_or(&zero)))
                 .collect();
             b += 1;
         }
-        Some(layer[0])
+        if needs_range_check {
+            let sub_w = self.net_width(sel_net);
+            let words_const = self.add_const(LogicVec::from_u64(words as u64, sub_w));
+            let in_range = self.synth_lt(sel_net, words_const, false);
+            Some(self.add_mux2(in_range, zero, layer[0]))
+        } else {
+            Some(layer[0])
+        }
     }
 
     fn synth_always_block(&mut self, ab: &AlwaysBlock) {
@@ -1225,7 +1313,7 @@ impl<'a> SynthContext<'a> {
         let written: Vec<String> = written
             .into_iter()
             .flat_map(|n| match self.arrays.get(&n) {
-                Some(&words) => (0..words).map(|k| format!("{n}[{k}]")).collect(),
+                Some(&(lo, words)) => (0..words).map(|off| format!("{n}[{}]", lo + off)).collect(),
                 None => vec![n],
             })
             .collect();
@@ -1693,19 +1781,45 @@ impl<'a> SynthContext<'a> {
                 }
             }
             LValue::BitSelect { name, index, .. } if self.arrays.contains_key(name) => {
-                let words = self.arrays[name];
+                let (lo, words) = self.arrays[name];
                 let idx_const = eval_const_i64(index, &merged_params);
                 let idx_net = if idx_const.is_some() {
                     None
                 } else {
-                    self.synth_expr_with_ints(index, None, &*env, int_vars)
+                    let diag_before = self.diagnostics.len();
+                    match self.synth_expr_with_ints(index, None, &*env, int_vars) {
+                        Some(n) => Some(n),
+                        None => {
+                            if self.diagnostics.len() == diag_before {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        SourceKind::Verilog,
+                                        "HDL-E232",
+                                        format!("Failed to synthesize write index for array `{name}`"),
+                                    )
+                                    .with_span(index.span),
+                                );
+                            }
+                            return;
+                        }
+                    }
                 };
-                for k in 0..words {
+                let Some(word_w) = (0..words)
+                    .find_map(|off| env.get(&format!("{name}[{}]", lo + off)))
+                    .map(|&cur| self.net_width(cur))
+                else {
+                    return;
+                };
+                let fit = self.resize_net(val, word_w);
+                let cmp_w = idx_net
+                    .map(|n| self.net_width(n).max(bits_needed(lo + words.saturating_sub(1))))
+                    .unwrap_or(1);
+                let idx_cmp = idx_net.map(|n| self.resize_net(n, cmp_w));
+                for off in 0..words {
+                    let k = lo + off;
                     let key = format!("{name}[{k}]");
                     let Some(&cur) = env.get(&key) else { continue };
-                    let w = self.net_width(cur);
-                    let fit = self.resize_net(val, w);
-                    let new = match (idx_const, idx_net) {
+                    let new = match (idx_const, idx_cmp) {
                         (Some(i), _) => {
                             if i != k as i64 {
                                 continue;
@@ -1713,7 +1827,7 @@ impl<'a> SynthContext<'a> {
                             fit
                         }
                         (None, Some(n)) => {
-                            let kc = self.add_const(LogicVec::from_u64(k as u64, self.net_width(n)));
+                            let kc = self.add_const(LogicVec::from_u64(k as u64, cmp_w));
                             let hit = self.synth_eq(n, kc);
                             self.add_mux2(hit, cur, fit)
                         }
@@ -2460,6 +2574,14 @@ fn cell_prefix(kind: &CellKind) -> &'static str {
         CellKind::Lt => "lt",
         CellKind::Ltu => "ltu",
         _ => "cell",
+    }
+}
+
+fn bits_needed(max_val: usize) -> usize {
+    if max_val == 0 {
+        1
+    } else {
+        (usize::BITS - max_val.leading_zeros()) as usize
     }
 }
 

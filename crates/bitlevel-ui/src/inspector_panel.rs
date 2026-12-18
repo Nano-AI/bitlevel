@@ -15,7 +15,7 @@
 //!
 //! Phase 3B UI module contract: keep `pub fn render(app: &mut BitLevelApp, window: &mut Window, cx: &mut Context<BitLevelApp>) -> AnyElement`.
 
-use crate::app::BitLevelApp;
+use crate::app::{BitLevelApp, FullscreenTarget};
 use crate::controller::EditorTab;
 use crate::theme;
 use bitlevel_asm::{
@@ -136,6 +136,17 @@ pub fn render(
     let (active_tab, ui) =
         sync_and_read_inspector_state(app.controller.active_tab, app.controller.bl16_cpu.as_ref());
 
+    let is_fs = app.is_fullscreen_target(&FullscreenTarget::Inspector);
+    let fs_btn = theme::icon_toggle_btn(
+        "insp-fullscreen-btn",
+        if is_fs { "⤡" } else { "⤢" },
+        is_fs,
+    )
+    .size(px(24.0))
+    .min_w(px(24.0))
+    .on_click(cx.listener(|app, _, _, cx| {
+        app.toggle_fullscreen_target(FullscreenTarget::Inspector, cx);
+    }));
     let close_btn = theme::icon_toggle_btn("insp-close-btn", "×", false)
         .size(px(24.0))
         .min_w(px(24.0))
@@ -149,8 +160,9 @@ pub fn render(
         .h_flex()
         .items_center()
         .justify_between()
-        .h(px(36.0))
-        .px_3()
+        .h(px(if is_fs { 46.0 } else { 36.0 }))
+        .pl_3()
+        .pr(px(if is_fs { 284.0 } else { 12.0 }))
         .bg(rgb(theme::STEEL_800))
         .child(
             div()
@@ -171,7 +183,8 @@ pub fn render(
                         .text_color(rgb(theme::INK_3))
                         .child(format!("Mission {}", app.controller.active_level_id)),
                 )
-                .child(close_btn),
+                .child(fs_btn)
+                .when(!is_fs, |row| row.child(close_btn)),
         );
 
     let mode_tabs = render_mode_tabs(active_tab, cx);

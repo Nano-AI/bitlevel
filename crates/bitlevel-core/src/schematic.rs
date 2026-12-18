@@ -154,6 +154,8 @@ pub enum DeviceKind {
     Terminal { base: u32 },
     Keyboard { base: u32 },
     Timer { base: u32 },
+    /// Plays the 8-bit sound samples the CPU hands it (`bitlevel_sim::doom_machine::SOUND_ADDR`).
+    Speaker { base: u32 },
     /// Run/Pause, Reset, speed readout; a store to `halt` stops the machine.
     Control {
         #[serde(default = "default_halt")]
@@ -186,6 +188,7 @@ impl DeviceKind {
             Self::Terminal { .. } => "Terminal",
             Self::Keyboard { .. } => "Keyboard",
             Self::Timer { .. } => "Timer",
+            Self::Speaker { .. } => "Speaker",
             Self::Control { .. } => "Control",
         }
     }
@@ -198,7 +201,8 @@ impl DeviceKind {
             | Self::Screen { base, .. }
             | Self::Terminal { base }
             | Self::Keyboard { base }
-            | Self::Timer { base } => Some(*base),
+            | Self::Timer { base }
+            | Self::Speaker { base } => Some(*base),
             Self::MemoryBus | Self::Control { .. } => None,
         }
     }
@@ -211,7 +215,8 @@ impl DeviceKind {
             | Self::Screen { base, .. }
             | Self::Terminal { base }
             | Self::Keyboard { base }
-            | Self::Timer { base } => *base = addr,
+            | Self::Timer { base }
+            | Self::Speaker { base } => *base = addr,
             Self::MemoryBus | Self::Control { .. } => {}
         }
     }
@@ -247,8 +252,8 @@ impl DeviceKind {
             Self::Ram { .. } | Self::Cartridge { .. } => bus(208.0, 80.0),
             // A 320×200 picture at 1× under the title strip.
             Self::Screen { .. } => bus(352.0, 256.0),
-            Self::Timer { .. } => bus(160.0, 64.0),
-            Self::Control { .. } => bus(352.0, 320.0),
+            Self::Timer { .. } | Self::Speaker { .. } => bus(160.0, 64.0),
+            Self::Control { .. } => bus(352.0, 208.0),
             Self::Keyboard { .. } => (
                 Vec2::new(208.0, 80.0),
                 vec![pin("key", Output, 8, 208.0, 56.0), pin("bus", InOut, 32, 208.0, 24.0)],

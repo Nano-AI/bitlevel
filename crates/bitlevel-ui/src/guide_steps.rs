@@ -8,7 +8,7 @@
 //! Per-level session state (concept dismissed, collapsed, latched toggles) lives in a gpui
 //! `Global` keyed by level id, so nothing is persisted and app.rs needs no extra fields.
 
-use crate::app::{BitLevelApp, CodeSplitMode};
+use crate::app::{BitLevelApp, CodeSplitMode, FullscreenTarget};
 use crate::controller::{AppScreen, BenchMode, GameController};
 use crate::theme::FocusRing as _;
 use crate::{lesson_panel, theme};
@@ -571,10 +571,23 @@ pub fn render_concept(
             .border_b_1()
             .border_color(rgb(theme::STEEL_600))
             .child(
-                div()
-                    .text_size(px(theme::T13))
-                    .text_color(rgb(theme::INK_3))
-                    .child(format!("Mission {}", spec.id.0)),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(theme::T13))
+                            .text_color(rgb(theme::INK_3))
+                            .child(format!("Mission {}", spec.id.0)),
+                    )
+                    .child(
+                        ghost_btn("guide-concept-fullscreen", "⤢")
+                            .px(px(6.0))
+                            .tooltip(|w, cx| crate::mission_bar::tooltip("Fullscreen lesson", None, w, cx))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.toggle_fullscreen_target(FullscreenTarget::Lesson, cx);
+                            })),
+                    ),
             )
             .when_some(objective, |el, text| {
                 el.child(
@@ -596,6 +609,7 @@ pub fn render_concept(
                 )
             })
     });
+    let has_story = story.is_some();
     let card = div()
         .id("guide-concept-card")
         .w_full()
@@ -634,7 +648,24 @@ pub fn render_concept(
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(section_label("The idea"))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_label("The idea"))
+                                .when(!has_story, |hdr| {
+                                    hdr.child(
+                                        ghost_btn("guide-concept-fullscreen-fallback", "⤢")
+                                            .px(px(6.0))
+                                            .tooltip(|w, cx| {
+                                                crate::mission_bar::tooltip("Fullscreen lesson", None, w, cx)
+                                            })
+                                            .on_click(cx.listener(|app, _, _, cx| {
+                                                app.toggle_fullscreen_target(FullscreenTarget::Lesson, cx);
+                                            })),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .font_family(theme::FONT_DISPLAY)
@@ -1106,10 +1137,23 @@ pub fn render_step_list(app: &mut BitLevelApp, cx: &mut Context<BitLevelApp>) ->
         .bg(rgb(CARD_FILL))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
-            div()
-                .text_size(px(theme::T13))
-                .text_color(rgb(theme::INK_3))
-                .child("Steps"),
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(theme::T13))
+                        .text_color(rgb(theme::INK_3))
+                        .child("Steps"),
+                )
+                .child(
+                    ghost_btn("guide-steps-fullscreen", "⤢")
+                        .px(px(6.0))
+                        .tooltip(|w, cx| crate::mission_bar::tooltip("Fullscreen lesson", None, w, cx))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.toggle_fullscreen_target(FullscreenTarget::Lesson, cx);
+                        })),
+                ),
         )
         .children(steps.iter().enumerate().map(|(i, step)| {
             let (mark, color) = if i < current {

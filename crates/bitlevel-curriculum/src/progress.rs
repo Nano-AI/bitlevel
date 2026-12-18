@@ -316,7 +316,7 @@ pub fn record_level_completion(
 
 /// Compute per-tier and overall campaign mastery statistics for UI dashboards.
 pub fn compute_campaign_summary(bundle: &SaveBundle, levels: &[LevelSpec]) -> CampaignSummary {
-    let mut tiers = Vec::with_capacity(6);
+    let mut tiers = Vec::with_capacity(7);
     let mut total_cleared = 0usize;
     let mut total_medals = 0usize;
 

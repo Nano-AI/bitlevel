@@ -15,20 +15,20 @@
     OP2 divu, 7,          0,          0xffffffff, 14
     OP2 divu, 0,          0,          0xffffffff, 15
     OP2 divu, 0xffffffff, 0xffffffff, 1,          16
-    OP2 rem,  20,         6,          2,          18
-    OP2 rem,  -20,        6,          0xfffffffe, 19
-    OP2 rem,  20,         -6,         2,          20
-    OP2 rem,  -20,        -6,         0xfffffffe, 21
-    OP2 rem,  7,          0,          7,          22
-    OP2 rem,  -7,         0,          0xfffffff9, 23
-    OP2 rem,  0x80000000, -1,         0,          24
-    OP2 rem,  0x80000000, 7,          0xfffffffe, 25
-    OP2 rem,  5,          7,          5,          26
-    OP2 remu, 20,         6,          2,          27
-    OP2 remu, 0xffffffff, 7,          3,          28
-    OP2 remu, 7,          0,          7,          29
-    OP2 remu, 0,          0,          0,          30
-    OP2 remu, 0xffffffff, 0,          0xffffffff, 31
-    OP2 remu, 0x80000000, 0xffffffff, 0x80000000, 32
-    OP2 remu, 0xffffffff, 0x80000000, 0x7fffffff, 33
+    OP2 rem,  20,         6,          2,          17
+    OP2 rem,  -20,        6,          0xfffffffe, 18
+    OP2 rem,  20,         -6,         2,          19
+    OP2 rem,  -20,        -6,         0xfffffffe, 20
+    OP2 rem,  7,          0,          7,          21
+    OP2 rem,  -7,         0,          0xfffffff9, 22
+    OP2 rem,  0x80000000, -1,         0,          23
+    OP2 rem,  0x80000000, 7,          0xfffffffe, 24
+    OP2 rem,  5,          7,          5,          25
+    OP2 remu, 20,         6,          2,          26
+    OP2 remu, 0xffffffff, 7,          3,          27
+    OP2 remu, 7,          0,          7,          28
+    OP2 remu, 0,          0,          0,          29
+    OP2 remu, 0xffffffff, 0,          0xffffffff, 30
+    OP2 remu, 0x80000000, 0xffffffff, 0x80000000, 31
+    OP2 remu, 0xffffffff, 0x80000000, 0x7fffffff, 32
     DONE
